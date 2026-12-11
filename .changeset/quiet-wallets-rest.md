@@ -14,4 +14,4 @@ try {
 }
 ```
 
-Only `fromOpenAICompatible` and its aliases recognise it, and only with an `openai` SDK client, which sets the error's `code`. Every other error behaves the same as before, including other 429s. Since the code is no longer `provider_rate_limited`, `vern-llm-router` starts no 429 cooldown for it and leaves the target to the breaker. A new member on `LLMErrorCode` can break an exhaustive `switch` over it, which then needs the new case.
+`fromOpenAICompatible` and its aliases recognise it whenever the client throws an error with `status: 429` and `code: 'insufficient_quota'`, as the official `openai` SDK does. A custom client that throws the same fields is recognised too. Every other error behaves the same as before, including other 429s. Since the code is no longer `provider_rate_limited`, `vern-llm-router` starts no 429 cooldown for it and leaves the target to the breaker. A new member on `LLMErrorCode` can break an exhaustive `switch` over it, which then needs the new case.

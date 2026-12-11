@@ -4,9 +4,9 @@ import { LLMError } from '../../types/index.js';
 const QUOTA_EXHAUSTED_CODE = 'insufficient_quota';
 
 /**
- * A 429 the OpenAI SDK raised because the account has no credit left, as a non retryable
- * `LLMError`. Any other error is returned unchanged. Reads the SDK's structured `code`, never the
- * message, and leaves the provider's body out of the message, so `redact` has nothing to cover.
+ * A thrown error with `status: 429` and `code: 'insufficient_quota'`, as the OpenAI SDK raises for
+ * an account with no credit left, as a non retryable `LLMError`. Any other error is returned
+ * unchanged. Reads the structured `code`, never the message, and leaves the provider's body out of the message, so `redact` has nothing to cover.
  */
 export function toQuotaExhaustedError(error: unknown): unknown {
   const err = error as { status?: unknown; code?: unknown } | null | undefined;
