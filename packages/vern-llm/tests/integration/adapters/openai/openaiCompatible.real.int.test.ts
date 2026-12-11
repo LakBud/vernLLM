@@ -346,13 +346,16 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
   });
 
   it('surfaces a real OpenAI SDK error (429) through VernLLM retry handling', async () => {
+    // OpenAI's own rate limit body. Its `code` must not be mistaken for an exhausted quota.
     server = await startRealSdkServer([
       {
         status: 429,
         body: {
           error: {
             message: 'Rate limited by mock server',
-            type: 'rate_limit_error',
+            type: 'requests',
+            param: null,
+            code: 'rate_limit_exceeded',
           },
         },
       },
@@ -429,6 +432,59 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
     expect(events.find((event) => event.kind === 'retry')).toMatchObject({
       delayMs: 0,
       retryAfterHonored: true,
+    });
+  });
+
+  describe('exhausted quota', () => {
+    /** OpenAI's 429 body for an account with no credit left. */
+    const quotaExhausted = {
+      status: 429,
+      body: {
+        error: {
+          message: 'You exceeded your current quota, please check your plan and billing details.',
+          type: 'insufficient_quota',
+          param: null,
+          code: 'insufficient_quota',
+        },
+      },
+    };
+
+    const quotaLlm = (srv: RealSdkServer, onEvent?: (event: { kind: string }) => void) =>
+      new VernLLM({
+        client: fromOpenAICompatible(
+          new OpenAI({ apiKey: 'test-key', baseURL: `${srv.url}/v1`, maxRetries: 0 }),
+        ),
+        model: 'gpt-test',
+        maxRetries: 3,
+        baseDelayMs: 1,
+        logger: 'silent',
+        onEvent,
+      });
+
+    it('fails once as provider_quota_exhausted instead of retrying', async () => {
+      server = await startRealSdkServer([quotaExhausted]);
+      const events: Array<{ kind: string }> = [];
+
+      const error = await quotaLlm(server, (event) => events.push(event))
+        .call({ userContent: 'hi', jsonMode: false })
+        .catch((err: unknown) => err);
+
+      expect(error).toMatchObject({ type: 'api', status: 429, code: 'provider_quota_exhausted' });
+      expect(error).toHaveProperty('retryable', false);
+      expect(error).toHaveProperty('cause.code', 'insufficient_quota');
+      // The provider's text stays on `cause`, so there is nothing for `redact` to miss.
+      expect(error).toHaveProperty('message', expect.not.stringContaining('billing details'));
+      expect(server.requests).toHaveLength(1);
+      expect(events.some((event) => event.kind === 'retry')).toBe(false);
+    });
+
+    it('fails once the same way when the stream is refused before it opens', async () => {
+      server = await startRealSdkServer([quotaExhausted]);
+
+      await expect(
+        quotaLlm(server).call({ userContent: 'hi', jsonMode: false, stream: true }),
+      ).rejects.toMatchObject({ status: 429, code: 'provider_quota_exhausted' });
+      expect(server.requests).toHaveLength(1);
     });
   });
 

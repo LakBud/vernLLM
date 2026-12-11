@@ -71,6 +71,7 @@ When no explicit timing is present, the computed backoff itself is not one singl
 - The signal has already aborted
 - `error.type` is `parse` or `validation`, since these are deterministic response processing failures that a retry will not fix. The exception is `response_truncated`: output cut off at `max_tokens` is retried, since a resend can finish in time
 - `error.status` is in `nonRetryableStatus` (default `400, 401, 402, 403, 404, 413, 422`)
+- `error.code` is `provider_quota_exhausted`, a 429 reporting an account with no credit left, since waiting cannot fix it
 
 Everything else, including timeouts, 5xx errors, network failures, and unknown errors, is retried up to `maxRetries`.
 

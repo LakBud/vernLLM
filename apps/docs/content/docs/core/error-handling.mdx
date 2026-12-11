@@ -196,6 +196,7 @@ The currently defined rate-limiting codes are:
 | `rate_limit_capacity_exceeded` | `rate_limited` | The call's estimated tokens exceed the configured `tokensPerMinute` capacity outright; can never succeed no matter how long the caller waits. |
 | `retry_budget_exhausted`       | `rate_limited` | A `retryBudget` was configured and the target's recent retry ratio reached it; further retries against that target are refused.               |
 | `provider_rate_limited`        | `api`          | The provider itself returned an HTTP 429.                                                                                                     |
+| `provider_quota_exhausted`     | `api`          | The provider returned HTTP 429 because the account has no credit left (OpenAI's `insufficient_quota`). Not retried, still falls back.         |
 
 See [Rate Limiting](/docs/core/rate-limiting) for the full `rateLimit` option and what
 triggers each of these. See [Retry Budget](/docs/core/retry-budget) for `retry_budget_exhausted`
@@ -474,13 +475,16 @@ It is `false` when:
 - `code` is one of the local rate limit codes (`rate_limit_queue_full`,
   `rate_limit_queue_timeout`, `rate_limit_capacity_exceeded`, `retry_budget_exhausted`)
 - `code` is `budget_exceeded`, even though its type `quota_exceeded` is otherwise retryable
+- `code` is `provider_quota_exhausted`, since an account with no credit fails every resend
 
 <Callout type="info">
   `retryable` and `LLMError.countsTowardBreaker` answer different questions and can disagree.
   `quota_exceeded` is retryable (`true`) but excluded from circuit breaker accounting, since a
-  caller or account level limit says nothing about whether the provider itself is healthy. See
-  [Circuit Breaker](/docs/core/circuit-breaker#what-counts-as-a-failure) for the full list of what's
-  excluded from breaker accounting specifically.
+  caller or account level limit says nothing about whether the provider itself is healthy.
+  `provider_quota_exhausted` is the reverse: not retryable, but counted, since an account with no
+  credit fails every call until it is topped up. See [Circuit
+  Breaker](/docs/core/circuit-breaker#what-counts-as-a-failure) for the full list of what's excluded
+  from breaker accounting specifically.
 </Callout>
 
 `FallbackExhaustedError` overrides this to defer to the last attempted target's own `retryable`,
@@ -505,6 +509,8 @@ since `type: 'fallback_exhausted'` by itself says nothing about whether retrying
   target has already had too many retries recently; further retrying against it is refused until
   the trailing window's ratio drops. See [Retry Budget](/docs/core/retry-budget).
 - `error.code` is `'budget_exceeded'` because the budget stays spent until its window resets
+- `error.code` is `'provider_quota_exhausted'` because an account with no credit fails the same way
+  until it is topped up
 - `error.status` is in `nonRetryableStatus` (default `[400, 401, 402, 403, 404, 413, 422]`)
 
 Everything else, including timeouts, 5xx errors, network failures, and unknown errors, is retried up to

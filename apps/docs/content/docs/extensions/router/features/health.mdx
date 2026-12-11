@@ -24,7 +24,8 @@ as it is. A route with `health: false` skips the open and limited step.
 ## Rate limit cooldown
 
 A provider 429 starts a cooldown for the `Retry-After` it carried, 5 seconds without one and at
-most 60.
+most 60. A 429 reporting an account with no credit (`provider_quota_exhausted`) starts none, since
+waiting cannot fix it. The circuit breaker moves that target back once it opens.
 
 ## Hold back on events
 

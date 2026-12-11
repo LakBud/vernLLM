@@ -38,6 +38,9 @@ Counts as a failure:
 
 - Timeouts
 - 5xx responses, and 408, 425, or 429
+- A 429 reporting an exhausted quota (`provider_quota_exhausted`). It is never retried, so it counts
+  once per call, and once the circuit opens calls skip the empty account until a half-open trial
+  finds it topped up
 - Network errors
 - An empty response body
 - Other errors indicating that the provider did not successfully return a usable response

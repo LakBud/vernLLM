@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { fromAnthropic } from '../../../src/adapters/claude/index.js';
 import { fromGemini } from '../../../src/adapters/gemini/index.js';
 import { fromOpenAICompatible } from '../../../src/adapters/openai/index.js';
-import { defaultFallbackOn } from '../../../src/types/index.js';
+import { defaultFallbackOn, type VernLLMEvent } from '../../../src/types/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
 import { drain } from '../../helpers.js';
 import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../realSdkServer.js';
@@ -177,6 +177,56 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
     expect(result).toBe('ok from primary');
     expect(openaiServer.requests).toHaveLength(1);
     expect(anthropicServer.requests).toHaveLength(0);
+  });
+
+  it('a real OpenAI account with no credit falls over to Anthropic after one request', async () => {
+    const openaiServer = await mockServer({
+      status: 429,
+      body: {
+        error: {
+          message: 'You exceeded your current quota.',
+          type: 'insufficient_quota',
+          param: null,
+          code: 'insufficient_quota',
+        },
+      },
+    });
+    const openai = new OpenAI({
+      apiKey: 'test-key',
+      baseURL: `${openaiServer.url}/v1`,
+      maxRetries: 0,
+    });
+
+    const anthropicServer = await mockServer({
+      body: {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-test',
+        content: [{ type: 'text', text: 'answer from Anthropic' }],
+        usage: { input_tokens: 10, output_tokens: 4 },
+      },
+    });
+    const anthropic = new Anthropic({ apiKey: 'test-key', baseURL: anthropicServer.url });
+    const events: VernLLMEvent[] = [];
+
+    const llm = new VernLLM({
+      client: fromOpenAICompatible(openai),
+      model: 'gpt-test',
+      maxRetries: 3,
+      baseDelayMs: 1,
+      fallback: { client: fromAnthropic(anthropic), model: 'claude-test' },
+      onEvent: (event) => events.push(event),
+    });
+
+    const result = await llm.call({ userContent: 'hi', jsonMode: false });
+
+    expect(result).toBe('answer from Anthropic');
+    // Not retried against the empty account, but still handed to the next target.
+    expect(openaiServer.requests).toHaveLength(1);
+    expect(events.find((event) => event.kind === 'fallback')).toMatchObject({
+      error: { code: 'provider_quota_exhausted' },
+    });
   });
 
   it('a real OpenAI SDK stream-open failure falls over to a real Anthropic SDK stream', async () => {
