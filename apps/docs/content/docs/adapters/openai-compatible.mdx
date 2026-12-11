@@ -189,6 +189,17 @@ the retryable `empty_response`. With content it is returned, and `finishReason` 
 See [Error Handling](/docs/core/error-handling) and
 [Why the answer stopped](/docs/core/provider-fallback#why-the-answer-stopped).
 
+## Exhausted quota
+
+A 429 whose error code is `insufficient_quota` means the account has no credit left, not a rate
+limit. The adapter throws it as `LLMError('api')`, code `provider_quota_exhausted`, with the original
+error as `cause`. It is not retried, it still falls back, and it counts toward the circuit breaker.
+The adapter matches any thrown error with `status: 429` and `code: 'insufficient_quota'`, the
+fields the `openai` SDK sets, so a custom client that throws the same fields is recognised too. A
+client that keeps the code elsewhere, such as `groq-sdk`, keeps every 429 as
+`provider_rate_limited`. See
+[Error Handling](/docs/core/error-handling).
+
 ## Multimodal input
 
 OpenAI-compatible providers with vision-capable models can receive images through VernLLM's

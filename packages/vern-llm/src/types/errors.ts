@@ -62,6 +62,8 @@ export type LLMErrorCode =
   | 'authorization'
   | 'not_found'
   | 'payload_too_large'
+  /** A provider 429 for an account with no credit left. Not retried, but counts toward the breaker. */
+  | 'provider_quota_exhausted'
   | 'server_error'
   | 'empty_response'
   // Connectivity (network)
@@ -141,6 +143,8 @@ function computeRetryable(type: LLMErrorType, code: LLMErrorCode | undefined): b
   if (code && NON_RETRYABLE_MIDDLEWARE_TIMEOUT_CODES.has(code)) return false;
   // Resending the same oversized body can only be rejected again.
   if (code === 'payload_too_large') return false;
+  // An account out of credit fails the same way on every resend.
+  if (code === 'provider_quota_exhausted') return false;
   return true;
 }
 
@@ -167,13 +171,16 @@ function isCallerSideStatus(status: number | undefined): boolean {
 
 /**
  * The breaker rule behind `LLMError.countsTowardBreaker`. Never counts what `computeRetryable`
- * excludes.
+ * excludes, except `provider_quota_exhausted`.
  */
 function computeCountsTowardBreaker(
   type: LLMErrorType,
   code: LLMErrorCode | undefined,
   status: number | undefined,
 ): boolean {
+  // Not worth retrying, but the account fails every call until credit is added, so the breaker
+  // should open and send calls straight to the fallback.
+  if (code === 'provider_quota_exhausted') return true;
   if (!computeRetryable(type, code)) return false;
   if (NON_BREAKER_TYPES.has(type)) return false;
   // The provider answered fine, the caller's max_tokens was too small.
@@ -422,7 +429,8 @@ export class LLMError extends Error {
 
   /**
    * Whether this failure counts toward the breaker. Stricter than `retryable`: `quota_exceeded` and
-   * any 4xx other than 408, 425 and 429 are excluded.
+   * any 4xx other than 408, 425 and 429 are excluded. The one exception is
+   * `provider_quota_exhausted`, which counts but is not retryable.
    */
   get countsTowardBreaker(): boolean {
     return computeCountsTowardBreaker(this.type, this.code, this.status);

@@ -109,3 +109,26 @@ describe('response_truncated', () => {
     expect(new LLMError('bad json', 'parse').retryable).toBe(false);
   });
 });
+
+describe('provider_quota_exhausted', () => {
+  const quotaError = () =>
+    new LLMError('no credit', 'api', { status: 429, code: 'provider_quota_exhausted' });
+
+  it('is not retryable, since a resend to an empty account fails the same way', () => {
+    const err = quotaError();
+
+    expect(err.retryable).toBe(false);
+    expect(err.toSnapshot().retryable).toBe(false);
+  });
+
+  it('still counts toward the breaker, so the circuit can open on an empty account', () => {
+    expect(quotaError().countsTowardBreaker).toBe(true);
+  });
+
+  it('leaves a plain provider 429 retryable and counted, as before', () => {
+    const err = new LLMError('slow down', 'api', { status: 429, code: 'provider_rate_limited' });
+
+    expect(err.retryable).toBe(true);
+    expect(err.countsTowardBreaker).toBe(true);
+  });
+});

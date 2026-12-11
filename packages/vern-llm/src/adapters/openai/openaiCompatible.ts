@@ -9,6 +9,7 @@ import {
 } from '../internal/reasoningBudget.utils.js';
 import { readMaxRetries, sdkRetryWarning } from '../internal/sdkRetries.js';
 import { openAICompatibleProvider } from './provider.js';
+import { toQuotaExhaustedError } from './quota.js';
 import {
   applyReasoningBudget,
   applyReasoningModelParams,
@@ -96,8 +97,16 @@ export function fromOpenAICompatible(
     ) as WireRequest;
   };
 
-  const send = <T>(request: WireRequest, signal: { signal: AbortSignal }) =>
-    sendWithHeaders<T>(() => raw.chat.completions.create(request, signal), supportsWithResponse);
+  const send = async <T>(request: WireRequest, signal: { signal: AbortSignal }) => {
+    try {
+      return await sendWithHeaders<T>(
+        () => raw.chat.completions.create(request, signal),
+        supportsWithResponse,
+      );
+    } catch (error) {
+      throw toQuotaExhaustedError(error);
+    }
+  };
 
   return {
     adapter: { name: 'openai-compatible', ...(provider ? { provider } : {}) },
