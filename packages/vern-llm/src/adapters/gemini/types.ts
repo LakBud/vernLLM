@@ -2,7 +2,10 @@
 export type GeminiPart =
   | { text: string }
   | { inlineData: { mimeType: string; data: string } }
-  | { functionCall: { id?: string; name: string; args: Record<string, unknown> } }
+  | {
+      functionCall: { id?: string; name: string; args: Record<string, unknown> };
+      thoughtSignature?: string;
+    }
   | { functionResponse: { id?: string; name: string; response: Record<string, unknown> } };
 
 /**
@@ -56,6 +59,7 @@ export interface GeminiModels {
         parts?: Array<{
           text?: string;
           functionCall?: { id?: string; name?: string; args?: unknown };
+          thoughtSignature?: string;
         }>;
       };
       finishReason?: string;
@@ -78,6 +82,7 @@ export interface GeminiModels {
           parts?: Array<{
             text?: string;
             functionCall?: { id?: string; name?: string; args?: unknown };
+            thoughtSignature?: string;
           }>;
         };
         finishReason?: string;

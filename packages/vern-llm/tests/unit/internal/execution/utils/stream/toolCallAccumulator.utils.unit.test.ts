@@ -106,3 +106,37 @@ describe('createToolCallAccumulator, toWireToolCalls', () => {
     ]);
   });
 });
+
+describe('createToolCallAccumulator, replay metadata', () => {
+  it('emits metadata only on the delta that carries it and keeps the first per index', () => {
+    const accumulator = createToolCallAccumulator();
+    const first = { gemini: { thoughtSignature: 'first' } };
+
+    expect(
+      accumulator.apply({
+        index: 0,
+        id: 'a',
+        name: 'n',
+        argumentsDelta: '{',
+        providerMetadata: first,
+      }),
+    ).toMatchObject({ providerMetadata: first });
+    expect(accumulator.apply({ index: 0, argumentsDelta: '}' })).not.toHaveProperty(
+      'providerMetadata',
+    );
+    accumulator.apply({
+      index: 0,
+      providerMetadata: { gemini: { thoughtSignature: 'later' } },
+    });
+    accumulator.apply({ index: 1, id: 'b', name: 'n', argumentsDelta: '{}' });
+
+    const [signed, unsigned] = accumulator.toWireToolCalls()!;
+    expect(signed).toEqual({
+      id: 'a',
+      type: 'function',
+      function: { name: 'n', arguments: '{}' },
+      providerMetadata: first,
+    });
+    expect(unsigned).not.toHaveProperty('providerMetadata');
+  });
+});

@@ -166,7 +166,7 @@ export function buildWireToolChoice(toolChoice: CallParams<unknown>['toolChoice'
  * One turn as wire messages. A tool turn expands to one `tool` message per result, since the wire
  * format wants one per `tool_call_id`.
  */
-export function turnToWireMessages(turn: ConversationTurn): WireMessage[] {
+export function turnToWireMessages(turn: ConversationTurn, adapterName?: string): WireMessage[] {
   if (turn.role === 'tool') {
     return (turn.toolResults ?? []).map((tr) => ({
       role: 'tool' as const,
@@ -181,7 +181,7 @@ export function turnToWireMessages(turn: ConversationTurn): WireMessage[] {
       {
         role: 'assistant' as const,
         ...(turn.content !== undefined ? { content: serializeAssistantContent(turn.content) } : {}),
-        tool_calls: toWireToolCalls(turn.toolCalls),
+        tool_calls: toWireToolCalls(turn.toolCalls, adapterName),
         ...(turn.thinking?.length ? { thinking: turn.thinking } : {}),
       },
     ];

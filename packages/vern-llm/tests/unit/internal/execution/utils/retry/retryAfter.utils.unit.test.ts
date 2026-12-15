@@ -4,6 +4,7 @@ import {
   extractRetryAfterMs,
   validateMaxRetryAfterMs,
 } from '../../../../../../src/internal/execution/utils/retry/retry.utils.js';
+import { recordRetryAfterHint } from '../../../../../../src/internal/utils/retry/retryAfterHint.utils.js';
 import { headersOf } from './retry.helpers.js';
 
 describe('extractRetryAfterMs', () => {
@@ -130,5 +131,46 @@ describe('validateMaxRetryAfterMs', () => {
     expect(() => validateMaxRetryAfterMs(value, 'fallback[0]')).toThrow(
       /^fallback\[0\]: maxRetryAfterMs must be 0 or more/,
     );
+  });
+});
+
+describe('extractRetryAfterMs, a recorded body hint', () => {
+  function hinted(delayMs: number, extra: object = {}): object {
+    const error = Object.assign(new Error('rate limited'), extra);
+    recordRetryAfterHint(error, delayMs);
+    return error;
+  }
+
+  it.each([
+    [30_000, 60_000, 30_000],
+    [30_000, Infinity, 30_000],
+    [30_000, undefined, 10_000],
+    [30_000, 0, 0],
+    [0, undefined, 0],
+    [1_251, undefined, 1_251],
+  ])('reads a %i ms hint under a %s cap as %i ms', (delayMs, cap, expected) => {
+    expect(extractRetryAfterMs(hinted(delayMs), cap)).toBe(expected);
+  });
+
+  it('prefers a usable header over the hint', () => {
+    const error = hinted(30_000, { headers: headersOf({ 'Retry-After-Ms': '750' }) });
+
+    expect(extractRetryAfterMs(error, 60_000)).toBe(750);
+  });
+
+  it('falls through a malformed or past header to the hint', () => {
+    const malformed = hinted(30_000, { headers: headersOf({ 'Retry-After': 'soon' }) });
+    const past = hinted(30_000, {
+      headers: headersOf({ 'Retry-After': new Date(Date.now() - 60_000).toUTCString() }),
+    });
+
+    expect(extractRetryAfterMs(malformed, 60_000)).toBe(30_000);
+    expect(extractRetryAfterMs(past, 60_000)).toBe(30_000);
+  });
+
+  it('reads only a hint recorded for that exact error object', () => {
+    hinted(30_000);
+
+    expect(extractRetryAfterMs(new Error('rate limited'), 60_000)).toBeUndefined();
   });
 });

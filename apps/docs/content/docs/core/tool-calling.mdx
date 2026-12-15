@@ -581,6 +581,23 @@ The `signature` covers the text, so an edited block is rejected. A malformed blo
 `LLMError('invalid_params')` before dispatch. Other adapters never return `thinking` and drop it
 from `history`. Streaming collects the blocks onto `finalResult`, never onto `chunks`.
 
+### Provider replay data
+
+Some providers return data on a tool call that must come back with it. VernLLM keeps it on
+`ToolCall.providerMetadata`, keyed by adapter, and leaves the property out when there is none:
+
+```ts title="tool-calling-provider-metadata.ts"
+type ToolCallMetadata = {
+  gemini?: { thoughtSignature: string };
+};
+```
+
+Passing `toolCalls: first.toolCalls` back in `history` keeps it, including after a JSON round trip.
+If you rebuild calls from `id`, `name` and `arguments`, copy `providerMetadata` too. Never put it in
+arguments or tool results. Each target receives only its own namespace, so a fallback to another
+provider never sees it, and request snapshots in `attempts` leave it out. History that already lost
+it can't be repaired. See [Gemini](/docs/adapters/gemini#thought-signatures).
+
 See [the tool execution loop guide](/docs/guides/tool-execution-loop) for a complete,
 runnable example, and [Multi-turn Conversations](/docs/guides/multi-turn-conversations)
 for how tool turns fit into `history` more generally.

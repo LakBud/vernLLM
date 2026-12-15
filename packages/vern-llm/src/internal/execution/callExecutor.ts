@@ -160,6 +160,7 @@ export class CallExecutor {
       defaultReasoningEffort: options.defaultReasoningEffort,
       defaultBudgetTokens: options.defaultBudgetTokens,
       supportsJsonObjectMode: this.supportsJsonObjectMode,
+      adapterName: this.adapter.name,
     });
 
     this.env = {

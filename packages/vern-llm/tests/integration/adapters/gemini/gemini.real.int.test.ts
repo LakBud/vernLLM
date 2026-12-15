@@ -7,7 +7,7 @@ import { VernLLM } from '../../../../src/vernLLM.js';
 import { at, drain } from '../../../helpers.js';
 import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../../realSdkServer.js';
 
-import type { CallMeta } from '../../../../src/types/index.js';
+import type { CallMeta, ToolCall, VernLLMEvent } from '../../../../src/types/index.js';
 
 /**
  * `GeminiClient` matches the real `@google/genai` SDK's types precisely
@@ -578,5 +578,230 @@ describe('Gemini adapter, SDK retry warning (real @google/genai client)', () => 
     new VernLLM({ client: fromGemini(ai), model: 'm', logger });
 
     expect(logger.warn).not.toHaveBeenCalled();
+  });
+});
+
+describe('Gemini thought signature replay (real @google/genai client)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const weatherTool = {
+    name: 'weather',
+    description: 'Gets the weather for a city',
+    parameters: {
+      type: 'object',
+      properties: { city: { type: 'string' } },
+      required: ['city'],
+    },
+  };
+
+  const signedPart = {
+    functionCall: { id: 'call-1', name: 'weather', args: { city: 'Oslo' } },
+    thoughtSignature: 'c2lnbmVk',
+  };
+
+  const finalBody = {
+    candidates: [{ content: { role: 'model', parts: [{ text: 'Cold.' }] }, finishReason: 'STOP' }],
+  };
+
+  async function secondTurn(llm: VernLLM, toolCalls: unknown) {
+    const restored = JSON.parse(JSON.stringify(toolCalls)) as ToolCall[];
+
+    const final = await llm.call({
+      userContent: 'Weather in Oslo?',
+      tools: [weatherTool],
+      history: [
+        { role: 'assistant', toolCalls: restored },
+        { role: 'tool', toolResults: [{ toolCallId: 'call-1', content: { temp: -3 } }] },
+      ],
+    });
+
+    expect(final).toEqual({ type: 'content', content: 'Cold.' });
+
+    const body = at(server!.requests, 1).body as {
+      contents: Array<{ role: string; parts: unknown[] }>;
+    };
+
+    return body.contents;
+  }
+
+  it('sends the signature back on the call that owned it after call() and a JSON round trip', async () => {
+    server = await startRealSdkServer([
+      { body: { candidates: [{ content: { role: 'model', parts: [signedPart] } }] } },
+      { body: finalBody },
+    ]);
+    const ai = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: server.url } });
+    const llm = new VernLLM({ client: fromGemini(ai), model: 'gemini-test' });
+
+    const first = await llm.call({ userContent: 'Weather in Oslo?', tools: [weatherTool] });
+
+    expect(first).toMatchObject({
+      type: 'tool_calls',
+      toolCalls: [
+        {
+          id: 'call-1',
+          name: 'weather',
+          arguments: { city: 'Oslo' },
+          providerMetadata: { gemini: { thoughtSignature: 'c2lnbmVk' } },
+        },
+      ],
+    });
+
+    const contents = await secondTurn(llm, (first as { toolCalls: unknown }).toolCalls);
+
+    expect(at(contents, 0)).toEqual({ role: 'model', parts: [signedPart] });
+    expect(at(contents, 1)).toEqual({
+      role: 'user',
+      parts: [{ functionResponse: { id: 'call-1', name: 'weather', response: { temp: -3 } } }],
+    });
+  });
+
+  it('sends the signature back after stream: true, draining chunks and awaiting finalResult', async () => {
+    server = await startRealSdkServer([
+      {
+        raw: sseRaw([
+          { data: { candidates: [{ content: { role: 'model', parts: [signedPart] } }] } },
+          {
+            data: {
+              candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }],
+              usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 },
+            },
+          },
+        ]),
+      },
+      { body: finalBody },
+    ]);
+    const ai = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: server.url } });
+    const llm = new VernLLM({ client: fromGemini(ai), model: 'gemini-test' });
+
+    const { chunks, finalResult } = await llm.call({
+      userContent: 'Weather in Oslo?',
+      tools: [weatherTool],
+      stream: true,
+    });
+
+    const collected = await drain(chunks);
+    expect(collected[0]).toEqual({
+      type: 'tool_call_delta',
+      index: 0,
+      id: 'call-1',
+      name: 'weather',
+      argsDelta: '{"city":"Oslo"}',
+      complete: true,
+      providerMetadata: { gemini: { thoughtSignature: 'c2lnbmVk' } },
+    });
+
+    const first = await finalResult;
+    const contents = await secondTurn(llm, (first as { toolCalls: unknown }).toolCalls);
+
+    expect(at(contents, 0)).toEqual({ role: 'model', parts: [signedPart] });
+  });
+});
+
+describe('Gemini RetryInfo (real @google/genai client)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const retryInfoBody = {
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'rate limited',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '30s' }],
+    },
+  };
+
+  it('waits the RetryInfo delay from a 429 body, which the SDK error carries without headers', async () => {
+    server = await startRealSdkServer([
+      { status: 429, headers: { 'retry-after': '30' }, body: retryInfoBody },
+      { body: { candidates: [{ content: { role: 'model', parts: [{ text: 'late' }] } }] } },
+    ]);
+    const ai = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: server.url } });
+    const controller = new AbortController();
+    const events: VernLLMEvent[] = [];
+    const llm = new VernLLM({
+      client: fromGemini(ai),
+      model: 'gemini-test',
+      maxRetries: 2,
+      maxRetryAfterMs: 60_000,
+      onEvent: (event) => {
+        events.push(event);
+        // Abort the pending 30 s wait, so CI never sleeps through it.
+        if (event.kind === 'retry') controller.abort();
+      },
+    });
+
+    const result = llm.call({ userContent: 'hi', jsonMode: false, signal: controller.signal });
+
+    await expect(result).rejects.toMatchObject({ name: 'LLMError', type: 'aborted' });
+    expect(server.requests).toHaveLength(1);
+
+    const retry = events.find((event) => event.kind === 'retry');
+    expect(retry).toMatchObject({
+      delayMs: 30_000,
+      retryAfterHonored: true,
+      error: { code: 'provider_rate_limited', status: 429, retryAfterMs: 30_000 },
+    });
+  });
+
+  it('reports the RetryInfo delay on the terminal error when retries are disabled', async () => {
+    server = await startRealSdkServer([{ status: 429, body: retryInfoBody }]);
+    const ai = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: server.url } });
+    const llm = new VernLLM({
+      client: fromGemini(ai),
+      model: 'gemini-test',
+      maxRetries: 0,
+      maxRetryAfterMs: 60_000,
+    });
+
+    await expect(llm.call({ userContent: 'hi', jsonMode: false })).rejects.toMatchObject({
+      code: 'provider_rate_limited',
+      status: 429,
+      retryAfterMs: 30_000,
+    });
+  });
+
+  it('waits the RetryInfo delay from an in-stream error before any content', async () => {
+    server = await startRealSdkServer([
+      { raw: sseRaw([{ data: retryInfoBody }]) },
+      { raw: sseRaw([{ data: { candidates: [{ content: { parts: [{ text: 'x' }] } }] } }]) },
+    ]);
+    const ai = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: server.url } });
+    const controller = new AbortController();
+    const events: VernLLMEvent[] = [];
+    const llm = new VernLLM({
+      client: fromGemini(ai),
+      model: 'gemini-test',
+      maxRetries: 1,
+      maxRetryAfterMs: 60_000,
+      onEvent: (event) => {
+        events.push(event);
+        if (event.kind === 'retry') controller.abort();
+      },
+    });
+
+    // An error before the first chunk is retried while the stream opens.
+    const opened = llm.call({
+      userContent: 'hi',
+      jsonMode: false,
+      stream: true,
+      signal: controller.signal,
+    });
+
+    await expect(opened).rejects.toMatchObject({ type: 'aborted' });
+    expect(server.requests).toHaveLength(1);
+    expect(events.find((event) => event.kind === 'retry')).toMatchObject({
+      delayMs: 30_000,
+      retryAfterHonored: true,
+      error: { retryAfterMs: 30_000 },
+    });
   });
 });

@@ -1,3 +1,5 @@
+import { readRetryAfterHint } from '../../../utils/retry/retryAfterHint.utils.js';
+
 /**
  * Default cap (ms) for both exponential backoff and honored Retry-After
  * values, so a misbehaving/adversarial Retry-After can't stall a caller
@@ -33,23 +35,8 @@ function readHeader(headers: object, name: string): string | undefined {
   return typeof match === 'string' ? match : undefined;
 }
 
-/**
- * A negative value (a malformed delta or a past date) gave no usable timing, so it counts as absent
- * rather than a 0ms retry.
- */
-function clampOrUndefined(rawMs: number, maxDelayMs: number): number | undefined {
-  return rawMs < 0 ? undefined : Math.min(rawMs, maxDelayMs);
-}
-
-/**
- * Provider retry timing in ms from an unknown error: known millisecond headers first, then
- * Retry-After as seconds or an HTTP date. Reads `.headers`, then `.response.headers`. Capped at
- * `maxDelayMs`; `undefined` when nothing usable is present.
- */
-export function extractRetryAfterMs(
-  err: unknown,
-  maxDelayMs: number = DEFAULT_MAX_DELAY_MS,
-): number | undefined {
+/** Uncapped, so the cap is applied once, to whichever delay wins. */
+function readHeaderDelayMs(err: unknown): number | undefined {
   if (!err || typeof err !== 'object') return undefined;
 
   const error = err as { headers?: unknown; response?: { headers?: unknown } };
@@ -62,20 +49,37 @@ export function extractRetryAfterMs(
     if (!raw) continue;
 
     if (kind === 'ms' && /^\d+$/.test(raw)) {
-      return clampOrUndefined(Number(raw), maxDelayMs);
+      return Number(raw);
     }
 
     if (kind === 'seconds' && /^\d+(\.\d+)?$/.test(raw)) {
-      return clampOrUndefined(Number(raw) * 1000, maxDelayMs);
+      return Number(raw) * 1000;
     }
 
     if (kind === 'date') {
-      const dateMs = Date.parse(raw);
-      if (!Number.isNaN(dateMs)) return clampOrUndefined(dateMs - Date.now(), maxDelayMs);
+      const delayMs = Date.parse(raw) - Date.now();
+      // A malformed or past date gives no usable timing, so the next source gets its turn.
+      if (delayMs >= 0) return delayMs;
     }
   }
 
   return undefined;
+}
+
+/**
+ * Provider retry timing in ms from an unknown error: known millisecond headers first, then
+ * Retry-After as seconds or an HTTP date, then a delay an adapter read from the error body. Reads
+ * `.headers`, then `.response.headers`. Capped at `maxDelayMs`; `undefined` when nothing usable is
+ * present.
+ */
+export function extractRetryAfterMs(
+  err: unknown,
+  maxDelayMs: number = DEFAULT_MAX_DELAY_MS,
+): number | undefined {
+  const delayMs = readHeaderDelayMs(err) ?? readRetryAfterHint(err);
+
+  // `!== undefined`, so a 0 delay retries at once.
+  return delayMs === undefined ? undefined : Math.min(delayMs, maxDelayMs);
 }
 
 /**

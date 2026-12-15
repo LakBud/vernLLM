@@ -6,6 +6,7 @@ import {
   runDispatch,
   type DispatchHook,
 } from '../middleware/middleware.utils.js';
+import { withoutReplayMetadata } from '../wire.utils.js';
 import { acquireRateLimit } from './rateLimitDispatch.utils.js';
 
 import type { Logger } from '../../../../logger.js';
@@ -101,7 +102,9 @@ export async function prepareAttempt<T>(p: PrepareAttemptParams<T>): Promise<Pre
     enabledEntries,
   });
 
-  onRequest?.(toRequestSnapshot(providerName, model, request, undefined, Date.now()));
+  onRequest?.(
+    toRequestSnapshot(providerName, model, withoutReplayMetadata(request), undefined, Date.now()),
+  );
 
   const { release } = await acquireRateLimit(
     limiter,

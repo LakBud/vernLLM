@@ -53,7 +53,14 @@ the only bound. A negative or NaN value throws at construction. Fallback targets
 
 A provider's own timing guidance is honored ahead of the default backoff curve. Some providers surface a `Retry-After-Ms` or `X-Retry-After-Ms` header for finer granularity than a whole second allows, and that value is checked before falling back to the standard `Retry-After` header.
 
-A value that gives no usable timing, a negative delta or a date already in the past, is treated the same as a missing header rather than as an immediate retry. It falls through to the computed backoff instead.
+A value that gives no usable timing, a negative delta or a date already in the past, is treated the same as a missing header rather than as an immediate retry. It falls through to the next header, then to a delay from the error body, then to the computed backoff.
+
+### Retry timing from the error body
+
+Some SDKs drop response headers from the errors they throw. `fromGemini` reads Gemini's `RetryInfo`
+delay from the error body instead, see [Gemini](/docs/adapters/gemini#retry-timing). A usable header
+always wins over it. The body delay goes through the same `maxRetryAfterMs` cap and sets
+`retryAfterHonored` and `LLMError.retryAfterMs` the same way. A delay of `0s` retries at once.
 
 ### Backing off harder for rate limits and server errors
 

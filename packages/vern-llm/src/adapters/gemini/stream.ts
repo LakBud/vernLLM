@@ -1,6 +1,7 @@
 import {
   geminiFinishReason,
   geminiRefusal,
+  geminiReplayFields,
   synthesizeToolCallId,
   toWireUsage,
 } from './response.js';
@@ -41,6 +42,7 @@ export async function* toWireStreamChunks(stream: GeminiStream): AsyncGenerator<
           // incrementally. The "INVARIANT: hardcodes complete: true"
           // stream test guards this.
           complete: true,
+          ...geminiReplayFields(part),
         } satisfies WireStreamChunk;
         toolCallIndex++;
       }

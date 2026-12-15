@@ -55,7 +55,33 @@ Gemini API, which `fromGemini` reports as the provider. `fromGemini(ai.models)` 
 for each `functionCall`; on earlier models, `fromGemini` synthesizes a unique id for repeated calls
 to the same tool. Function responses use the original function name associated with each tool call.
 Consecutive function response messages from a multi-tool turn are merged back into a single `user`
-content entry. See [Tool Calling](/docs/core/tool-calling) for the full reference.
+content entry, ordered like the calls they answer. See [Tool Calling](/docs/core/tool-calling) for
+the full reference.
+
+### Thought signatures
+
+Gemini models that think put a `thoughtSignature` on a `functionCall` part, and models that enforce
+it reject the next request with a 400 unless the part comes back with it. `fromGemini` copies the
+exact string onto `ToolCall.providerMetadata.gemini.thoughtSignature`, for `call()` and for
+`stream: true`, and writes it back on the same part when the call is replayed in `history`:
+
+```ts title="gemini-tool-replay.ts"
+const first = await llm.call({ userContent: 'Weather in Oslo?', tools: [weatherTool] });
+
+if (first.type === 'tool_calls') {
+  const final = await llm.call({
+    userContent: 'Weather in Oslo?',
+    tools: [weatherTool],
+    history: [
+      { role: 'assistant', toolCalls: first.toolCalls }, // keeps providerMetadata
+      { role: 'tool', toolResults },
+    ],
+  });
+}
+```
+
+Unsigned calls have no `providerMetadata`, and a parallel pair signed only on its first call is sent
+back that way. Only function call parts are covered: signatures on text or image parts are not kept.
 
 ## Streaming
 
@@ -92,6 +118,21 @@ or `SPII`, and a blocked prompt, meaning any `promptFeedback.blockReason` but
 `meta.current.finishReason` set to `content_filter`.
 `RECITATION`, `LANGUAGE` and `OTHER` finishes are not refusals, since a retry can succeed. With no
 content they still fail as `empty_response`. See [Error Handling](/docs/core/error-handling).
+
+## Retry timing
+
+A Gemini 429 can name its wait in the body, as a `google.rpc.RetryInfo` detail:
+
+```json
+{ "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "30s" }
+```
+
+`@google/genai` keeps no response headers on its errors, so `fromGemini` reads `retryDelay` from the
+error body instead, for HTTP errors and errors inside a stream. VernLLM waits that long before the
+retry, capped by `maxRetryAfterMs` (10 seconds by default), reports `retryAfterHonored: true` on the
+`retry` event, and sets `LLMError.retryAfterMs`. Raise `maxRetryAfterMs` to wait the full delay. A
+stream that already sent content is still never retried. See
+[Retries](/docs/core/retries#retry-timing-from-the-error-body).
 
 ## Multimodal input
 

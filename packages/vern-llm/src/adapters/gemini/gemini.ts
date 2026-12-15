@@ -6,6 +6,7 @@ import {
 import { sdkRetryWarning } from '../internal/sdkRetries.js';
 import { buildGeminiRequest } from './request.js';
 import { toWireResponse } from './response.js';
+import { rethrowWithRetryInfo } from './retryInfo.js';
 import { toWireStreamChunks } from './stream.js';
 
 import type { LLMClient } from '../../types/index.js';
@@ -93,7 +94,7 @@ export function fromGemini(client: GeminiClient, options?: GeminiAdapterOptions)
           const request = buildGeminiRequest(params, effortTokenTable, thinkingLevelModels);
           request.config = { ...request.config, abortSignal: options.signal };
 
-          const response = await generateContent(request);
+          const response = await generateContent(request).catch(rethrowWithRetryInfo);
 
           return toWireResponse(response);
         },
@@ -109,9 +110,14 @@ export function fromGemini(client: GeminiClient, options?: GeminiAdapterOptions)
           const request = buildGeminiRequest(params, effortTokenTable, thinkingLevelModels);
           request.config = { ...request.config, abortSignal: options.signal };
 
-          const stream = await generateContentStream(request);
+          const stream = await generateContentStream(request).catch(rethrowWithRetryInfo);
 
-          yield* toWireStreamChunks(stream);
+          // Gemini can also send the error as a stream event.
+          try {
+            yield* toWireStreamChunks(stream);
+          } catch (error) {
+            rethrowWithRetryInfo(error);
+          }
         },
       },
     },

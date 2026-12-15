@@ -213,3 +213,21 @@ describe('buildReplayChunksFromPromise', () => {
     expect(settled).toBe(true);
   });
 });
+
+describe('buildReplayChunks, replay metadata', () => {
+  it('replays providerMetadata on the tool call that had it, and omits it elsewhere', async () => {
+    const providerMetadata = { gemini: { thoughtSignature: 's' } };
+    const value: CallWithToolsResult<string> = {
+      type: 'tool_calls',
+      toolCalls: [
+        { id: 'a', name: 'n', arguments: {}, providerMetadata },
+        { id: 'b', name: 'n', arguments: {} },
+      ],
+    };
+
+    const [signed, unsigned] = await collect(buildReplayChunks(value, true));
+
+    expect(signed).toMatchObject({ type: 'tool_call_delta', index: 0, providerMetadata });
+    expect(unsigned).not.toHaveProperty('providerMetadata');
+  });
+});

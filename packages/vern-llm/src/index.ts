@@ -115,6 +115,7 @@ export {
   type JsonSchemaSpec,
   type ToolDefinition,
   type ToolCall,
+  type ToolCallMetadata,
   type ToolResult,
   type ToolChoice,
   type ContentResult,

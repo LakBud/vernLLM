@@ -1,7 +1,7 @@
 import { finishReason, mapFinishReason } from '../internal/finishReason.js';
 import { refusalReason } from '../internal/refusalReason.js';
 
-import type { WireToolCall } from '../../types/index.js';
+import type { ToolCallMetadata, WireToolCall } from '../../types/index.js';
 import type { GeminiResponse, GeminiUsage } from './types.js';
 
 /**
@@ -10,6 +10,15 @@ import type { GeminiResponse, GeminiUsage } from './types.js';
  */
 export function synthesizeToolCallId(name: string, occurrenceIndex: number): string {
   return `${name}#${occurrenceIndex}`;
+}
+
+/** Copies a part's `thoughtSignature` as is; an unsigned part gets no `providerMetadata`. */
+export function geminiReplayFields(part: { thoughtSignature?: unknown }): {
+  providerMetadata?: ToolCallMetadata;
+} {
+  return typeof part.thoughtSignature === 'string'
+    ? { providerMetadata: { gemini: { thoughtSignature: part.thoughtSignature } } }
+    : {};
 }
 
 /** Maps Gemini's usage metadata onto the wire usage shape. */
@@ -95,6 +104,7 @@ export function toWireResponse(response: GeminiResponse) {
           name,
           arguments: JSON.stringify(p.functionCall!.args ?? {}),
         },
+        ...geminiReplayFields(p),
       };
     });
   }
