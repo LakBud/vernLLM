@@ -4,6 +4,7 @@ import { callFactsFor, callScopeFor, noopEmit } from '../utils/callScope.utils.j
 import { chainFields } from '../utils/chain.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
 import { middlewareContextNames } from '../utils/middlewareLabels.utils.js';
+import { defersBreakerFailure } from './attempt/attemptEnvironment.js';
 import { describeTargets, type ResolvedTarget } from './targetOrder.js';
 import { normalizeError } from './utils/errors.utils.js';
 import { emitEvent } from './utils/middleware/middleware.utils.js';
@@ -100,108 +101,132 @@ export async function runFallbackChain<R>(
   skipBreakerCheckForFirst = false,
 ): Promise<FallbackChainOutcome<R>> {
   const fallbackAttempts: FallbackAttempt[] = [];
+  // Connection failures left unrecorded until the chain knows whether the machine was offline.
+  const deferred: Array<{ executor: CallExecutor; model: string | undefined; attempt: number }> =
+    [];
+  let offline = false;
 
   const { targets } = dependencies;
 
-  for (let position = 0; position < targets.length; position++) {
-    const { executor, index: targetIndex } = targets[position]!;
-    const targetModel = modelForTarget(params, targetIndex);
-    const startedAt = Date.now();
-    let attemptCount = 0;
+  try {
+    for (let position = 0; position < targets.length; position++) {
+      const { executor, index: targetIndex } = targets[position]!;
+      const targetModel = modelForTarget(params, targetIndex);
+      const startedAt = Date.now();
+      let attemptCount = 0;
 
-    try {
-      // Claiming a half-open trial is a side effect, so a target already checked by `call()` isn't
-      // checked twice.
-      if (!(position === 0 && skipBreakerCheckForFirst)) {
-        const checking = executor.assertBreakerClosed(targetModel, {
-          requestId,
-          state: middlewareState,
-          signal: params.signal,
+      try {
+        // Claiming a half-open trial is a side effect, so a target already checked by `call()` isn't
+        // checked twice.
+        if (!(position === 0 && skipBreakerCheckForFirst)) {
+          const checking = executor.assertBreakerClosed(targetModel, {
+            requestId,
+            state: middlewareState,
+            signal: params.signal,
+          });
+          // Only a breaker with a `prepare` hands back something to wait for.
+          if (checking) await checking;
+        }
+
+        const result = await attempt(
+          executor,
+          () => {
+            attemptCount += 1;
+          },
+          targetIndex,
+          position,
+        );
+        return {
+          result,
+          executor,
+          index: targetIndex,
+          position,
+          attemptCount,
+          model: targetModel ?? executor.model,
+        };
+      } catch (error) {
+        const normalizedError = normalizeError(error, params.signal);
+
+        // The raw error, since an abort since then would hide the deferral behind a new error.
+        if (error instanceof LLMError && defersBreakerFailure(error)) {
+          deferred.push({ executor, model: targetModel, attempt: attemptCount });
+        } else {
+          // Whatever ended this target, a half-open trial it claimed and never
+          // settled must not stay held. Idempotent, so this is also safe when
+          // the failure was already recorded against the breaker.
+          executor.releaseBreakerTrial(targetModel, {
+            requestId,
+            state: middlewareState,
+            signal: params.signal,
+          });
+        }
+
+        fallbackAttempts.push({
+          index: targetIndex - 1,
+          provider: executor.providerName,
+          model: targetModel ?? executor.model,
+          // `.toSnapshot()`: this target's own `attempts` (from its own
+          // retries, already snapshots per `CallExecutor`) come along
+          // for free since `toSnapshot()` copies them as-is.
+          error: normalizedError.toSnapshot(),
         });
-        // Only a breaker with a `prepare` hands back something to wait for.
-        if (checking) await checking;
+
+        const isLastTarget = position === targets.length - 1;
+        // Always consult fallbackOn, including on the last target, so it
+        // sees every failure and callers who log or count from inside it
+        // get a complete picture. The chain still stops once the last
+        // target fails regardless of what fallbackOn returns: there is
+        // no next executor to fall over to.
+        const [failed, next] = describeTargets(targets.slice(position, position + 2), (index) =>
+          modelForTarget(params, index),
+        ) as [TargetInfo, TargetInfo | undefined];
+        const policyDecision = dependencies.fallbackOn(normalizedError, {
+          isLastTarget,
+          failed,
+          ...(next ? { next } : {}),
+        });
+        const decision = isLastTarget ? 'stop' : policyDecision;
+
+        if (decision === 'stop') {
+          // A lone target can't tell an outage from one unreachable provider.
+          offline = targets.length > 1 && deferred.length === targets.length;
+
+          // A lone target (or a chain that stopped on its first failure)
+          // throws its own error, unchanged from pre-fallback behavior.
+          throw fallbackAttempts.length > 1
+            ? new FallbackExhaustedError(
+                fallbackAttempts,
+                offline ? 'network_unavailable' : 'fallback_exhausted',
+              )
+            : normalizedError;
+        }
+
+        reportFallback(dependencies, {
+          requestId,
+          failed: targets[position]!,
+          next: targets[position + 1]!,
+          failedModel: targetModel ?? executor.model,
+          attempt: attemptCount,
+          error: normalizedError,
+          elapsedMs: Date.now() - startedAt,
+          signal: params.signal,
+          middlewareState,
+        });
       }
+    }
 
-      const result = await attempt(
-        executor,
-        () => {
-          attemptCount += 1;
-        },
-        targetIndex,
-        position,
-      );
-      return {
-        result,
-        executor,
-        index: targetIndex,
-        position,
-        attemptCount,
-        model: targetModel ?? executor.model,
-      };
-    } catch (error) {
-      const normalizedError = normalizeError(error, params.signal);
-
-      // Whatever ended this target, a half-open trial it claimed and never
-      // settled must not stay held. Idempotent, so this is also safe when
-      // the failure was already recorded against the breaker.
-      executor.releaseBreakerTrial(targetModel, {
-        requestId,
-        state: middlewareState,
-        signal: params.signal,
-      });
-
-      fallbackAttempts.push({
-        index: targetIndex - 1,
-        provider: executor.providerName,
-        model: targetModel ?? executor.model,
-        // `.toSnapshot()`: this target's own `attempts` (from its own
-        // retries, already snapshots per `CallExecutor`) come along
-        // for free since `toSnapshot()` copies them as-is.
-        error: normalizedError.toSnapshot(),
-      });
-
-      const isLastTarget = position === targets.length - 1;
-      // Always consult fallbackOn, including on the last target, so it
-      // sees every failure and callers who log or count from inside it
-      // get a complete picture. The chain still stops once the last
-      // target fails regardless of what fallbackOn returns: there is
-      // no next executor to fall over to.
-      const [failed, next] = describeTargets(targets.slice(position, position + 2), (index) =>
-        modelForTarget(params, index),
-      ) as [TargetInfo, TargetInfo | undefined];
-      const policyDecision = dependencies.fallbackOn(normalizedError, {
-        isLastTarget,
-        failed,
-        ...(next ? { next } : {}),
-      });
-      const decision = isLastTarget ? 'stop' : policyDecision;
-
-      if (decision === 'stop') {
-        // A lone target (or a chain that stopped on its first failure)
-        // throws its own error, unchanged from pre-fallback behavior.
-        throw fallbackAttempts.length > 1
-          ? new FallbackExhaustedError(fallbackAttempts)
-          : normalizedError;
-      }
-
-      reportFallback(dependencies, {
-        requestId,
-        failed: targets[position]!,
-        next: targets[position + 1]!,
-        failedModel: targetModel ?? executor.model,
-        attempt: attemptCount,
-        error: normalizedError,
-        elapsedMs: Date.now() - startedAt,
-        signal: params.signal,
-        middlewareState,
-      });
+    // Unreachable: the loop above always either returns or throws before
+    // running out of targets (the last iteration's `isLastTarget` forces
+    // a throw). Kept only to satisfy the return type.
+    throw new LLMError('No provider targets configured', 'invalid_params');
+  } finally {
+    // Offline says nothing about any provider, so its trials go back uncounted.
+    for (const { executor, model, attempt } of deferred) {
+      const context = { requestId, state: middlewareState, signal: params.signal, attempt };
+      if (offline) executor.releaseBreakerTrial(model, context);
+      else executor.recordBreakerFailure(model, context, 'connection_failed');
     }
   }
-
-  // Unreachable: the loop above always either returns or throws before
-  // running out of targets (the last iteration's `isLastTarget` forces
-  // a throw). Kept only to satisfy the return type.
-  throw new LLMError('No provider targets configured', 'invalid_params');
 }
 
 /**

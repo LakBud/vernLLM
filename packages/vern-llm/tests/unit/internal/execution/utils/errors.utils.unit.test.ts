@@ -303,6 +303,13 @@ describe('normalizeError', () => {
     expect(result.code).toBeUndefined();
   });
 
+  it('stops walking a cause chain that loops, without tagging it as network', () => {
+    const err = new Error('outer wrapper message not matching any network phrasing');
+    err.cause = err;
+
+    expect(normalizeError(err).type).toBe('unknown');
+  });
+
   it('does not tag an unrelated error code as "connection_failed"', () => {
     const err = Object.assign(new Error('boom'), { code: 'SOME_APP_ERROR' });
 

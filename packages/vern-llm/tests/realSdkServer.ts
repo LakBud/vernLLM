@@ -74,9 +74,12 @@ export function sseRaw(
 /**
  * Starts a mock server that replays `responses` in order, one per incoming
  * request, reusing the last entry for any requests beyond the scripted
- * count.
+ * count. `port` defaults to any free one; pass a closed server's port to bring it back up.
  */
-export async function startRealSdkServer(responses: ScriptedResponse[]): Promise<RealSdkServer> {
+export async function startRealSdkServer(
+  responses: ScriptedResponse[],
+  port = 0,
+): Promise<RealSdkServer> {
   const requests: RecordedRequest[] = [];
   let callIndex = 0;
 
@@ -160,7 +163,7 @@ export async function startRealSdkServer(responses: ScriptedResponse[]): Promise
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
+    server.listen(port, '127.0.0.1', resolve);
   });
 
   const address = server.address();

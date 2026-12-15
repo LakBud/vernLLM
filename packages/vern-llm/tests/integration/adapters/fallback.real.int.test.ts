@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { fromAnthropic } from '../../../src/adapters/claude/index.js';
 import { fromGemini } from '../../../src/adapters/gemini/index.js';
 import { fromOpenAICompatible } from '../../../src/adapters/openai/index.js';
-import { defaultFallbackOn, type VernLLMEvent } from '../../../src/types/index.js';
+import {
+  defaultFallbackOn,
+  FallbackExhaustedError,
+  type VernLLMEvent,
+} from '../../../src/types/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
 import { drain } from '../../helpers.js';
 import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../realSdkServer.js';
@@ -432,6 +436,180 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
 
       expect(openaiServer.requests).toHaveLength(1);
       expect(anthropicServer.requests).toHaveLength(1);
+    });
+  });
+
+  describe('when the machine is offline', () => {
+    const openaiAnswer = {
+      body: {
+        id: 'chatcmpl-1',
+        object: 'chat.completion',
+        model: 'gpt-test',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: 'back online' },
+            finish_reason: 'stop',
+          },
+        ],
+      },
+    };
+
+    /** A loopback URL nothing listens on, so every request fails to connect. */
+    async function unreachableUrl() {
+      const server = await startRealSdkServer([]);
+      await server.close();
+      return server.url;
+    }
+
+    const openaiTarget = (url: string) => ({
+      client: fromOpenAICompatible(
+        new OpenAI({ apiKey: 'test-key', baseURL: `${url}/v1`, maxRetries: 0 }),
+      ),
+      model: 'gpt-test',
+      name: 'openai',
+      circuitBreaker: { threshold: 1 },
+    });
+
+    const anthropicTarget = (url: string) => ({
+      client: fromAnthropic(new Anthropic({ apiKey: 'test-key', baseURL: url, maxRetries: 0 })),
+      model: 'claude-test',
+      name: 'anthropic',
+      circuitBreaker: { threshold: 1 },
+    });
+
+    function circuitOpens(events: VernLLMEvent[]) {
+      return events
+        .filter((event) => event.kind === 'circuit_state')
+        .map((event) => event.provider);
+    }
+
+    it('fails as network_unavailable without opening any breaker, and answers once the network is back', async () => {
+      const openaiUrl = await unreachableUrl();
+      const events: VernLLMEvent[] = [];
+      const llm = new VernLLM({
+        ...openaiTarget(openaiUrl),
+        maxRetries: 0,
+        fallback: [anthropicTarget(await unreachableUrl())],
+        onEvent: (event) => events.push(event),
+      });
+
+      for (let i = 0; i < 3; i++) {
+        const error = await llm
+          .call({ userContent: 'hi', jsonMode: false })
+          .catch((err: unknown) => err);
+        expect(error).toBeInstanceOf(FallbackExhaustedError);
+        expect(error).toMatchObject({
+          type: 'fallback_exhausted',
+          code: 'network_unavailable',
+          retryable: true,
+        });
+      }
+      expect(circuitOpens(events)).toEqual([]);
+
+      const back = await startRealSdkServer([openaiAnswer], Number(new URL(openaiUrl).port));
+      servers.push(back);
+      await expect(llm.call({ userContent: 'hi', jsonMode: false })).resolves.toBe('back online');
+    });
+
+    it('fails as network_unavailable when every stream fails to open', async () => {
+      const llm = new VernLLM({
+        ...openaiTarget(await unreachableUrl()),
+        maxRetries: 0,
+        fallback: [anthropicTarget(await unreachableUrl())],
+      });
+
+      await expect(
+        llm.call({ userContent: 'hi', jsonMode: false, stream: true }),
+      ).rejects.toMatchObject({ code: 'network_unavailable' });
+    });
+
+    it('counts the primary when only it is unreachable and the fallback answers', async () => {
+      const anthropicServer = await mockServer({
+        body: {
+          id: 'msg_1',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-test',
+          content: [{ type: 'text', text: 'answer from Anthropic' }],
+          usage: { input_tokens: 10, output_tokens: 4 },
+        },
+      });
+      const events: VernLLMEvent[] = [];
+      const llm = new VernLLM({
+        ...openaiTarget(await unreachableUrl()),
+        maxRetries: 0,
+        fallback: [anthropicTarget(anthropicServer.url)],
+        onEvent: (event) => events.push(event),
+      });
+
+      await expect(llm.call({ userContent: 'hi', jsonMode: false })).resolves.toBe(
+        'answer from Anthropic',
+      );
+      expect(circuitOpens(events)).toEqual(['openai']);
+    });
+
+    it('counts both when the fallback answers with a server error', async () => {
+      const anthropicServer = await mockServer({
+        status: 500,
+        body: { type: 'error', error: { type: 'api_error', message: 'anthropic down' } },
+      });
+      const events: VernLLMEvent[] = [];
+      const llm = new VernLLM({
+        ...openaiTarget(await unreachableUrl()),
+        maxRetries: 0,
+        fallback: [anthropicTarget(anthropicServer.url)],
+        onEvent: (event) => events.push(event),
+      });
+
+      await expect(llm.call({ userContent: 'hi', jsonMode: false })).rejects.toMatchObject({
+        code: 'fallback_exhausted',
+      });
+      // The primary's deferred failure is recorded once the chain ends, so after the fallback's.
+      expect(circuitOpens(events).sort()).toEqual(['anthropic', 'openai']);
+    });
+
+    it('counts a lone target, since one failed connection cannot tell an outage apart', async () => {
+      const events: VernLLMEvent[] = [];
+      const llm = new VernLLM({
+        ...openaiTarget(await unreachableUrl()),
+        maxRetries: 0,
+        onEvent: (event) => events.push(event),
+      });
+
+      await expect(llm.call({ userContent: 'hi', jsonMode: false })).rejects.toMatchObject({
+        type: 'network',
+        code: 'connection_failed',
+      });
+      expect(circuitOpens(events)).toEqual(['openai']);
+    });
+
+    it('hands a half-open trial back uncounted, so the next offline call probes again', async () => {
+      const openaiServer = await mockServer({
+        status: 500,
+        body: { error: { message: 'openai down', type: 'server_error' } },
+      });
+      const llm = new VernLLM({
+        ...openaiTarget(openaiServer.url),
+        circuitBreaker: { threshold: 1, cooldownMs: 1 },
+        maxRetries: 0,
+        // The default threshold, so the first call's counted connection failure leaves it closed.
+        fallback: [{ ...anthropicTarget(await unreachableUrl()), circuitBreaker: true }],
+      });
+
+      // The 500 opens the primary; the machine then goes offline before its cooldown ends.
+      await llm.call({ userContent: 'hi', jsonMode: false }).catch(() => {});
+      await openaiServer.close();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      for (let i = 0; i < 2; i++) {
+        const error = (await llm
+          .call({ userContent: 'hi', jsonMode: false })
+          .catch((err: unknown) => err)) as FallbackExhaustedError;
+        expect(error.code).toBe('network_unavailable');
+        // Still a probe, not `circuit_open`: the trial was released, not recorded.
+        expect(error.attempts[0]?.error.type).toBe('network');
+      }
     });
   });
 });

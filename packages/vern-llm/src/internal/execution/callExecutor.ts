@@ -32,7 +32,7 @@ import { normalizeMaxRetries, validateMaxRetryAfterMs } from './utils/retry/retr
 import type { CircuitBreakerAdapter, CircuitBreakerCallContext } from '../../circuitBreaker.js';
 import type { Logger } from '../../logger.js';
 import type { RateLimiterAdapter } from '../../rateLimit.js';
-import type { LLMError } from '../../types/errors.js';
+import type { LLMError, LLMErrorCode } from '../../types/errors.js';
 import type {
   AdapterInfo,
   CallParams,
@@ -272,6 +272,20 @@ export class CallExecutor {
       this.logger,
       '[VernLLM] circuitBreaker.releaseTrial rejected',
       this.breaker?.releaseTrial?.(model ?? this.model, context),
+    );
+  }
+
+  /** Records a failure the attempt loop left to the fallback chain. */
+  recordBreakerFailure(
+    model: string | undefined,
+    context: CircuitBreakerCallContext,
+    code: LLMErrorCode,
+  ): void {
+    // Declared `void`, but a remote adapter may return a promise anyway.
+    reportRejection(
+      this.logger,
+      '[VernLLM] circuitBreaker.recordFailure rejected',
+      this.breaker?.recordFailure(model ?? this.model, context, code),
     );
   }
 

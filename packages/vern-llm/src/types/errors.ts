@@ -73,6 +73,8 @@ export type LLMErrorCode =
   | 'circuit_trial_in_flight'
   // Fallback (fallback_exhausted)
   | 'fallback_exhausted'
+  /** Every target failed to connect in the same call, so the machine is offline. Never counted toward the breaker. */
+  | 'network_unavailable'
   // Parsing (parse)
   | 'tool_arguments_parse_failed'
   | 'stream_frame_invalid'
