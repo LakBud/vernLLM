@@ -1,0 +1,344 @@
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+
+import {
+  fromGemini,
+  fromOpenAICompatible,
+  type GeminiClient,
+} from '../../../../src/adapters/index.js';
+import { defineTool, LLMError, type ToolCall } from '../../../../src/index.js';
+import { VernLLM } from '../../../../src/vernLLM.js';
+import { at, drain } from '../../../helpers.js';
+
+type GenerateContent = GeminiClient['models']['generateContent'];
+type GeminiParams = Parameters<GenerateContent>[0];
+type GeminiResult = Awaited<ReturnType<GenerateContent>>;
+
+const weatherTool = {
+  name: 'weather',
+  description: 'Gets the weather for a city',
+  parameters: { type: 'object', properties: { city: { type: 'string' } } },
+};
+const timeTool = {
+  name: 'time',
+  description: 'Gets the time in a city',
+  parameters: { type: 'object', properties: { city: { type: 'string' } } },
+};
+
+const signed = (thoughtSignature: string) => ({ gemini: { thoughtSignature } });
+
+function modelParts(parts: unknown[]): GeminiResult {
+  return { candidates: [{ content: { parts: parts as never } }] };
+}
+
+const answer = modelParts([{ text: 'done' }]);
+
+/** A fake Gemini client answering with `responses` in order, recording each request. */
+function fakeGemini(...responses: GeminiResult[]) {
+  const generateContent = vi.fn<GenerateContent>(async () => responses.shift() ?? answer);
+
+  return { client: { models: { generateContent } } satisfies GeminiClient, generateContent };
+}
+
+function sentContents(generateContent: { mock: { calls: [GeminiParams][] } }, index: number) {
+  return at(generateContent.mock.calls, index)[0].contents;
+}
+
+/** The JSON round trip an application storing history between turns performs. */
+const stored = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+describe('Gemini tool call replay through VernLLM', () => {
+  it('keeps a parallel pair signed only on its first call, and orders the results by call', async () => {
+    const { client, generateContent } = fakeGemini(
+      modelParts([
+        {
+          functionCall: { id: 'a', name: 'weather', args: { city: 'Oslo' } },
+          thoughtSignature: 'sig-a',
+        },
+        { functionCall: { id: 'b', name: 'time', args: { city: 'Oslo' } } },
+      ]),
+    );
+    const llm = new VernLLM({ client: fromGemini(client), model: 'gemini-test' });
+
+    const first = await llm.call({ userContent: 'Oslo?', tools: [weatherTool, timeTool] });
+    if (first.type !== 'tool_calls') throw new Error('expected tool calls');
+
+    expect(first.toolCalls[0]?.providerMetadata).toEqual(signed('sig-a'));
+    expect(first.toolCalls[1]).not.toHaveProperty('providerMetadata');
+
+    await llm.call({
+      userContent: 'Oslo?',
+      tools: [weatherTool, timeTool],
+      history: [
+        { role: 'assistant', toolCalls: stored(first.toolCalls) },
+        {
+          role: 'tool',
+          // Finished in the other order, as parallel work often does.
+          toolResults: [
+            { toolCallId: 'b', content: '12:00' },
+            { toolCallId: 'a', content: { temp: -3 } },
+          ],
+        },
+      ],
+    });
+
+    const contents = sentContents(generateContent, 1);
+    expect(contents[0]).toEqual({
+      role: 'model',
+      parts: [
+        {
+          functionCall: { id: 'a', name: 'weather', args: { city: 'Oslo' } },
+          thoughtSignature: 'sig-a',
+        },
+        { functionCall: { id: 'b', name: 'time', args: { city: 'Oslo' } } },
+      ],
+    });
+    expect(contents[1]).toEqual({
+      role: 'user',
+      parts: [
+        { functionResponse: { id: 'a', name: 'weather', response: { temp: -3 } } },
+        { functionResponse: { id: 'b', name: 'time', response: { output: '12:00' } } },
+      ],
+    });
+  });
+
+  it('keeps each sequential step its own signature when names and synthesized ids repeat', async () => {
+    // Before Gemini 3 there is no native id, so both steps synthesize `weather#0`.
+    const { client, generateContent } = fakeGemini(
+      modelParts([
+        { functionCall: { name: 'weather', args: { city: 'A' } }, thoughtSignature: 's1' },
+      ]),
+      modelParts([
+        { functionCall: { name: 'weather', args: { city: 'B' } }, thoughtSignature: 's2' },
+      ]),
+    );
+    const llm = new VernLLM({ client: fromGemini(client), model: 'gemini-test' });
+
+    const step1 = await llm.call({ userContent: 'A then B', tools: [weatherTool] });
+    if (step1.type !== 'tool_calls') throw new Error('expected tool calls');
+    const history1 = [
+      { role: 'assistant' as const, toolCalls: stored(step1.toolCalls) },
+      { role: 'tool' as const, toolResults: [{ toolCallId: 'weather#0', content: 'cold' }] },
+    ];
+
+    const step2 = await llm.call({
+      userContent: 'A then B',
+      tools: [weatherTool],
+      history: history1,
+    });
+    if (step2.type !== 'tool_calls') throw new Error('expected tool calls');
+
+    await llm.call({
+      userContent: 'A then B',
+      tools: [weatherTool],
+      history: [
+        ...history1,
+        { role: 'assistant', toolCalls: stored(step2.toolCalls) },
+        { role: 'tool', toolResults: [{ toolCallId: 'weather#0', content: 'warm' }] },
+      ],
+    });
+
+    const contents = sentContents(generateContent, 2);
+    expect(contents.filter((c) => c.role === 'model')).toEqual([
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: { id: 'weather#0', name: 'weather', args: { city: 'A' } },
+            thoughtSignature: 's1',
+          },
+        ],
+      },
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: { id: 'weather#0', name: 'weather', args: { city: 'B' } },
+            thoughtSignature: 's2',
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('sends unsigned legacy history unchanged, with no signature field', async () => {
+    const { client, generateContent } = fakeGemini(answer);
+    const llm = new VernLLM({ client: fromGemini(client), model: 'gemini-test' });
+
+    await llm.call({
+      userContent: 'Oslo?',
+      tools: [weatherTool],
+      history: [
+        {
+          role: 'assistant',
+          toolCalls: [{ id: 'c', name: 'weather', arguments: { city: 'Oslo' } }],
+        },
+        { role: 'tool', toolResults: [{ toolCallId: 'c', content: 'cold' }] },
+      ],
+    });
+
+    expect(sentContents(generateContent, 0)[0]).toEqual({
+      role: 'model',
+      parts: [{ functionCall: { id: 'c', name: 'weather', args: { city: 'Oslo' } } }],
+    });
+  });
+
+  it('keeps the signature when argumentsSchema transforms the arguments', async () => {
+    const { client } = fakeGemini(
+      modelParts([
+        {
+          functionCall: { id: 'a', name: 'weather', args: { city: 'oslo' } },
+          thoughtSignature: 's',
+        },
+      ]),
+    );
+    const llm = new VernLLM({ client: fromGemini(client), model: 'gemini-test' });
+    const tool = defineTool({
+      ...weatherTool,
+      argumentsSchema: z.object({ city: z.string().transform((city) => city.toUpperCase()) }),
+    });
+
+    const result = await llm.call({ userContent: 'Oslo?', tools: [tool] });
+
+    expect(result).toEqual({
+      type: 'tool_calls',
+      toolCalls: [
+        { id: 'a', name: 'weather', arguments: { city: 'OSLO' }, providerMetadata: signed('s') },
+      ],
+    });
+  });
+
+  it('replays the signature from a cache hit and to an in-flight joiner', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const generateContent = vi.fn<GenerateContent>();
+    const generateContentStream = vi.fn(async () => {
+      await gate;
+      return (async function* () {
+        yield modelParts([
+          {
+            functionCall: { id: 'a', name: 'weather', args: { city: 'Oslo' } },
+            thoughtSignature: 's',
+          },
+        ]);
+      })();
+    });
+    const llm = new VernLLM({
+      client: fromGemini({ models: { generateContent, generateContentStream } }),
+      model: 'gemini-test',
+    });
+    const cached = () =>
+      llm.cachedCall({
+        cacheKey: 'weather',
+        ttl: 60,
+        call: { userContent: 'Oslo?', tools: [weatherTool], stream: true },
+      });
+
+    // Both start before the stream opens, so the second joins the first in flight.
+    const pending = [cached(), cached()];
+    release();
+    const [owner, joiner] = await Promise.all(pending);
+
+    const expectedDelta = {
+      type: 'tool_call_delta',
+      index: 0,
+      id: 'a',
+      name: 'weather',
+      argsDelta: '{"city":"Oslo"}',
+      complete: true,
+      providerMetadata: signed('s'),
+    };
+
+    await drain(owner!.chunks);
+    expect(await drain(joiner!.chunks)).toEqual([expectedDelta]);
+
+    const hit = await cached();
+    expect(await drain(hit.chunks)).toEqual([expectedDelta]);
+    await expect(hit.finalResult).resolves.toMatchObject({
+      toolCalls: [{ providerMetadata: signed('s') }],
+    });
+    expect(generateContentStream).toHaveBeenCalledTimes(1);
+    expect(generateContent).not.toHaveBeenCalled();
+  });
+
+  it('sends the signature only to the Gemini target, never to an OpenAI-compatible fallback', async () => {
+    const gemini = vi.fn<GenerateContent>(async () => {
+      throw Object.assign(new Error('unavailable'), { status: 503 });
+    });
+    const openai = vi.fn(async (_params: Record<string, unknown>) => ({
+      choices: [{ message: { content: 'from fallback' } }],
+    }));
+    const llm = new VernLLM({
+      client: fromGemini({ models: { generateContent: gemini } }),
+      model: 'gemini-test',
+      maxRetries: 0,
+      fallback: {
+        client: fromOpenAICompatible({ chat: { completions: { create: openai } } }),
+        model: 'gpt-test',
+        maxRetries: 0,
+      },
+    });
+    const toolCalls: ToolCall[] = [
+      { id: 'a', name: 'weather', arguments: { city: 'Oslo' }, providerMetadata: signed('s') },
+    ];
+    const history = [
+      { role: 'assistant' as const, toolCalls },
+      { role: 'tool' as const, toolResults: [{ toolCallId: 'a', content: 'cold' }] },
+    ];
+
+    const result = await llm.call({ userContent: 'Oslo?', tools: [weatherTool], history });
+
+    expect(result).toEqual({ type: 'content', content: 'from fallback' });
+    expect(at(gemini.mock.calls, 0)[0].contents[0]?.parts[0]).toMatchObject({
+      thoughtSignature: 's',
+    });
+    const fallbackBody = JSON.stringify(at(openai.mock.calls, 0)[0]);
+    expect(fallbackBody).not.toContain('providerMetadata');
+    expect(fallbackBody).not.toContain('thoughtSignature');
+    // The caller's history is left as it was.
+    expect(toolCalls[0]?.providerMetadata).toEqual(signed('s'));
+  });
+
+  it('leaves the signature out of request snapshots without changing what is sent', async () => {
+    const generateContent = vi
+      .fn<GenerateContent>()
+      .mockRejectedValue(Object.assign(new Error('busy'), { status: 503 }));
+    const llm = new VernLLM({
+      client: fromGemini({ models: { generateContent } }),
+      model: 'gemini-test',
+      maxRetries: 1,
+      baseDelayMs: 1,
+    });
+
+    const failed = await llm
+      .call({
+        userContent: 'Oslo?',
+        tools: [weatherTool],
+        history: [
+          {
+            role: 'assistant',
+            toolCalls: [
+              { id: 'a', name: 'weather', arguments: {}, providerMetadata: signed('s') },
+              { id: 'b', name: 'weather', arguments: {} },
+            ],
+          },
+          {
+            role: 'tool',
+            toolResults: [
+              { toolCallId: 'a', content: '1' },
+              { toolCallId: 'b', content: '2' },
+            ],
+          },
+        ],
+      })
+      .catch((error: unknown) => error);
+
+    expect(failed).toBeInstanceOf(LLMError);
+    const snapshot = JSON.stringify((failed as LLMError).attempts?.[0]?.request?.body);
+    expect(snapshot).toContain('"tool_calls"');
+    expect(snapshot).not.toContain('providerMetadata');
+    expect(at(generateContent.mock.calls, 0)[0].contents[0]?.parts[0]).toMatchObject({
+      thoughtSignature: 's',
+    });
+  });
+});

@@ -1,6 +1,6 @@
 import { LLMError } from '../../../../types/errors.js';
 
-import type { StreamChunk, WireToolCall } from '../../../../types/index.js';
+import type { StreamChunk, ToolCallMetadata, WireToolCall } from '../../../../types/index.js';
 
 // Bound provider-controlled tool accumulation independently of the unread
 // chunk buffer: one stream can otherwise create unlimited map entries or
@@ -15,6 +15,7 @@ export interface ToolCallDelta {
   name?: string;
   argumentsDelta?: string;
   complete?: boolean;
+  providerMetadata?: ToolCallMetadata;
 }
 
 /** Accumulates streamed tool call deltas, returned by `createToolCallAccumulator`. */
@@ -37,7 +38,10 @@ export interface ToolCallAccumulator {
  * promise.
  */
 export function createToolCallAccumulator(): ToolCallAccumulator {
-  const entries = new Map<number, { id?: string; name?: string; args: string }>();
+  const entries = new Map<
+    number,
+    { id?: string; name?: string; args: string; providerMetadata?: ToolCallMetadata }
+  >();
 
   function apply(delta: ToolCallDelta): StreamChunk {
     let entry = entries.get(delta.index);
@@ -67,6 +71,7 @@ export function createToolCallAccumulator(): ToolCallAccumulator {
 
     entry.id ??= delta.id;
     entry.name ??= delta.name;
+    entry.providerMetadata ??= delta.providerMetadata;
     entry.args += argumentsDelta;
     entries.set(delta.index, entry);
 
@@ -77,6 +82,7 @@ export function createToolCallAccumulator(): ToolCallAccumulator {
       name: delta.name,
       argsDelta: delta.argumentsDelta,
       complete: delta.complete,
+      ...(delta.providerMetadata ? { providerMetadata: delta.providerMetadata } : {}),
     };
   }
 
@@ -89,6 +95,7 @@ export function createToolCallAccumulator(): ToolCallAccumulator {
         id: entry.id ?? '',
         type: 'function' as const,
         function: { name: entry.name ?? '', arguments: entry.args },
+        ...(entry.providerMetadata ? { providerMetadata: entry.providerMetadata } : {}),
       }));
   }
 

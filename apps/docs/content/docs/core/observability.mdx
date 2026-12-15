@@ -133,8 +133,8 @@ Emitted immediately before VernLLM waits for the retry backoff delay, one event 
 `attempt` is the retry ordinal starting at `1`, the first retry is `1`, not the overall attempt
 count including the original try. `model` is the model actually resolved for the call, honoring a
 per call `model` override rather than always the instance default. `retryAfterHonored` is `true`
-when `delayMs` came from a `Retry-After` header on the failed attempt rather than computed
-exponential backoff. See [Retries](/docs/core/retries) for the backoff and
+when `delayMs` came from the failed attempt's `Retry-After` header or Gemini `RetryInfo` body
+rather than computed exponential backoff. See [Retries](/docs/core/retries) for the backoff and
 `Retry-After` mechanics this event is reporting on.
 
 ### `circuit_state`

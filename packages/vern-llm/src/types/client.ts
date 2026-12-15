@@ -1,6 +1,7 @@
 import type { Logger } from '../logger.js';
 import type { ContentBlock, ThinkingBlock } from './call.js';
 import type { WireStreamChunk } from './stream.js';
+import type { ToolCallMetadata } from './tools.js';
 
 /** A tool call as it appears on the wire, OpenAI's `function`-wrapped shape. */
 export interface WireToolCall {
@@ -11,6 +12,8 @@ export interface WireToolCall {
     /** JSON-encoded arguments, matching every OpenAI-compatible provider's wire format. */
     arguments: string;
   };
+  /** On a request, only the called adapter's namespace. */
+  providerMetadata?: ToolCallMetadata;
 }
 
 /** One entry of `LLMClient`'s `messages` array, named so callers building it can annotate against it. */

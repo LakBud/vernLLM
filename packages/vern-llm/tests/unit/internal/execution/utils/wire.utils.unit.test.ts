@@ -4,6 +4,7 @@ import {
   toWireTools,
   toWireToolCalls,
   parseWireToolCalls,
+  withoutReplayMetadata,
 } from '../../../../../src/internal/execution/utils/wire.utils.js';
 import { LLMError } from '../../../../../src/types/errors.js';
 
@@ -146,5 +147,99 @@ describe('parseWireToolCalls', () => {
     expect(() =>
       parseWireToolCalls([wireCall('call_1', 'bad', '{oops'), wireCall('call_2', 'good', '{}')]),
     ).toThrow(LLMError);
+  });
+});
+
+describe('tool call replay metadata', () => {
+  const metadata = { gemini: { thoughtSignature: 'sig' } };
+  const call: ToolCall = { id: 'a', name: 'weather', arguments: {}, providerMetadata: metadata };
+
+  it("keeps only the called adapter's namespace, as a copy", () => {
+    const [wire] = toWireToolCalls([call], 'gemini');
+
+    expect(wire?.providerMetadata).toEqual(metadata);
+    expect(wire?.providerMetadata?.gemini).not.toBe(metadata.gemini);
+  });
+
+  it('leaves it out for any other adapter, a custom client or no adapter name', () => {
+    for (const adapterName of ['openai-compatible', 'custom', 'toString', undefined]) {
+      expect(toWireToolCalls([call], adapterName)[0]).not.toHaveProperty('providerMetadata');
+    }
+  });
+
+  it('leaves it out when the namespace is missing or not an object', () => {
+    const malformed = {
+      ...call,
+      providerMetadata: { gemini: 'sig' },
+    } as unknown as ToolCall;
+
+    expect(toWireToolCalls([{ ...call, providerMetadata: {} }], 'gemini')[0]).not.toHaveProperty(
+      'providerMetadata',
+    );
+    expect(toWireToolCalls([malformed], 'gemini')[0]).not.toHaveProperty('providerMetadata');
+  });
+
+  it('carries it from a wire call onto the parsed ToolCall, and omits it when absent', () => {
+    const [signed, unsigned] = parseWireToolCalls([
+      {
+        id: 'a',
+        type: 'function',
+        function: { name: 'weather', arguments: '{}' },
+        providerMetadata: metadata,
+      },
+      { id: 'b', type: 'function', function: { name: 'weather', arguments: '{}' } },
+    ]);
+
+    expect(signed?.providerMetadata).toBe(metadata);
+    expect(unsigned).not.toHaveProperty('providerMetadata');
+  });
+});
+
+describe('withoutReplayMetadata', () => {
+  it('returns the request itself when nothing carries metadata', () => {
+    const plain = {
+      messages: [
+        { role: 'user', content: 'hi' },
+        null,
+        { role: 'assistant', tool_calls: [{ id: 'a' }, null] },
+      ],
+    };
+
+    expect(withoutReplayMetadata(plain)).toBe(plain);
+    expect(withoutReplayMetadata(null)).toBeNull();
+    const noMessages = { messages: 'not an array' };
+    expect(withoutReplayMetadata(noMessages)).toBe(noMessages);
+  });
+
+  it('strips it from a copy, leaving the original request and other entries untouched', () => {
+    const user = { role: 'user', content: 'hi' };
+    const unsigned = { id: 'b', type: 'function' };
+    const request = {
+      model: 'm',
+      messages: [
+        user,
+        {
+          role: 'assistant',
+          tool_calls: [
+            { id: 'a', type: 'function', providerMetadata: { gemini: { thoughtSignature: 's' } } },
+            unsigned,
+          ],
+        },
+      ],
+    };
+    const original = structuredClone(request);
+
+    const copy = withoutReplayMetadata(request);
+
+    expect(copy).toEqual({
+      model: 'm',
+      messages: [
+        user,
+        { role: 'assistant', tool_calls: [{ id: 'a', type: 'function' }, unsigned] },
+      ],
+    });
+    expect(copy.messages[0]).toBe(user);
+    expect((copy.messages[1] as { tool_calls: unknown[] }).tool_calls[1]).toBe(unsigned);
+    expect(request).toEqual(original);
   });
 });

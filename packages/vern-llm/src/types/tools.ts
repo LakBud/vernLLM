@@ -31,9 +31,22 @@ export function defineTool<const Name extends string, Args = unknown>(
   return tool;
 }
 
+/** Provider data a replayed tool call must carry back, keyed by adapter. */
+export type ToolCallMetadata = {
+  gemini?: { thoughtSignature: string };
+};
+
 /** Maps a single `ToolDefinition` to its matching `ToolCall` shape. */
 type ToolCallFor<T> =
-  T extends ToolDefinition<infer N, infer A> ? { id: string; name: N; arguments: A } : never;
+  T extends ToolDefinition<infer N, infer A>
+    ? {
+        id: string;
+        name: N;
+        arguments: A;
+        /** Keep it when rebuilding a call for `history`. */
+        providerMetadata?: ToolCallMetadata;
+      }
+    : never;
 
 /**
  * One tool call from the model. With a literal `Tools` tuple this is a union keyed by `name`, so

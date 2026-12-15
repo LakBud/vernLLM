@@ -1,4 +1,9 @@
-import { LLMError, type ContentBlock, type LLMClient } from '../../types/index.js';
+import {
+  LLMError,
+  type ContentBlock,
+  type LLMClient,
+  type WireToolCall,
+} from '../../types/index.js';
 import { assertSupportedImageMimeType } from '../internal/imageFormat.js';
 import {
   budgetTokensToEffort,
@@ -105,6 +110,7 @@ function toGeminiContent(
           name: tc.function.name,
           args: parseToolArguments(tc.function.arguments, tc.function.name),
         },
+        ...thoughtSignatureOf(tc),
       })),
     );
 
@@ -118,6 +124,12 @@ function toGeminiContent(
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: Array.isArray(m.content) ? toGeminiParts(m.content) : [{ text: m.content ?? '' }],
   };
+}
+
+function thoughtSignatureOf(tc: WireToolCall): { thoughtSignature?: string } {
+  const thoughtSignature = tc.providerMetadata?.gemini?.thoughtSignature;
+
+  return typeof thoughtSignature === 'string' ? { thoughtSignature } : {};
 }
 
 function parseToolArguments(text: string, toolName: string): Record<string, unknown> {
@@ -159,16 +171,30 @@ function parseToolResult(text: string): Record<string, unknown> {
   return { output: parsed };
 }
 
-/** Gemini expects parallel tool results as parts of one user entry, so a run of them is merged. */
-function mergeConsecutiveFunctionResponses(
-  contents: { role: 'user' | 'model'; parts: GeminiPart[] }[],
-): { role: 'user' | 'model'; parts: GeminiPart[] }[] {
-  const isFunctionResponseOnly = (
-    c: (typeof contents)[number],
-  ): c is { role: 'user'; parts: GeminiPart[] } =>
-    c.role === 'user' && c.parts.length > 0 && c.parts.every((p) => 'functionResponse' in p);
+type GeminiContent = { role: 'user' | 'model'; parts: GeminiPart[] };
+type FunctionResponsePart = Extract<GeminiPart, { functionResponse: unknown }>;
 
-  const merged: (typeof contents)[number][] = [];
+const isFunctionResponseOnly = (
+  c: GeminiContent,
+): c is { role: 'user'; parts: FunctionResponsePart[] } =>
+  c.role === 'user' && c.parts.length > 0 && c.parts.every((p) => 'functionResponse' in p);
+
+/** Puts results in the order of the calls they answer. A result with no matching call goes last. */
+function sortByCallOrder(results: FunctionResponsePart[], calls: GeminiPart[]): void {
+  const callIds = calls.flatMap((part) => ('functionCall' in part ? [part.functionCall.id] : []));
+  const lastPosition = callIds.length;
+
+  const positionOf = (result: FunctionResponsePart) => {
+    const callIndex = callIds.indexOf(result.functionResponse.id);
+    return callIndex === -1 ? lastPosition : callIndex;
+  };
+
+  results.sort((a, b) => positionOf(a) - positionOf(b));
+}
+
+/** Gemini expects parallel tool results as parts of one user entry, so a run of them is merged. */
+function mergeConsecutiveFunctionResponses(contents: GeminiContent[]): GeminiContent[] {
+  const merged: GeminiContent[] = [];
 
   for (const c of contents) {
     const prev = merged.at(-1);
@@ -179,6 +205,11 @@ function mergeConsecutiveFunctionResponses(
       merged.push(c);
     }
   }
+
+  merged.forEach((c, index) => {
+    const prev = merged[index - 1];
+    if (prev?.role === 'model' && isFunctionResponseOnly(c)) sortByCallOrder(c.parts, prev.parts);
+  });
 
   return merged;
 }

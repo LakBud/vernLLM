@@ -358,7 +358,7 @@ describe('recoverDelay, maxRetryAfterMs', () => {
 });
 
 describe('waitForRetry', () => {
-  it('clamps a delay beyond the setTimeout range instead of firing almost at once', async () => {
+  it('waits one full timer step for Infinity instead of firing almost at once or hanging', async () => {
     vi.useFakeTimers();
     try {
       let resolved = false;

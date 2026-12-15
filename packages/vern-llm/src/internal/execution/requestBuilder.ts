@@ -23,6 +23,8 @@ export interface RequestBuilderOptions {
    * `true` for every built-in adapter except `fromAnthropic`/`fromBedrock`.
    */
   supportsJsonObjectMode: boolean;
+  /** Selects the `providerMetadata` namespace replayed tool calls keep. */
+  adapterName?: string;
 }
 
 /**
@@ -37,6 +39,7 @@ export class RequestBuilder {
   private readonly defaultReasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
   private readonly defaultBudgetTokens?: number;
   private readonly supportsJsonObjectMode: boolean;
+  private readonly adapterName?: string;
 
   constructor(options: RequestBuilderOptions) {
     this.model = options.model;
@@ -45,6 +48,7 @@ export class RequestBuilder {
     this.defaultReasoningEffort = options.defaultReasoningEffort;
     this.defaultBudgetTokens = options.defaultBudgetTokens;
     this.supportsJsonObjectMode = options.supportsJsonObjectMode;
+    this.adapterName = options.adapterName;
   }
 
   /** Applies per-call defaults and shapes params into the client's request object. */
@@ -94,7 +98,7 @@ export class RequestBuilder {
       ...(tools ? { tool_choice: buildWireToolChoice(toolChoice) } : {}),
       messages: [
         ...(systemPrompt ? [{ role: 'system' as const, content: systemPrompt }] : []),
-        ...history.flatMap((turn): WireMessage[] => turnToWireMessages(turn)),
+        ...history.flatMap((turn): WireMessage[] => turnToWireMessages(turn, this.adapterName)),
         { role: 'user' as const, content: userContent },
       ] satisfies WireMessage[],
     };

@@ -7,7 +7,7 @@ import type {
   LLMRequestShape,
   ThinkingBlock,
 } from './call.js';
-import type { ToolDefinition } from './tools.js';
+import type { ToolCallMetadata, ToolDefinition } from './tools.js';
 import type { TokenUsage } from './usage.js';
 
 /** One incremental unit of a streaming response, as delivered to the caller. */
@@ -24,6 +24,7 @@ export type StreamChunk =
        * cache replays.
        */
       complete?: boolean;
+      providerMetadata?: ToolCallMetadata;
     }
   | { type: 'usage'; usage: TokenUsage };
 
@@ -118,6 +119,7 @@ export type WireStreamChunk =
       argumentsDelta?: string;
       /** Same meaning as `StreamChunk`'s `tool_call_delta.complete`. */
       complete?: boolean;
+      providerMetadata?: ToolCallMetadata;
     }
   | {
       type: 'usage';

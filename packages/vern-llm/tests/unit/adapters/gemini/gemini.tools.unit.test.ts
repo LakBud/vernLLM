@@ -704,3 +704,47 @@ describe('fromGemini, tools', () => {
     });
   });
 });
+
+describe('fromGemini, function response order', () => {
+  async function sentContents(
+    messages: Parameters<
+      ReturnType<typeof fromGemini>['chat']['completions']['create']
+    >[0]['messages'],
+  ) {
+    const { client, generateContent } = makeFakeGeminiClient('ok');
+
+    await fromGemini(client).chat.completions.create(
+      { model: 'gemini-test', max_tokens: 10, messages },
+      { signal: new AbortController().signal },
+    );
+
+    return generateContent.mock.calls[0]![0].contents;
+  }
+
+  const call = (id: string) => ({
+    id,
+    type: 'function' as const,
+    function: { name: 'f', arguments: '{}' },
+  });
+  const result = (id: string) => ({ role: 'tool' as const, tool_call_id: id, content: id });
+  const responseIds = (contents: Awaited<ReturnType<typeof sentContents>>) =>
+    contents.at(-1)!.parts.map((p) => ('functionResponse' in p ? p.functionResponse.id : p));
+
+  it('keeps the first position of a repeated call id, with unknown ids after the matched ones', async () => {
+    const contents = await sentContents([
+      { role: 'assistant', tool_calls: [call('a'), call('b'), call('a')] },
+      result('x'),
+      result('b'),
+      result('a'),
+    ]);
+
+    expect(responseIds(contents)).toEqual(['a', 'b', 'x']);
+  });
+
+  it('leaves results in their given order when no model entry precedes them', async () => {
+    expect(responseIds(await sentContents([result('b'), result('a')]))).toEqual(['b', 'a']);
+    expect(
+      responseIds(await sentContents([{ role: 'user', content: 'hi' }, result('b'), result('a')])),
+    ).toEqual(['b', 'a']);
+  });
+});

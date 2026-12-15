@@ -34,6 +34,7 @@ export function buildReplayChunks<T>(
           // A replay is always the whole value in one shot, never a
           // fragment, same as Gemini's one-shot tool_call_delta chunks.
           complete: true,
+          ...(toolCall.providerMetadata ? { providerMetadata: toolCall.providerMetadata } : {}),
         });
       });
 
