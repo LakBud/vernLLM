@@ -66,9 +66,28 @@ exact string onto `ToolCall.providerMetadata.gemini.thoughtSignature`, for `call
 `stream: true`, and writes it back on the same part when the call is replayed in `history`:
 
 ```ts title="gemini-tool-replay.ts"
+import { defineTool, type ToolResult } from 'vern-llm';
+
+const weatherTool = defineTool({
+  name: 'get_weather',
+  description: 'Gets the current weather for a city',
+  parameters: {
+    type: 'object',
+    properties: { city: { type: 'string' } },
+    required: ['city'],
+  },
+});
+
 const first = await llm.call({ userContent: 'Weather in Oslo?', tools: [weatherTool] });
 
 if (first.type === 'tool_calls') {
+  const toolResults: ToolResult[] = await Promise.all(
+    first.toolCalls.map(async (call) => ({
+      toolCallId: call.id,
+      content: await getWeather(call.arguments),
+    })),
+  );
+
   const final = await llm.call({
     userContent: 'Weather in Oslo?',
     tools: [weatherTool],

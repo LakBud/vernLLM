@@ -1,4 +1,5 @@
 import { LLMError, type LLMRequestSnapshot, type RetryAttempt } from '../../../../types/errors.js';
+import { MAX_TIMER_DELAY_MS } from '../deadline.utils.js';
 import { DEFAULT_MAX_DELAY_MS, extractRetryAfterMs } from './retryAfter.utils.js';
 import { clampTimeoutMs } from './timeout.utils.js';
 
@@ -45,25 +46,38 @@ export function getBackoffDelay(
   return fullJitter(exp);
 }
 
-/** Waits `delay` ms before a retry. Rejects as aborted at once when `signal` fires. */
+/**
+ * Waits `delay` ms before a retry, past the setTimeout range too. Rejects as aborted at once when
+ * `signal` fires.
+ */
 export async function waitForRetry(delay: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     throw new LLMError('Operation aborted', 'aborted');
   }
 
   await new Promise<void>((resolve, reject) => {
+    // setTimeout wraps a delay past its range to ~1ms, so a long wait runs as timer sized steps.
+    // Infinity can't be waited out, so it gets one full step instead of hanging forever.
+    let remaining = delay === Infinity ? MAX_TIMER_DELAY_MS : delay;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
     const onAbort = () => {
       clearTimeout(timer);
       reject(new LLMError('Operation aborted', 'aborted'));
     };
 
-    // A Retry-After cap of Infinity can hand over a delay setTimeout would
-    // wrap to ~1ms, the opposite of the wait the provider asked for.
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, clampTimeoutMs(delay));
+    const schedule = () => {
+      const step = clampTimeoutMs(remaining);
+      remaining -= step;
 
+      timer = setTimeout(() => {
+        if (remaining > 0) return schedule();
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, step);
+    };
+
+    schedule();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }

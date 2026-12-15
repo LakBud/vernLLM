@@ -13,20 +13,22 @@ import type { LLMError, VernLLMEvent } from '../../../../src/types/index.js';
 
 type GenerateContent = GeminiClient['models']['generateContent'];
 
-const RETRY_BODY = JSON.stringify({
-  error: {
-    code: 429,
-    status: 'RESOURCE_EXHAUSTED',
-    message: 'rate limited',
-    details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '30s' }],
-  },
-});
+const retryBody = (retryDelay = '30s') =>
+  JSON.stringify({
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'rate limited',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay }],
+    },
+  });
 
 /** The error `@google/genai` throws for a 429 response: the body as its message, no headers. */
-const httpError = () => new ApiError({ message: RETRY_BODY, status: 429 });
+const httpError = (retryDelay?: string) =>
+  new ApiError({ message: retryBody(retryDelay), status: 429 });
 /** The error it throws for an error event inside a stream. */
 const streamError = () =>
-  new ApiError({ message: `got status: RESOURCE_EXHAUSTED. ${RETRY_BODY}`, status: 429 });
+  new ApiError({ message: `got status: RESOURCE_EXHAUSTED. ${retryBody()}`, status: 429 });
 
 const ok = { candidates: [{ content: { parts: [{ text: 'ok' }] } }] };
 
@@ -72,6 +74,33 @@ describe('Gemini RetryInfo through VernLLM retries', () => {
     expect(retryEvents(events)).toMatchObject([
       { delayMs: 30_000, retryAfterHonored: true, error: { retryAfterMs: 30_000 } },
     ]);
+  });
+
+  it('waits a delay past the setTimeout range in full under an Infinity cap', async () => {
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+    const generateContent = vi
+      .fn<GenerateContent>()
+      .mockRejectedValueOnce(httpError(`${thirtyDaysMs / 1000}s`))
+      .mockResolvedValueOnce(ok);
+    const llm = new VernLLM({
+      client: fromGemini({ models: { generateContent } }),
+      model: 'gemini-test',
+      maxRetries: 1,
+      maxRetryAfterMs: Infinity,
+    });
+
+    const result = llm.call({ userContent: 'hi', jsonMode: false });
+
+    // Past one full timer step (2^31 - 1 ms), the wait keeps going.
+    await vi.advanceTimersByTimeAsync(2_147_483_647 + 1);
+    expect(generateContent).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(thirtyDaysMs - 2_147_483_647 - 2);
+    expect(generateContent).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(generateContent).toHaveBeenCalledTimes(2);
+    await expect(result).resolves.toBe('ok');
   });
 
   it('applies the target cap once, and retries at once under a zero cap', async () => {
