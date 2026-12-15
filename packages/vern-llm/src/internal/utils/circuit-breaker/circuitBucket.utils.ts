@@ -37,7 +37,16 @@ export interface CircuitBucket {
   consecutiveFailures: number;
   openedAt: number;
   /** Non null only while `state` is half-open. */
-  trial: { slotsRemaining: number; successes: number; failures: number } | null;
+  /**
+   * `holders` are the `state`s of calls holding a slot in this trial, kept per trial so a call
+   * holding trials in several breakers at once (a fallback chain) keeps every one.
+   */
+  trial: {
+    slotsRemaining: number;
+    successes: number;
+    failures: number;
+    holders: WeakSet<object>;
+  } | null;
   /** Times this bucket has reopened after a failed trial. Feeds `cooldownBackoff`. */
   reopenCount: number;
   /** Failure counts by `LLMErrorCode`, `'unknown'` for a missing code. Attribution only. */
@@ -69,16 +78,12 @@ export function keyFor(model: string | undefined): string {
   return model ?? UNLABELED_MODEL;
 }
 
-/** Maps a call's `state` to the trial object it claimed a slot in, so a stale permit can be told apart from a current one. */
-export const trialPermits = new WeakMap<object, object>();
-
-/** True if this outcome's call claimed a permit for `bucket`'s current trial. No `context` always counts, matching pre-permit-tracking behavior. */
+/** True if this outcome's call claimed a permit for `trial`, the bucket's current one. No `context` always counts, matching pre-permit-tracking behavior. */
 export function claimsCurrentTrial(
-  bucket: CircuitBucket,
+  trial: NonNullable<CircuitBucket['trial']>,
   context: CircuitBreakerCallContext | undefined,
 ): boolean {
-  if (!context) return true;
-  return trialPermits.get(context.state) === bucket.trial;
+  return !context || trial.holders.has(context.state);
 }
 
 /** Records `code` (or `'unknown'` if omitted) against `bucket.failuresByReason`. */

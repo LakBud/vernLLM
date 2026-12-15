@@ -183,6 +183,8 @@ function computeCountsTowardBreaker(
   // Not worth retrying, but the account fails every call until credit is added, so the breaker
   // should open and send calls straight to the fallback.
   if (code === 'provider_quota_exhausted') return true;
+  // Offline says nothing about any provider, so a breaker around a nested chain mustn't count it.
+  if (code === 'network_unavailable') return false;
   if (!computeRetryable(type, code)) return false;
   if (NON_BREAKER_TYPES.has(type)) return false;
   // The provider answered fine, the caller's max_tokens was too small.

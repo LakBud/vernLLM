@@ -19,6 +19,7 @@ import type {
   FallbackAttempt,
   FallbackOn,
   FinishReason,
+  LLMErrorSnapshot,
   MiddlewareStateBag,
   StreamChunk,
   TargetInfo,
@@ -188,8 +189,12 @@ export async function runFallbackChain<R>(
         const decision = isLastTarget ? 'stop' : policyDecision;
 
         if (decision === 'stop') {
-          // A lone target can't tell an outage from one unreachable provider.
-          offline = targets.length > 1 && deferred.length === targets.length;
+          // A lone target can't tell an outage from one unreachable provider. Judged on the
+          // normalized outcome, so an abort or any provider response on a retry rules it out.
+          offline =
+            targets.length > 1 &&
+            deferred.length === targets.length &&
+            fallbackAttempts.every(({ error }) => neverConnected(error));
 
           // A lone target (or a chain that stopped on its first failure)
           // throws its own error, unchanged from pre-fallback behavior.
@@ -227,6 +232,14 @@ export async function runFallbackChain<R>(
       else executor.recordBreakerFailure(model, context, 'connection_failed');
     }
   }
+}
+
+/** Whether a target failed to connect on every attempt, so no provider ever answered it. */
+function neverConnected(error: LLMErrorSnapshot): boolean {
+  return (
+    error.code === 'connection_failed' &&
+    (error.attempts ?? []).every((attempt) => attempt.error.code === 'connection_failed')
+  );
 }
 
 /**

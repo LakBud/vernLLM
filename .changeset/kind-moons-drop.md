@@ -2,7 +2,7 @@
 'vern-llm': minor
 ---
 
-When every target in a fallback chain fails to connect in the same call, the call now fails with `FallbackExhaustedError` code `network_unavailable` instead of `fallback_exhausted`, and no breaker counts it. Before, a local network outage opened every breaker, so calls kept failing with `circuit_open` for the cooldown after the network came back. A lone target, or an unreachable target while another one answers, still counts as before.
+When every target in a fallback chain fails to connect in the same call, the call now fails with `FallbackExhaustedError` code `network_unavailable` instead of `fallback_exhausted`, and no breaker counts it. Before, a local network outage opened every breaker, so calls kept failing with `circuit_open` for the cooldown after the network came back. A lone target, an abort, or any provider response during the call still counts as before.
 
 ```ts
 if (isFallbackExhaustedError(err) && err.code === 'network_unavailable') {

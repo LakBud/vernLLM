@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { fromAnthropic } from '../../../src/adapters/claude/index.js';
 import { fromGemini } from '../../../src/adapters/gemini/index.js';
@@ -566,7 +566,7 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
         code: 'fallback_exhausted',
       });
       // The primary's deferred failure is recorded once the chain ends, so after the fallback's.
-      expect(circuitOpens(events).sort()).toEqual(['anthropic', 'openai']);
+      expect(circuitOpens(events)).toEqual(['anthropic', 'openai']);
     });
 
     it('counts a lone target, since one failed connection cannot tell an outage apart', async () => {
@@ -584,22 +584,27 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
       expect(circuitOpens(events)).toEqual(['openai']);
     });
 
-    it('hands a half-open trial back uncounted, so the next offline call probes again', async () => {
-      const openaiServer = await mockServer({
+    it('hands both half-open trials back uncounted, so each breaker admits a new probe', async () => {
+      const serverError = {
         status: 500,
-        body: { error: { message: 'openai down', type: 'server_error' } },
+        body: { error: { message: 'down', type: 'server_error' } },
+      };
+      const openaiServer = await mockServer(serverError);
+      const anthropicServer = await mockServer({
+        status: 500,
+        body: { type: 'error', error: { type: 'api_error', message: 'down' } },
       });
+      const breaker = { threshold: 1, cooldownMs: 1 };
       const llm = new VernLLM({
         ...openaiTarget(openaiServer.url),
-        circuitBreaker: { threshold: 1, cooldownMs: 1 },
+        circuitBreaker: breaker,
         maxRetries: 0,
-        // The default threshold, so the first call's counted connection failure leaves it closed.
-        fallback: [{ ...anthropicTarget(await unreachableUrl()), circuitBreaker: true }],
+        fallback: [{ ...anthropicTarget(anthropicServer.url), circuitBreaker: breaker }],
       });
 
-      // The 500 opens the primary; the machine then goes offline before its cooldown ends.
+      // The 500s open both breakers; the machine then goes offline before their cooldowns end.
       await llm.call({ userContent: 'hi', jsonMode: false }).catch(() => {});
-      await openaiServer.close();
+      await Promise.all([openaiServer.close(), anthropicServer.close()]);
       await new Promise((resolve) => setTimeout(resolve, 5));
 
       for (let i = 0; i < 2; i++) {
@@ -607,9 +612,94 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
           .call({ userContent: 'hi', jsonMode: false })
           .catch((err: unknown) => err)) as FallbackExhaustedError;
         expect(error.code).toBe('network_unavailable');
-        // Still a probe, not `circuit_open`: the trial was released, not recorded.
-        expect(error.attempts[0]?.error.type).toBe('network');
+        // Still probes, not `circuit_open`: both trials were released, neither recorded nor lost.
+        expect(error.attempts.map((attempt) => attempt.error.type)).toEqual(['network', 'network']);
       }
+    });
+
+    it('settles every target and keeps the outcome when a breaker adapter throws', async () => {
+      const throwingBreaker = {
+        assertClosed: () => {},
+        recordSuccess: () => {},
+        recordFailure: () => {},
+        onStateChange: () => {},
+        releaseTrial: () => {
+          throw new Error('adapter bug');
+        },
+      };
+      const fallbackBreaker = { ...throwingBreaker, releaseTrial: vi.fn() };
+      const error = vi.fn();
+      const llm = new VernLLM({
+        ...openaiTarget(await unreachableUrl()),
+        circuitBreaker: throwingBreaker,
+        maxRetries: 0,
+        fallback: [{ ...anthropicTarget(await unreachableUrl()), circuitBreaker: fallbackBreaker }],
+        logger: { debug: () => {}, warn: () => {}, error },
+      });
+
+      await expect(llm.call({ userContent: 'hi', jsonMode: false })).rejects.toMatchObject({
+        code: 'network_unavailable',
+      });
+      expect(fallbackBreaker.releaseTrial).toHaveBeenCalledOnce();
+      expect(error).toHaveBeenCalledWith(
+        '[VernLLM] circuitBreaker.releaseTrial threw',
+        expect.objectContaining({ message: 'adapter bug' }),
+      );
+    });
+
+    it('is not network_unavailable when the call is aborted as the last target fails', async () => {
+      const controller = new AbortController();
+      let failures = 0;
+      const events: VernLLMEvent[] = [];
+      const llm = new VernLLM({
+        ...openaiTarget(await unreachableUrl()),
+        maxRetries: 0,
+        fallback: [anthropicTarget(await unreachableUrl())],
+        // The attempt loop logs each target's failure before the chain sees it, so aborting there
+        // lands between the connection failure and the chain's verdict.
+        logger: {
+          debug: () => {
+            if (++failures === 2) controller.abort();
+          },
+          warn: () => {},
+          error: () => {},
+        },
+        onEvent: (event) => events.push(event),
+      });
+
+      const error = (await llm
+        .call({ userContent: 'hi', jsonMode: false, signal: controller.signal })
+        .catch((err: unknown) => err)) as FallbackExhaustedError;
+
+      expect(error.code).toBe('fallback_exhausted');
+      expect(error.attempts.at(-1)?.error.type).toBe('aborted');
+      // Not offline, so both connection failures are counted as before.
+      expect(circuitOpens(events)).toEqual(['openai', 'anthropic']);
+    });
+
+    it('is not network_unavailable when a target answered on an earlier attempt', async () => {
+      const connectionRefused = Object.assign(new Error('connect ECONNREFUSED'), {
+        code: 'ECONNREFUSED',
+      });
+      const create = vi
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error('server error'), { status: 500 }))
+        .mockRejectedValueOnce(connectionRefused);
+      const events: VernLLMEvent[] = [];
+      const llm = new VernLLM({
+        ...openaiTarget(await unreachableUrl()),
+        client: fromOpenAICompatible({ chat: { completions: { create } } }),
+        maxRetries: 1,
+        baseDelayMs: 1,
+        fallback: [{ ...anthropicTarget(await unreachableUrl()), maxRetries: 0 }],
+        onEvent: (event) => events.push(event),
+      });
+
+      await expect(llm.call({ userContent: 'hi', jsonMode: false })).rejects.toMatchObject({
+        code: 'fallback_exhausted',
+      });
+      // One outcome per target: both deferred failures are counted once, in chain order.
+      expect(circuitOpens(events)).toEqual(['openai', 'anthropic']);
     });
   });
 });

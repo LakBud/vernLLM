@@ -6,7 +6,6 @@ import {
   keyFor,
   newBucket,
   resetBucket,
-  trialPermits,
   UNLABELED_MODEL,
   type CircuitBucket,
 } from './internal/utils/circuit-breaker/circuitBucket.utils.js';
@@ -285,8 +284,13 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
       }
 
       // Set before transition() so a synchronous re-entrant caller sees the slot as already claimed.
-      bucket.trial = { slotsRemaining: this.halfOpenProbes - 1, successes: 0, failures: 0 };
-      if (context) trialPermits.set(context.state, bucket.trial);
+      bucket.trial = {
+        slotsRemaining: this.halfOpenProbes - 1,
+        successes: 0,
+        failures: 0,
+        holders: new WeakSet(),
+      };
+      if (context) bucket.trial.holders.add(context.state);
       this.markAdmitted(context);
       this.transition(bucket, 'half-open', model, context);
       return;
@@ -302,7 +306,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     }
 
     bucket.trial.slotsRemaining -= 1;
-    if (context) trialPermits.set(context.state, bucket.trial);
+    if (context) bucket.trial.holders.add(context.state);
     this.markAdmitted(context);
   }
 
@@ -315,10 +319,10 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
 
     if (this.isFromEarlierGeneration(bucket, context)) return;
 
-    if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket, context)) {
+    if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket.trial, context)) {
       // Outcome recorded, so this call's permit is spent: a later
       // `releaseTrial` for the same call must not hand its slot back.
-      if (context) trialPermits.delete(context.state);
+      if (context) bucket.trial.holders.delete(context.state);
       bucket.trial.successes += 1;
       this.settleTrialIfComplete(bucket, model, context);
       return;
@@ -348,8 +352,8 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
 
     if (this.isFromEarlierGeneration(bucket, context)) return;
 
-    if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket, context)) {
-      if (context) trialPermits.delete(context.state);
+    if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket.trial, context)) {
+      if (context) bucket.trial.holders.delete(context.state);
       bucket.trial.failures += 1;
       attributeFailure(bucket, code);
       this.settleTrialIfComplete(bucket, model, context);
@@ -380,9 +384,9 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
 
     const bucket = this.lookupBucket(model);
     if (!bucket || bucket.state !== 'half-open' || !bucket.trial) return;
-    if (!claimsCurrentTrial(bucket, context)) return;
+    if (!claimsCurrentTrial(bucket.trial, context)) return;
 
-    trialPermits.delete(context.state);
+    bucket.trial.holders.delete(context.state);
     bucket.trial.slotsRemaining += 1;
   }
 

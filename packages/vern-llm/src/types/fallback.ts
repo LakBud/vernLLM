@@ -170,9 +170,9 @@ export const defaultFallbackOn: (
 };
 
 /**
- * Thrown when the chain gives up, carrying every attempt in order. Extends `LLMError` and takes the
- * last failure's `type`, `status` and `retryAfterMs`, so existing handling keeps working. `code` is
- * `network_unavailable` when every target failed to connect.
+ * Thrown when the chain gives up, carrying every attempt in order. Extends `LLMError`; `type` is
+ * always `'fallback_exhausted'`, and only `status` and `retryAfterMs` come from the last failure.
+ * `code` is `network_unavailable` when every target failed to connect.
  */
 export class FallbackExhaustedError extends LLMError {
   constructor(

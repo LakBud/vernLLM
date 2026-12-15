@@ -62,10 +62,10 @@ Does not count as a failure:
 - `LLMError('quota_exceeded')`. A usage reservation rejection is a caller or account level limit,
   not a signal that the provider itself is unhealthy, so it's excluded even though it's still
   retried.
-- `connection_failed` on every target of the same call, with two or more targets. That means the
-  machine is offline, not the providers down, so the call fails with `network_unavailable` and the
-  breakers stay closed for when the network comes back. A lone target, or one unreachable target
-  while another answers, still counts.
+- `connection_failed` on every attempt of every target in the same call, with two or more targets.
+  That means the machine is offline, not the providers down, so the call fails with
+  `network_unavailable` and the breakers stay closed for when the network comes back. A lone
+  target, an abort, or any provider response during the call still counts as before.
 
 Any other 4xx status is also excluded. It describes one caller's request or account, so counting it
 would let a single bad caller open the circuit for everyone.

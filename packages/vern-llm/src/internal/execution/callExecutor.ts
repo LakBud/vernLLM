@@ -8,7 +8,7 @@ import {
   runPrepare,
   type PreparableBreaker,
 } from '../utils/circuit-breaker/prepareBreaker.utils.js';
-import { callHookSafely } from '../utils/logger.utils.js';
+import { callHookSafely, logError } from '../utils/logger.utils.js';
 import {
   countsTowardBreaker,
   redactText,
@@ -267,10 +267,7 @@ export class CallExecutor {
 
   /** Gives back a trial `assertBreakerClosed` may have claimed. Idempotent. */
   releaseBreakerTrial(model?: string, context?: CircuitBreakerCallContext): void {
-    // Declared `void`, but a remote adapter may return a promise anyway.
-    reportRejection(
-      this.logger,
-      '[VernLLM] circuitBreaker.releaseTrial rejected',
+    this.settleBreaker('releaseTrial', () =>
       this.breaker?.releaseTrial?.(model ?? this.model, context),
     );
   }
@@ -281,12 +278,22 @@ export class CallExecutor {
     context: CircuitBreakerCallContext,
     code: LLMErrorCode,
   ): void {
-    // Declared `void`, but a remote adapter may return a promise anyway.
-    reportRejection(
-      this.logger,
-      '[VernLLM] circuitBreaker.recordFailure rejected',
+    this.settleBreaker('recordFailure', () =>
       this.breaker?.recordFailure(model ?? this.model, context, code),
     );
+  }
+
+  /**
+   * Runs a breaker outcome without letting the adapter break the call, since the fallback chain
+   * settles these in a `finally`: a throw is logged, and a rejected promise reported.
+   */
+  private settleBreaker(operation: string, settle: () => unknown): void {
+    try {
+      // Declared `void`, but a remote adapter may return a promise anyway.
+      reportRejection(this.logger, `[VernLLM] circuitBreaker.${operation} rejected`, settle());
+    } catch (error) {
+      logError(this.logger, `[VernLLM] circuitBreaker.${operation} threw`, error);
+    }
   }
 
   /** One logical call against this target, with retries. The breaker check stays with the caller. */
