@@ -33,19 +33,21 @@ export function createFinalize(
 
     const pending: unknown = guard('sink.write', () => config.sink.write(level, entry), undefined);
 
-    if (typeof (pending as { then?: unknown } | undefined)?.then === 'function') {
-      // Guarded too: a custom thenable can throw while the handler is attached.
-      guard(
-        'sink.write',
-        () =>
-          (pending as PromiseLike<void>).then(undefined, (error: unknown) => {
-            if (reportedRejection) return;
-            reportedRejection = true;
-            guard.report('sink.write', error);
-          }),
-        undefined,
-      );
-    }
+    // Guarded too, since a custom thenable can throw from its `then` getter or while the handler
+    // is attached. `then` is read once, so a getter cannot answer differently the second time.
+    guard(
+      'sink.write',
+      () => {
+        const then: unknown = (pending as { then?: unknown } | null | undefined)?.then;
+        if (typeof then !== 'function') return;
+        (then as PromiseLike<void>['then']).call(pending, undefined, (error: unknown) => {
+          if (reportedRejection) return;
+          reportedRejection = true;
+          guard.report('sink.write', error);
+        });
+      },
+      undefined,
+    );
   };
 
   const callPipeline = (original: CallLogRecord): void => {

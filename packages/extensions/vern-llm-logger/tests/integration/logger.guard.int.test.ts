@@ -44,6 +44,16 @@ const broken: Record<string, LoggerMiddlewareOptions> = {
     },
   },
   'a rejecting sink': { sink: { write: () => Promise.reject(new Error('sink down')) } },
+  'a sink whose promise throws from its then getter': {
+    sink: {
+      write: () =>
+        ({
+          get then() {
+            throw new Error('then getter down');
+          },
+        }) as unknown as Promise<void>,
+    },
+  },
   'a sink whose promise throws when a handler is attached': {
     sink: {
       write: () =>
