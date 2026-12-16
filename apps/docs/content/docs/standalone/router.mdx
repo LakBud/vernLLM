@@ -1,0 +1,39 @@
+---
+title: Route Preview
+description: Get a route decision from router preview with a plain HealthSource object, without making a call or running VernLLM.
+---
+
+`router.preview()` returns a route decision without making a call. It learns the targets from
+`health`, which takes any `HealthSource`, so a plain object works:
+
+```ts title="standalone-router.ts"
+import { routerMiddleware, type HealthSource } from 'vern-llm-router';
+
+const targets: HealthSource = {
+  getCircuitStates: () => [
+    { provider: 'main', index: 0 },
+    { provider: 'small', index: 1 },
+  ],
+};
+
+const router = routerMiddleware({
+  health: () => targets,
+  routes: [
+    { name: 'bulk', when: { context: { tier: 'free' } }, targets: ['small'] },
+    { name: 'default', targets: [['main'], '*'] },
+  ],
+});
+
+const decision = router.preview({
+  request: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+  context: { tier: 'free' },
+});
+// decision.route is 'bulk', decision.order is ['small']
+```
+
+- **Rules only by default.** With no `state` on the entries, no target is demoted for health.
+- **Add your own health.** Return `state: 'open'` for a target whose breaker you know is open, and it
+  moves to the back of the order.
+- **Repeatable answers.** Set `random` when a strategy samples, such as `weighted`.
+
+See [Router](/docs/extensions/router) for routes and strategies.

@@ -1,0 +1,33 @@
+---
+title: Policy Evaluation
+description: Call policy evaluate with plain data before choosing a model, to learn which targets a call may use in any stack.
+---
+
+`policy.evaluate()` takes plain data and returns which targets a call may use. Build the middleware,
+never register it, and call `evaluate` before you choose a model:
+
+```ts title="standalone-policy.ts"
+import { policyMiddleware } from 'vern-llm-policy';
+
+const policy = policyMiddleware({
+  targets: {
+    openai: { region: 'us' },
+    mistral: { region: 'eu' },
+  },
+  rules: [
+    { id: 'euResidency', forbid: { not: { region: 'eu' } }, when: { context: { region: 'eu' } } },
+  ],
+});
+
+const decision = policy.evaluate({
+  context: { region: 'eu' },
+  targets: [
+    { name: 'openai', model: 'gpt-4o' },
+    { name: 'mistral', model: 'mistral-large' },
+  ],
+});
+// decision.allowed is ['mistral']
+```
+
+It makes no call and emits nothing. Leaving out `labels` means unknown, not empty, so rules that
+read labels fail closed. See [Policy](/docs/extensions/policy) for rules and decisions.

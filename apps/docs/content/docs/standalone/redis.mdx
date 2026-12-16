@@ -1,0 +1,37 @@
+---
+title: Redis Adapters
+description: Share breaker, rate limit, retry budget and cache state across replicas for calls made by any stack, not only VernLLM.
+---
+
+`redisCircuitBreaker`, `redisRateLimit`, `redisRetryBudget` and `redisCache` implement the same
+interfaces, so [`reliableCall`](/docs/standalone/core) shares its state across every replica with
+no change:
+
+```ts title="standalone-redis.ts"
+import Redis from 'ioredis';
+import { redisCache, redisCircuitBreaker, redisRateLimit, redisRetryBudget } from 'vern-llm-redis';
+import { fromIoredis } from 'vern-llm-redis/clients';
+
+const client = fromIoredis(new Redis());
+
+const guards = {
+  breaker: redisCircuitBreaker(client),
+  limiter: redisRateLimit(client, { requestsPerMinute: 60 }),
+  budget: redisRetryBudget(client, { windowMs: 60_000, minCalls: 20, retryRatio: 0.1 }),
+  cache: redisCache<string>(client),
+};
+
+const text = await reliableCall(guards, 'gpt-4o', 'Summarize this ticket');
+
+// On shutdown, before closing the client.
+guards.breaker.dispose();
+guards.limiter.dispose();
+guards.budget.dispose();
+```
+
+- **Keep the `prepare` call.** It refreshes the breaker's local view from Redis before
+  `assertClosed`. VernLLM caps it at `prepareTimeoutMs`. Outside VernLLM, add your own cap if a slow
+  Redis must never delay a call.
+- **Import only what you use.** Each adapter has its own subpath, such as `vern-llm-redis/rateLimit`.
+
+See [Redis](/docs/integrations/redis) for options and key prefixes.

@@ -15,7 +15,7 @@ export function previewContext(
   }
   const source = config.health();
   if (!source) {
-    throw new Error('routerMiddleware: preview needs health to return the VernLLM instance');
+    throw new Error('routerMiddleware: preview needs health to return a HealthSource');
   }
 
   const adapter = { name: 'custom' };

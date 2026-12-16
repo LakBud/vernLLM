@@ -1,0 +1,85 @@
+---
+title: Core Reliability Classes
+description: Wrap any provider call with the core circuit breaker, rate limiter, retry budget and caches, with no VernLLM instance.
+---
+
+`CircuitBreaker`, `RateLimiter`, `RetryBudget`, `InMemoryCacheAdapter`, `NormalizedCacheAdapter` and
+`TieredCacheAdapter` are exported from the root. Write your call against their adapter interfaces,
+so the same function works with the in memory classes here and the
+[Redis adapters](/docs/standalone/redis).
+
+```ts title="standalone-call.ts"
+import type {
+  CacheAdapter,
+  CircuitBreakerAdapter,
+  RateLimiterAdapter,
+  RetryBudgetAdapter,
+} from 'vern-llm';
+
+export interface Guards {
+  breaker: CircuitBreakerAdapter;
+  limiter: RateLimiterAdapter;
+  budget: RetryBudgetAdapter;
+  cache: CacheAdapter<string>;
+}
+
+export async function reliableCall(
+  guards: Guards,
+  model: string,
+  prompt: string,
+  isRetry = false,
+): Promise<string> {
+  const { breaker, limiter, budget, cache } = guards;
+
+  const cached = await cache.get(prompt);
+  if (cached.hit) return cached.value as string;
+
+  if (isRetry) budget.assertAvailable();
+  budget.recordAttempt(isRetry);
+
+  await breaker.prepare?.(model);
+  breaker.assertClosed(model);
+
+  const request = { model, messages: [{ role: 'user' as const, content: prompt }] };
+  const slot = await limiter.acquire(limiter.estimate(request));
+  try {
+    const answer = await callYourProvider(request);
+    breaker.recordSuccess(model);
+    slot.release(answer.totalTokens, true);
+    await cache.set(prompt, answer.text, 300);
+    return answer.text;
+  } catch (error) {
+    breaker.recordFailure(model);
+    slot.release(undefined, false);
+    throw error;
+  }
+}
+```
+
+```ts title="standalone-core.ts"
+import { CircuitBreaker, InMemoryCacheAdapter, RateLimiter, RetryBudget } from 'vern-llm';
+
+const guards = {
+  breaker: new CircuitBreaker({ threshold: 5, cooldownMs: 30_000 }),
+  limiter: new RateLimiter({ requestsPerMinute: 60, tokensPerMinute: 90_000 }),
+  budget: new RetryBudget({ windowMs: 60_000, minCalls: 20, retryRatio: 0.1 }),
+  cache: new InMemoryCacheAdapter<string>(500, 'lru'),
+};
+
+const text = await reliableCall(guards, 'gpt-4o', 'Summarize this ticket');
+```
+
+What VernLLM normally does for you, and you now own:
+
+- **Release every slot.** Call `release` on success and on failure, or a concurrency slot leaks.
+- **Decide what counts as a failure.** Record only errors that mean the provider is unhealthy, such as
+  timeouts, 429s and 5xx. A bad request from your own code should not trip the breaker.
+- **Give back a trial slot.** When a call ends with neither `recordSuccess` nor `recordFailure`, such
+  as an abort, call `breaker.releaseTrial?.(model)`.
+- **Retry yourself.** `RetryBudget` only says whether a retry may run. Pass `isRetry: true` on every
+  attempt after the first.
+- **Cache TTLs are in seconds.**
+
+`assertClosed` and `assertAvailable` throw an `LLMError`, so you can branch on `type` and `code` the
+same way as inside VernLLM, see [Error Handling](/docs/core/error-handling). Calling
+`signalRateLimit` and `reactToRateLimitHint` on the limiter is optional outside VernLLM.

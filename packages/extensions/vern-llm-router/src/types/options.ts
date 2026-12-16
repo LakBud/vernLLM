@@ -185,7 +185,8 @@ export interface RouterOptions {
   apply?: boolean;
   /**
    * Where breaker states and rate limits are read. A getter, because the middleware is built
-   * before its `VernLLM`: `health: () => llm`. Without it no target is ever demoted for health.
+   * before its `VernLLM`: `health: () => llm`. Any `HealthSource` works, for `preview` without a
+   * `VernLLM`. Without it no target is ever demoted for health.
    */
   health?: () => HealthSource | undefined;
   /**

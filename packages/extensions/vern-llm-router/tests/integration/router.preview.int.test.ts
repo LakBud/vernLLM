@@ -1,7 +1,7 @@
 import { VernLLM } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
-import { routerMiddleware, type RouterOptions } from '../../src/index.js';
+import { routerMiddleware, type HealthSource, type RouterOptions } from '../../src/index.js';
 import { rateLimitError, targetChain } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const };
@@ -82,13 +82,57 @@ describe('router.preview', () => {
     expect(router.preview({ request, deadlineMs: 5000 }).order).toEqual(['primary', 'b', 'c']);
   });
 
+  describe('without a VernLLM', () => {
+    const plain = (states: HealthSource['getCircuitStates']): RouterOptions => ({
+      logger: 'silent',
+      health: () => ({ getCircuitStates: states }),
+      routes: [
+        { name: 'vip', when: { context: { tier: 'vip' } }, targets: ['b'] },
+        { name: 'all' },
+      ],
+    });
+
+    it('routes on rules alone from a plain HealthSource', () => {
+      const router = routerMiddleware(
+        plain(() => [
+          { provider: 'a', index: 0 },
+          { provider: 'b', index: 1 },
+        ]),
+      );
+
+      expect(router.preview({ request, context: { tier: 'vip' } })).toMatchObject({
+        route: 'vip',
+        order: ['b'],
+      });
+      expect(router.preview({ request })).toMatchObject({
+        route: 'all',
+        order: ['a', 'b'],
+        demoted: [],
+      });
+    });
+
+    it('demotes a target whose state the caller reports as open', () => {
+      const router = routerMiddleware(
+        plain(() => [
+          { provider: 'a', index: 0, state: 'open' },
+          { provider: 'b', index: 1, state: 'closed' },
+        ]),
+      );
+
+      expect(router.preview({ request })).toMatchObject({
+        order: ['b', 'a'],
+        demoted: [{ target: 'a', reason: 'open' }],
+      });
+    });
+  });
+
   it('throws without health, and for an unknown target', () => {
     expect(() => routerMiddleware({ logger: 'silent' }).preview({ request })).toThrow(
       /needs the health option/,
     );
     expect(() =>
       routerMiddleware({ logger: 'silent', health: () => undefined }).preview({ request }),
-    ).toThrow(/return the VernLLM instance/);
+    ).toThrow(/return a HealthSource/);
     expect(() => setup().router.preview({ request, targets: ['nope'] })).toThrow(
       /names no target "nope"/,
     );

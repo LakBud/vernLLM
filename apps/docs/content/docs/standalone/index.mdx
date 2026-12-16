@@ -1,0 +1,26 @@
+---
+title: Using Parts Without VernLLM
+description: Which VernLLM packages work on their own, so any stack can use them around its own provider calls with no VernLLM instance.
+icon: Unplug
+---
+
+Some parts of VernLLM work on their own. They are plain classes or methods, so any stack can call
+them around its own provider calls: a raw SDK, another framework, or a queue worker.
+
+Standalone means no `VernLLM` instance, not no install. Each part still comes from its package, with
+`vern-llm` as a peer dependency.
+
+<Cards>
+  <Card title="Core Reliability Classes" href="/docs/standalone/core">
+    Circuit breaker, rate limiter, retry budget and caches around any call
+  </Card>
+  <Card title="Redis Adapters" href="/docs/standalone/redis">
+    The same classes with state shared across replicas
+  </Card>
+  <Card title="Policy Evaluation" href="/docs/standalone/policy">
+    Which targets a call may use, from plain data
+  </Card>
+  <Card title="Route Preview" href="/docs/standalone/router">
+    A route decision without making a call
+  </Card>
+</Cards>

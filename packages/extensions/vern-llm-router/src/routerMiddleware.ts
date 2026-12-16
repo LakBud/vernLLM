@@ -19,7 +19,8 @@ export interface RouterMiddleware extends VernLLMMiddleware {
   /**
    * The decision a call would get right now, without calling anything: the same function a call
    * uses, with the same live signals. For tests, debugging a route, and answering "where would
-   * this tenant's calls go?". Needs `health`, which is how it learns the targets. It draws from
+   * this tenant's calls go?". Needs `health`, which is how it learns the targets: a `VernLLM` or
+   * any `HealthSource`, so it works without one. It draws from
    * the same random source, so set `random` for a repeatable answer.
    *
    * @throws If `health` is not set or returns nothing, or `targets` names an unknown target.
