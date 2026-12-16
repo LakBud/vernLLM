@@ -348,6 +348,11 @@ describe('record()', () => {
     ['queueWaitMs', { ...finished, queueWaitMs: -1 }, 'queueWaitMs must be'],
     ['ttftMs', { ...finished, ttftMs: Infinity }, 'ttftMs must be'],
     ['endedAt', { ...finished, endedAt: new Date('nope') }, 'endedAt must be'],
+    ['requestId', { ...finished, requestId: 7 }, 'requestId must be'],
+    ['streaming', { ...finished, streaming: 'yes' }, 'streaming must be'],
+    ['finishReason', { ...finished, finishReason: 'done' }, 'finishReason must be'],
+    ['context', { ...finished, context: 'abc' }, 'context must be'],
+    ['fields', { ...finished, fields: ['abc'] }, 'fields must be'],
     [
       'usage',
       { ...finished, usage: { promptTokens: 1, completionTokens: 1 } },
@@ -369,7 +374,7 @@ describe('record()', () => {
           message: expect.stringContaining(message),
         }),
       );
-      expect(error.mock.calls[0]![1].message).not.toMatch(/NaN|maybe|nope|42/);
+      expect(error.mock.calls[0]![1].message).not.toMatch(/NaN|maybe|nope|42|yes|done|abc/);
     },
   );
 });

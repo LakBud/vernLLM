@@ -81,11 +81,11 @@ What `record()` takes. Only `provider`, `model` and `durationMs` are required.
 | `outcome`      | `'ok' \| 'error' \| 'aborted' \| 'rejected'` | from `error`             | Overrides the outcome `error` implies, such as `'aborted'` for your own abort                              |
 | `requestId`    | `string`                                     | a random UUID            | The record's `requestId`                                                                                   |
 | `endedAt`      | `Date`                                       | now                      | The record's `ts`                                                                                          |
-| `attempts`     | `number`                                     | `1`                      | With more than one, `attemptMs` is left out                                                                |
+| `attempts`     | `number`                                     | `1`                      | With more than one, `attemptMs` is left out and the call is not counted in the quality failure rate        |
 | `retries`      | `number`                                     | one less than `attempts` | The record's `retries`                                                                                     |
 | `queueWaitMs`  | `number`                                     | `0`                      | Time spent waiting before the call, left out of `attemptMs`                                                |
 | `streaming`    | `boolean`                                    | `false`                  | Puts the call in the streaming series                                                                      |
-| `ttftMs`       | `number`                                     |                          | Streams only. Call start to first chunk, and the start of the token rate window                            |
+| `ttftMs`       | `number`                                     |                          | Streams only. Call start to first chunk. Sets a stream's `attemptMs` and starts its token rate window      |
 | `finishReason` | `FinishReason`                               |                          | The record's `finishReason`                                                                                |
 | `usage`        | `UsageFields`                                |                          | Token counts                                                                                               |
 | `context`      | `Record<string, JsonValue>`                  |                          | Filtered by the `context` allowlist                                                                        |

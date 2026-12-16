@@ -16,6 +16,7 @@ import type {
 } from '../../types/index.js';
 import type { AttemptTally } from '../stats/attemptTally.utils.js';
 import type { RecordInput } from './recordInput.types.js';
+import type { FinishReason } from 'vern-llm';
 
 const LEVEL_OF: Readonly<Record<CallLogRecord['outcome'], LogLevel>> = {
   ok: 'info',
@@ -25,6 +26,19 @@ const LEVEL_OF: Readonly<Record<CallLogRecord['outcome'], LogLevel>> = {
 };
 
 const OUTCOMES: ReadonlySet<unknown> = new Set(Object.keys(LEVEL_OF));
+
+// A `Record` so a reason added to the core's `FinishReason` fails to compile until it is listed.
+const FINISH_REASONS: ReadonlySet<unknown> = new Set(
+  Object.keys({
+    stop: 1,
+    length: 1,
+    tool_calls: 1,
+    refusal: 1,
+    guardrail: 1,
+    content_filter: 1,
+    other: 1,
+  } satisfies Record<FinishReason, 1>),
+);
 
 /** What only VernLLM's own events fill in, so an outside call never has it. Fresh per call. */
 function noCoreEvents() {
@@ -45,6 +59,8 @@ const isDuration = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const isCount = (value: unknown, min: number): value is number =>
   Number.isInteger(value) && (value as number) >= min;
+const isPlainObject = (value: unknown): boolean =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** Rejects what would corrupt the stats. The message names the field, never its value. */
 function validate(call: FinishedCall): void {
@@ -57,6 +73,15 @@ function validate(call: FinishedCall): void {
   if (!isName(call.model)) fail('model', 'a non empty string');
   if (!isDuration(call.durationMs)) fail('durationMs', 'a finite number of at least 0');
   if (call.outcome !== undefined && !OUTCOMES.has(call.outcome)) fail('outcome', 'a known outcome');
+  if (call.requestId !== undefined && !isName(call.requestId))
+    fail('requestId', 'a non empty string');
+  if (call.streaming !== undefined && typeof call.streaming !== 'boolean')
+    fail('streaming', 'a boolean');
+  if (call.finishReason !== undefined && !FINISH_REASONS.has(call.finishReason))
+    fail('finishReason', 'a known finish reason');
+  for (const field of ['context', 'fields'] as const) {
+    if (call[field] !== undefined && !isPlainObject(call[field])) fail(field, 'a plain object');
+  }
   if (call.attempts !== undefined && !isCount(call.attempts, 1))
     fail('attempts', 'an integer of at least 1');
   if (call.retries !== undefined && !isCount(call.retries, 0))
@@ -100,16 +125,25 @@ function timingsOf(call: FinishedCall, ok: boolean, attempts: number, queueWaitM
   // The provider's own time, without the wait before the call.
   const elapsedMs = Math.max(0, call.durationMs - queueWaitMs);
 
-  // With retries, the answering attempt's own time is unknown, so it is left out, not guessed.
-  const attemptMs = ok && attempts === 1 ? elapsedMs : undefined;
-  if (!streaming)
+  // `attemptMs` is how long the answering attempt took to respond. With retries that attempt's own
+  // time is unknown, so it is left out, not guessed.
+  const single = ok && attempts === 1;
+  if (!streaming) {
+    const attemptMs = single ? elapsedMs : undefined;
     return { streaming, elapsedMs, attemptMs, ttftMs: undefined, generationMs: attemptMs };
+  }
 
-  // A stream's tokens arrive after its first chunk, so the rate window starts there.
+  // A stream responds at its first chunk, like a VernLLM stream, so without `ttftMs` there is no
+  // response time. Its tokens arrive after that chunk, so the rate window starts there too.
   const { ttftMs } = call;
-  const generationMs =
-    ok && ttftMs !== undefined ? Math.max(0, call.durationMs - ttftMs) : undefined;
-  return { streaming, elapsedMs, attemptMs, ttftMs, generationMs };
+  const known = ok && ttftMs !== undefined;
+  return {
+    streaming,
+    elapsedMs,
+    attemptMs: single && known ? Math.max(0, ttftMs - queueWaitMs) : undefined,
+    ttftMs,
+    generationMs: known ? Math.max(0, call.durationMs - ttftMs) : undefined,
+  };
 }
 
 /** The one target an outside call went to. Rounded like a call's path entry. */
@@ -131,10 +165,12 @@ function pathEntryOf(
 }
 
 /**
- * The last attempt, for the quality failure rate. Earlier attempts of an outside call are only a
- * count. An outage got no response, so it is neither good nor bad quality and is not tallied.
+ * The attempt, for the quality failure rate. Only a single attempt call is tallied: with retries,
+ * how the earlier attempts ended is unknown, and counting only the last would hide unusable
+ * answers a retry repaired. An outage got no response, so it is neither good nor bad quality.
  */
-function tallyOf(call: FinishedCall, ok: boolean): AttemptTally | undefined {
+function tallyOf(call: FinishedCall, ok: boolean, attempts: number): AttemptTally | undefined {
+  if (attempts !== 1) return undefined;
   const failedQuality = !ok && isQualityFailure(call.error);
   if (!ok && !failedQuality) return undefined;
   return {
@@ -183,5 +219,5 @@ export function fromFinishedCall(
     fields: call.fields && Object.keys(call.fields).length > 0 ? { ...call.fields } : undefined,
   };
 
-  return { input, tally: tallyOf(call, ok) };
+  return { input, tally: tallyOf(call, ok, attempts) };
 }

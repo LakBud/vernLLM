@@ -34,11 +34,17 @@ export function createFinalize(
     const pending: unknown = guard('sink.write', () => config.sink.write(level, entry), undefined);
 
     if (typeof (pending as { then?: unknown } | undefined)?.then === 'function') {
-      (pending as PromiseLike<void>).then(undefined, (error: unknown) => {
-        if (reportedRejection) return;
-        reportedRejection = true;
-        guard.report('sink.write', error);
-      });
+      // Guarded too: a custom thenable can throw while the handler is attached.
+      guard(
+        'sink.write',
+        () =>
+          (pending as PromiseLike<void>).then(undefined, (error: unknown) => {
+            if (reportedRejection) return;
+            reportedRejection = true;
+            guard.report('sink.write', error);
+          }),
+        undefined,
+      );
     }
   };
 

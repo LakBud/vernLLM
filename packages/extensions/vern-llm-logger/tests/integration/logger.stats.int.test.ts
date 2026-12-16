@@ -270,6 +270,21 @@ describe('record()', () => {
     expect(logger.stats.quantile(target, 0.5, 'attemptMs')).toBeUndefined();
   });
 
+  it('times a stream to its first chunk, like a VernLLM stream, and leaves it out without one', () => {
+    const sink = memorySink();
+    const logger = loggerMiddleware({ sink, logger: 'silent' });
+    const stream = { ...target, durationMs: 1200, streaming: true };
+
+    logger.record({ ...stream, ttftMs: 300, queueWaitMs: 100 });
+    logger.record(stream);
+    logger.record({ ...stream, ttftMs: 300, attempts: 2 });
+
+    const [timed, noFirstChunk, retried] = sink.entries.map(({ entry }) => entry);
+    expect(timed).toMatchObject({ attemptMs: 200, ttftMs: 300 });
+    expect(noFirstChunk).not.toHaveProperty('attemptMs');
+    expect(retried).not.toHaveProperty('attemptMs');
+  });
+
   it('measures a stream token rate from its first chunk, not from the call start', () => {
     const sink = memorySink();
     const logger = loggerMiddleware({ sink, logger: 'silent' });
@@ -308,6 +323,11 @@ describe('record()', () => {
         durationMs: 10,
         error: new LLMError('down', 'api', { status: 503 }),
       });
+    }
+    // With retries the earlier answers are unknown, so neither outcome is counted.
+    for (let i = 0; i < 4; i++) {
+      logger.record({ ...target, durationMs: 10, attempts: 2 });
+      logger.record({ ...target, durationMs: 10, attempts: 2, error: unusable });
     }
 
     expect(logger.stats.failureRate(target, 'quality')).toBeCloseTo(0.25);

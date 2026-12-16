@@ -59,8 +59,12 @@ need no change. Every field is listed in
 ## What each field feeds
 
 - **`durationMs`** is the call's latency series and what slow call detection compares.
-- **`attemptMs`** is filled in for you on a single attempt call, as `durationMs` less `queueWaitMs`.
-  With more than one attempt it is left out, since the answering attempt's own time is unknown.
+- **`attemptMs`** is filled in for you only on a successful call with exactly one attempt, as
+  `durationMs` less `queueWaitMs`. For a stream it is `ttftMs` less `queueWaitMs`, the time to the
+  response starting, and a stream without `ttftMs` gets none. A failed call has none. With more than
+  one attempt it is left out, since the answering attempt's own time is unknown.
+- **`attempts`** above one also leaves the call out of the quality failure rate, since how the
+  earlier attempts ended is unknown.
 - **`error`** decides the outcome and level the same way a VernLLM call's error does. An `LLMError`
   keeps its `type`, `code` and `status`, anything else is `unknown`, and the message is never kept.
 - **`outcome`** overrides that, for errors from your own stack that the logger cannot classify, such
@@ -93,7 +97,9 @@ const router = routerMiddleware({
 
 logger.record({ provider: 'anthropic', model: 'claude-sonnet-4', durationMs: 900 });
 
-const { order } = router.preview({ request: { model: 'gpt-4o', messages } });
+const { order } = router.preview({
+  request: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+});
 ```
 
 - **Enough samples.** Latency only counts once a target has `minSamples` successful calls in the

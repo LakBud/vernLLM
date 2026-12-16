@@ -44,6 +44,16 @@ const broken: Record<string, LoggerMiddlewareOptions> = {
     },
   },
   'a rejecting sink': { sink: { write: () => Promise.reject(new Error('sink down')) } },
+  'a sink whose promise throws when a handler is attached': {
+    sink: {
+      write: () =>
+        ({
+          then() {
+            throw new Error('then down');
+          },
+        }) as unknown as Promise<void>,
+    },
+  },
   'a throwing enricher': {
     enrich: () => {
       throw new Error('enrich down');
@@ -78,6 +88,21 @@ describe('a misbehaving logger never changes the call', () => {
       expect(await observed([new FakeApiError('down', 500)], options)).toEqual(
         await observed([new FakeApiError('down', 500)]),
       );
+    });
+
+    it(`${name}: record() never throws`, () => {
+      const logger = loggerMiddleware({ logger: 'silent', ...options });
+
+      expect(() => {
+        logger.record({ provider: 'openai', model: 'gpt-4o', durationMs: 10 });
+        logger.record({
+          provider: 'openai',
+          model: 'gpt-4o',
+          durationMs: 10,
+          error: new Error('x'),
+        });
+      }).not.toThrow();
+      logger.dispose();
     });
   }
 
