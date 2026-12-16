@@ -28,7 +28,10 @@ describe('package entrypoint exports', () => {
     };
     const levels: entry.LogLevel[] = ['debug', 'info', 'warn', 'error'];
 
+    const finished: entry.FinishedCall = { provider: 'openai', model: 'gpt-4o', durationMs: 12 };
+
     expect(entry.loggerMiddleware(options).name).toBe('logger');
+    expect(() => entry.loggerMiddleware(options).record(finished)).not.toThrow();
     expect(levels).toHaveLength(4);
   });
 });

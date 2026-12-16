@@ -1,6 +1,6 @@
 import type { Enricher, JsonValue, UsageFields } from '../../types/index.js';
 import type { Guard } from '../guard.utils.js';
-import type { PreDispatchContext, TokenUsage } from 'vern-llm';
+import type { PreDispatchContext } from 'vern-llm';
 
 /** The allowlisted `context` keys, and only those. `undefined` when none are present. */
 export function pickContext(
@@ -48,7 +48,7 @@ const isCount = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
 /** The token counts of a usage object, copied field by field so nothing else leaks. */
-export function pickUsage(usage: TokenUsage): UsageFields {
+export function pickUsage(usage: Readonly<UsageFields>): UsageFields {
   const picked: UsageFields = {
     promptTokens: usage.promptTokens,
     completionTokens: usage.completionTokens,

@@ -15,7 +15,8 @@ dimensions, and the types for options and entries.
 | `memorySink`              | Function | Keeps entries in an array, for tests.                                                                                                |
 | `fromEvent`               | Function | A dimension read from a kept custom event, see [Rolling Stats](/docs/extensions/logger/features/stats#dimensions).                   |
 | `LoggerMiddlewareOptions` | Type     | Every option, see [Configuration](/docs/extensions/logger/API-reference/configuration).                                              |
-| `LoggerMiddleware`        | Type     | The middleware plus `stats` and `dispose()`.                                                                                         |
+| `LoggerMiddleware`        | Type     | The middleware plus `stats`, `dispose()` and `record()`.                                                                             |
+| `FinishedCall`            | Type     | A call made outside VernLLM, for `record()`, see [FinishedCall](#finishedcall).                                                      |
 | `LogEntry`                | Type     | `CallLogRecord`, `SummaryEntry`, `ErrorGroupEntry`, or `BreakerEntry`, see [Entries](/docs/extensions/logger/API-reference/entries). |
 
 ```ts title="logger-exports.ts"
@@ -30,6 +31,7 @@ import {
 import type {
   LoggerMiddleware,
   LoggerMiddlewareOptions,
+  FinishedCall,
   LogSink,
   LogLevel,
   LogEntry,
@@ -56,7 +58,7 @@ import type {
 ## The returned middleware
 
 `loggerMiddleware()` returns a normal middleware, so it goes in the `middleware` array like any
-other. Two members are added to it:
+other. These members are added to it:
 
 | Member                               | What it does                                                                                    |
 | ------------------------------------ | ----------------------------------------------------------------------------------------------- |
@@ -64,3 +66,30 @@ other. Two members are added to it:
 | `stats.quantile(filter, q, metric?)` | One quantile over the window, `undefined` below `minSamples`. `metric` defaults to `durationMs` |
 | `stats.reset()`                      | Clears every series and counter                                                                 |
 | `dispose()`                          | Stops the timer and writes pending error groups. Call it on shutdown                            |
+| `record(call)`                       | Logs a call made outside VernLLM through the same stats and pipeline. Never throws              |
+
+## FinishedCall
+
+What `record()` takes. Only `provider`, `model` and `durationMs` are required.
+
+| Field          | Type                                         | Default                  | What it does                                                                                               |
+| -------------- | -------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `provider`     | `string`                                     | required                 | The target. Use the router's target name when `stats` feeds a router                                       |
+| `model`        | `string`                                     | required                 | The model                                                                                                  |
+| `durationMs`   | `number`                                     | required                 | The whole call, queue wait and retries included                                                            |
+| `error`        | `unknown`                                    |                          | What the call threw. Classified like a VernLLM call's error, and only `type`, `code` and `status` are kept |
+| `outcome`      | `'ok' \| 'error' \| 'aborted' \| 'rejected'` | from `error`             | Overrides the outcome `error` implies, such as `'aborted'` for your own abort                              |
+| `requestId`    | `string`                                     | a random UUID            | The record's `requestId`                                                                                   |
+| `endedAt`      | `Date`                                       | now                      | The record's `ts`                                                                                          |
+| `attempts`     | `number`                                     | `1`                      | With more than one, `attemptMs` is left out                                                                |
+| `retries`      | `number`                                     | one less than `attempts` | The record's `retries`                                                                                     |
+| `queueWaitMs`  | `number`                                     | `0`                      | Time spent waiting before the call, left out of `attemptMs`                                                |
+| `streaming`    | `boolean`                                    | `false`                  | Puts the call in the streaming series                                                                      |
+| `ttftMs`       | `number`                                     |                          | Streams only. Call start to first chunk, and the start of the token rate window                            |
+| `finishReason` | `FinishReason`                               |                          | The record's `finishReason`                                                                                |
+| `usage`        | `UsageFields`                                |                          | Token counts                                                                                               |
+| `context`      | `Record<string, JsonValue>`                  |                          | Filtered by the `context` allowlist                                                                        |
+| `fields`       | `Record<string, JsonValue>`                  |                          | Written as given. `enrich` only runs for VernLLM calls                                                     |
+
+A call with an invalid field is dropped and reported through the `logger` option, naming the field
+but never its value. `record()` itself never throws.

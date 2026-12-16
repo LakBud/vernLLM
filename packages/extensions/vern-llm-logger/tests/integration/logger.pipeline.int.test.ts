@@ -301,3 +301,53 @@ describe('the scheduler', () => {
     expect(sink.entries).toHaveLength(0);
   });
 });
+
+describe('record()', () => {
+  const finished = { provider: 'openai', model: 'gpt-4o', durationMs: 50 };
+  const make = (options: LoggerMiddlewareOptions = {}) => {
+    const sink = memorySink();
+    return { sink, logger: loggerMiddleware({ sink, logger: 'silent', ...options }) };
+  };
+
+  it('raises a slow recorded call to warn, like a slow VernLLM call', () => {
+    const { sink, logger } = make({ slowCall: { thresholdMs: 10 } });
+
+    logger.record(finished);
+
+    expect(sink.entries[0]).toMatchObject({ level: 'warn', entry: { reason: 'slow' } });
+  });
+
+  it('samples recorded successes and always keeps their failures', () => {
+    const { sink, logger } = make({ sample: { success: 0 } });
+
+    logger.record(finished);
+    logger.record({ ...finished, error: new Error('down') });
+
+    expect(sink.entries.map(({ entry }) => (entry as CallLogRecord).outcome)).toEqual(['error']);
+  });
+
+  it('groups a burst of the same recorded failure', () => {
+    const { sink, logger } = make();
+    const error = new LLMError('down', 'api', { status: 500 });
+
+    for (let i = 0; i < 4; i++) logger.record({ ...finished, error });
+    logger.dispose();
+
+    expect(kinds(sink)).toEqual(['call', 'error_group']);
+    expect(sink.entries[1]!.entry).toMatchObject({ provider: 'openai', count: 4 });
+  });
+
+  it('starts the timer on the first valid record only', () => {
+    vi.useFakeTimers();
+    const { logger } = make();
+
+    logger.record({ ...finished, durationMs: -1 });
+    expect(vi.getTimerCount()).toBe(0);
+
+    logger.record(finished);
+    expect(vi.getTimerCount()).toBe(1);
+
+    logger.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

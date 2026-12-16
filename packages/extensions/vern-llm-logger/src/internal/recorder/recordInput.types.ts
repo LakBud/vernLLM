@@ -1,4 +1,10 @@
-import type { BreakerChange, JsonValue, MiddlewareNote, PathEntry } from '../../types/index.js';
+import type {
+  BreakerChange,
+  JsonValue,
+  MiddlewareNote,
+  PathEntry,
+  UsageFields,
+} from '../../types/index.js';
 import type { ClassifiedOutcome } from './outcome.utils.js';
 import type { FinishReason, TokenUsage } from 'vern-llm';
 
@@ -35,7 +41,8 @@ export interface RecordInput {
   chains: { count: number; kept: number } | undefined;
   /** The kept chain's path. */
   path: readonly PathEntry[];
-  usage: TokenUsage | undefined;
+  /** A call's `TokenUsage`, or a `FinishedCall`'s counts. Only the counts are read. */
+  usage: TokenUsage | UsageFields | undefined;
   usageFailed: boolean;
   breaker: readonly BreakerChange[];
   middleware: readonly MiddlewareNote[];

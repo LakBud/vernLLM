@@ -1,0 +1,110 @@
+---
+title: Call Logging
+description: Log calls made with any SDK through the logger's rolling stats, slow call detection, error grouping, sampling and sinks, with no VernLLM.
+---
+
+`logger.record()` takes a call that finished somewhere else and runs it through the same pipeline
+as a VernLLM call: rolling stats, slow call detection, error grouping, sampling and your sink. Build
+the middleware, never register it, and record each call when it ends:
+
+```ts title="standalone-logger.ts"
+import OpenAI from 'openai';
+import { jsonSink, loggerMiddleware } from 'vern-llm-logger';
+
+const openai = new OpenAI();
+const logger = loggerMiddleware({ sink: jsonSink(), context: ['tenantId'] });
+
+export async function ask(prompt: string, tenantId: string): Promise<string> {
+  const model = 'gpt-4o';
+  const startedAt = performance.now();
+  const durationMs = () => performance.now() - startedAt;
+
+  try {
+    const res = await openai.chat.completions.create({
+      model,
+      messages: [{ role: 'user', content: prompt }],
+    });
+    logger.record({
+      provider: 'openai',
+      model,
+      durationMs: durationMs(),
+      usage: res.usage && {
+        promptTokens: res.usage.prompt_tokens,
+        completionTokens: res.usage.completion_tokens,
+        totalTokens: res.usage.total_tokens,
+      },
+      context: { tenantId },
+    });
+    return res.choices[0]?.message.content ?? '';
+  } catch (error) {
+    logger.record({
+      provider: 'openai',
+      model,
+      durationMs: durationMs(),
+      error,
+      context: { tenantId },
+    });
+    throw error;
+  }
+}
+
+// On shutdown, so pending error groups are written.
+process.on('SIGTERM', () => logger.dispose());
+```
+
+The record is the one a VernLLM call with the same facts writes, so sinks, dashboards and alerts
+need no change. Every field is listed in
+[FinishedCall](/docs/extensions/logger/API-reference#finishedcall).
+
+## What each field feeds
+
+- **`durationMs`** is the call's latency series and what slow call detection compares.
+- **`attemptMs`** is filled in for you on a single attempt call, as `durationMs` less `queueWaitMs`.
+  With more than one attempt it is left out, since the answering attempt's own time is unknown.
+- **`error`** decides the outcome and level the same way a VernLLM call's error does. An `LLMError`
+  keeps its `type`, `code` and `status`, anything else is `unknown`, and the message is never kept.
+- **`outcome`** overrides that, for errors from your own stack that the logger cannot classify, such
+  as an `AbortError` you want counted as `'aborted'`.
+- **`ttftMs`** on a stream starts the token rate window, so `outputTokensPerSec` measures generation,
+  not the wait for the first chunk. A stream without it gets no token rate.
+- **`context`** goes through the `context` allowlist, like a VernLLM call's context.
+- **`fields`** are written as given. `enrich` only runs for VernLLM calls, since there is no call
+  context to give it.
+
+## With the router
+
+`logger.stats` fits the router's `stats` option, so latency from calls recorded here can rank the
+router's targets. Record each call with `provider` set to the router's target name, since that is
+the series the router reads:
+
+```ts title="standalone-logger-router.ts"
+import { routerMiddleware } from 'vern-llm-router';
+
+const router = routerMiddleware({
+  health: () => ({
+    getCircuitStates: () => [
+      { provider: 'openai', index: 0 },
+      { provider: 'anthropic', index: 1 },
+    ],
+  }),
+  stats: logger.stats,
+  routes: [{ name: 'fast', strategy: 'latency' }],
+});
+
+logger.record({ provider: 'anthropic', model: 'claude-sonnet-4', durationMs: 900 });
+
+const { order } = router.preview({ request: { model: 'gpt-4o', messages } });
+```
+
+- **Enough samples.** Latency only counts once a target has `minSamples` successful calls in the
+  window.
+- **A short cache.** The router reuses a stats read for `statsTtlMs`, one second by default, so a
+  record shows up in the order after that. Set `statsTtlMs: 0` in tests.
+
+See [Route Preview](/docs/standalone/router) for `health`.
+
+## Bad input
+
+A call with an invalid field, such as a negative `durationMs` or an empty `provider`, is dropped
+and reported through the `logger` option. The report names the field, never its value.
+`record()` itself never throws, so logging can never break the call it describes.
