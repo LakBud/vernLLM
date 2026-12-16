@@ -97,3 +97,11 @@ export function finalizeDependencies(
 export function countsTowardBreaker(error: LLMError): boolean {
   return error.countsTowardBreaker && !isLimiterFailure(error);
 }
+
+/**
+ * A connection failure the fallback chain records or releases itself, once it knows whether every
+ * target failed to connect, meaning the machine is offline rather than the provider down.
+ */
+export function defersBreakerFailure(error: LLMError, counts = countsTowardBreaker): boolean {
+  return error.code === 'connection_failed' && counts(error);
+}

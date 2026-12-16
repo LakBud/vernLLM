@@ -73,6 +73,8 @@ export type LLMErrorCode =
   | 'circuit_trial_in_flight'
   // Fallback (fallback_exhausted)
   | 'fallback_exhausted'
+  /** Every target failed to connect in the same call, so the machine is offline. Never counted toward the breaker. */
+  | 'network_unavailable'
   // Parsing (parse)
   | 'tool_arguments_parse_failed'
   | 'stream_frame_invalid'
@@ -181,6 +183,8 @@ function computeCountsTowardBreaker(
   // Not worth retrying, but the account fails every call until credit is added, so the breaker
   // should open and send calls straight to the fallback.
   if (code === 'provider_quota_exhausted') return true;
+  // Offline says nothing about any provider, so a breaker around a nested chain mustn't count it.
+  if (code === 'network_unavailable') return false;
   if (!computeRetryable(type, code)) return false;
   if (NON_BREAKER_TYPES.has(type)) return false;
   // The provider answered fine, the caller's max_tokens was too small.

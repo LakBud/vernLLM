@@ -3,6 +3,7 @@ import { createMiddlewareStateBag } from '../../../../types/middleware.js';
 import { reportRejection } from '../../../utils/circuit-breaker/circuitBreaker.utils.js';
 import { logError } from '../../../utils/logger.utils.js';
 import { middlewareContextNames } from '../../../utils/middlewareLabels.utils.js';
+import { defersBreakerFailure } from '../../attempt/attemptEnvironment.js';
 import { createBreakerGateway, type BreakerGateway } from '../../circuitBreakerContext.js';
 import { describeError, extractStatus, normalizeError } from '../errors.utils.js';
 import { emitEvent } from '../middleware/middleware.utils.js';
@@ -183,7 +184,9 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
       attempts.length > 0 ? attempts : undefined,
     );
 
-    if (countsTowardBreaker(normalized)) {
+    if (defersBreakerFailure(normalized, countsTowardBreaker)) {
+      // Left to the fallback chain, so a half-open trial stays held until it decides.
+    } else if (countsTowardBreaker(normalized)) {
       // `attempts` only holds prior attempts that were retried past (see
       // above), so the attempt that actually exhausted the retries/broke
       // the loop is one past that. `recordFailure` converts to 1-based

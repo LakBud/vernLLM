@@ -170,11 +170,15 @@ export const defaultFallbackOn: (
 };
 
 /**
- * Thrown when the chain gives up, carrying every attempt in order. Extends `LLMError` and takes the
- * last failure's `type`, `status` and `retryAfterMs`, so existing handling keeps working.
+ * Thrown when the chain gives up, carrying every attempt in order. Extends `LLMError`; `type` is
+ * always `'fallback_exhausted'`, and only `status` and `retryAfterMs` come from the last failure.
+ * `code` is `network_unavailable` when every target failed to connect.
  */
 export class FallbackExhaustedError extends LLMError {
-  constructor(public override readonly attempts: FallbackAttempt[]) {
+  constructor(
+    public override readonly attempts: FallbackAttempt[],
+    code: 'fallback_exhausted' | 'network_unavailable' = 'fallback_exhausted',
+  ) {
     const last = attempts[attempts.length - 1]?.error;
 
     // `type` is always `'fallback_exhausted'`, never inherited from the last
@@ -194,7 +198,7 @@ export class FallbackExhaustedError extends LLMError {
         // rather than a distinct object.
         cause: last,
         retryAfterMs: last?.retryAfterMs,
-        code: 'fallback_exhausted',
+        code,
         attempts,
       },
     );

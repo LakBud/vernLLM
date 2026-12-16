@@ -234,11 +234,12 @@ The currently defined stream reader code is:
 | ---------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------- |
 | `reader_stall_timeout` | `timeout`  | A `chunks` reader was detached after `readerStallTimeoutMs`. Only that reader sees it, `finalResult` is unaffected. |
 
-The currently defined fallback code is:
+The currently defined fallback codes are:
 
-| Code                 | Error type           | Meaning                                                                                                              |
-| -------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `fallback_exhausted` | `fallback_exhausted` | The primary target and every attempted fallback target failed. Only ever set on `FallbackExhaustedError`, see below. |
+| Code                  | Error type           | Meaning                                                                                                                                      |
+| --------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fallback_exhausted`  | `fallback_exhausted` | The primary target and every attempted fallback target failed. Only ever set on `FallbackExhaustedError`, see below.                         |
+| `network_unavailable` | `fallback_exhausted` | Every target failed to connect in the same call, so the machine is offline. No breaker counts it. Only ever set on `FallbackExhaustedError`. |
 
 See [Provider Fallback](/docs/core/provider-fallback) for the full `fallback` option
 and what makes `fallbackOn` move to the next target versus stop.

@@ -42,26 +42,27 @@ const NETWORK_ERROR_MESSAGES = new Set([
   'networkerror when attempting to fetch resource.', // Firefox
 ]);
 
+/** Enough for the deepest real wrapping: an SDK's connection error around `fetch`'s own. */
+const MAX_CAUSE_DEPTH = 4;
+
 /**
- * Whether `error` is a transport failure that never reached the provider. Only well known signals
- * count, so an unknown error isn't misread as a connection failure.
+ * Whether `error` is a transport failure that never reached the provider, by well known signals
+ * only. SDKs wrap `fetch`'s own wrapped error again, so the cause chain is walked, bounded since it
+ * can loop.
  */
 function isNetworkError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
+  let current = error;
 
-  const err = error as { code?: unknown; message?: unknown; cause?: unknown };
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === 'object'; depth++) {
+    const err = current as { code?: unknown; message?: unknown; cause?: unknown };
 
-  if (typeof err.code === 'string' && NETWORK_ERROR_CODES.has(err.code)) return true;
+    if (typeof err.code === 'string' && NETWORK_ERROR_CODES.has(err.code)) return true;
 
-  if (typeof err.message === 'string' && NETWORK_ERROR_MESSAGES.has(err.message.toLowerCase())) {
-    return true;
-  }
+    if (typeof err.message === 'string' && NETWORK_ERROR_MESSAGES.has(err.message.toLowerCase())) {
+      return true;
+    }
 
-  // Node's `fetch` wraps the real error in `TypeError('fetch failed', { cause })`. This catches it
-  // by the cause's code when the wrapper message differs.
-  if (err.cause && typeof err.cause === 'object') {
-    const cause = err.cause as { code?: unknown };
-    if (typeof cause.code === 'string' && NETWORK_ERROR_CODES.has(cause.code)) return true;
+    current = err.cause;
   }
 
   return false;

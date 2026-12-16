@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
 import { LLMError, type LLMErrorType } from '../../../src/types/errors.js';
+import { FallbackExhaustedError } from '../../../src/types/fallback.js';
 
 /**
  * `quota_exceeded` is the one type where `retryable` and
@@ -130,5 +131,28 @@ describe('provider_quota_exhausted', () => {
 
     expect(err.retryable).toBe(true);
     expect(err.countsTowardBreaker).toBe(true);
+  });
+});
+
+describe('network_unavailable', () => {
+  const offlineError = () => {
+    const attempt = new LLMError('LLM request failed', 'network', { code: 'connection_failed' });
+    return new FallbackExhaustedError(
+      ['openai', 'anthropic'].map((provider, index) => ({
+        index: index - 1,
+        provider,
+        model: 'm',
+        error: attempt.toSnapshot(),
+      })),
+      'network_unavailable',
+    );
+  };
+
+  it('stays retryable, since the call can succeed once the network is back', () => {
+    expect(offlineError().retryable).toBe(true);
+  });
+
+  it('never counts toward the breaker, so a breaker around a nested chain stays closed', () => {
+    expect(offlineError().countsTowardBreaker).toBe(false);
   });
 });

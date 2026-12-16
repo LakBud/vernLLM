@@ -398,6 +398,10 @@ try {
 }
 ```
 
+When every target failed to connect, `code` is `network_unavailable` instead of
+`fallback_exhausted`: the machine is offline, so no breaker counts it and calls go through as soon
+as the network is back.
+
 A lone target with no `fallback` configured throws exactly what it threw before this option existed,
 its own normalized `LLMError`, never wrapped in `FallbackExhaustedError`. The same is true whenever
 `fallbackOn` returns `'stop'` on the very first failure: only one target was ever tried, so there's
