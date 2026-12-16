@@ -10,6 +10,7 @@ export type {
   SummaryEntry,
   UsageFields,
 } from './entries.js';
+export type { FinishedCall } from './finishedCall.js';
 export type {
   CustomEventsOptions,
   DimensionExtractor,

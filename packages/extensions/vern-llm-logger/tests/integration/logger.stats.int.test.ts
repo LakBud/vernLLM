@@ -1,4 +1,4 @@
-import { VernLLM } from 'vern-llm';
+import { LLMError, VernLLM } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
 import { loggerMiddleware, memorySink } from '../../src/index.js';
@@ -232,5 +232,104 @@ describe('failureRate quality', () => {
     logger.stats.reset();
 
     expect(logger.stats.failureRate({}, 'quality')).toBeUndefined();
+  });
+});
+
+describe('record()', () => {
+  const target = { provider: 'openai', model: 'gpt-4o' };
+  const make = () => loggerMiddleware({ sink: memorySink(), logger: 'silent', minSamples: 3 });
+
+  it('times recorded successes under their provider and model, and counts failures', () => {
+    const logger = make();
+
+    for (const durationMs of [100, 200, 300, 400]) logger.record({ ...target, durationMs });
+    logger.record({ ...target, durationMs: 50, error: new Error('down') });
+
+    // The sketch is approximate, so the median of 200 and 300 is checked as a range.
+    expect(logger.stats.quantile(target, 0.5)).toBeGreaterThan(150);
+    expect(logger.stats.quantile(target, 0.5)).toBeLessThan(350);
+    expect(logger.stats.quantile({ provider: 'anthropic' }, 0.5)).toBeUndefined();
+    expect(logger.stats.snapshot().series[0]).toMatchObject({ count: 4, errors: 1 });
+  });
+
+  it('feeds attemptMs, the router latency metric, without the queue wait', () => {
+    const logger = make();
+
+    for (let i = 0; i < 3; i++) logger.record({ ...target, durationMs: 1000, queueWaitMs: 400 });
+
+    expect(logger.stats.quantile(target, 0.5, 'attemptMs')).toBeCloseTo(600, -1);
+    expect(logger.stats.quantile(target, 0.5, 'queueWaitMs')).toBeCloseTo(400, -1);
+  });
+
+  it('leaves attemptMs out for a call that retried, rather than guessing it', () => {
+    const logger = make();
+
+    for (let i = 0; i < 3; i++) logger.record({ ...target, durationMs: 1000, attempts: 2 });
+
+    expect(logger.stats.quantile(target, 0.5)).toBeCloseTo(1000, -1);
+    expect(logger.stats.quantile(target, 0.5, 'attemptMs')).toBeUndefined();
+  });
+
+  it('times a stream to its first chunk, like a VernLLM stream, and leaves it out without one', () => {
+    const sink = memorySink();
+    const logger = loggerMiddleware({ sink, logger: 'silent' });
+    const stream = { ...target, durationMs: 1200, streaming: true };
+
+    logger.record({ ...stream, ttftMs: 300, queueWaitMs: 100 });
+    logger.record(stream);
+    logger.record({ ...stream, ttftMs: 300, attempts: 2 });
+
+    const [timed, noFirstChunk, retried] = sink.entries.map(({ entry }) => entry);
+    expect(timed).toMatchObject({ attemptMs: 200, ttftMs: 300 });
+    expect(noFirstChunk).not.toHaveProperty('attemptMs');
+    expect(retried).not.toHaveProperty('attemptMs');
+  });
+
+  it('measures a stream token rate from its first chunk, not from the call start', () => {
+    const sink = memorySink();
+    const logger = loggerMiddleware({ sink, logger: 'silent' });
+
+    logger.record({
+      ...target,
+      durationMs: 1200,
+      streaming: true,
+      ttftMs: 200,
+      usage: { promptTokens: 10, completionTokens: 100, totalTokens: 110 },
+    });
+    // A stream with no first chunk time has no window to rate, so it gets no rate at all.
+    logger.record({
+      ...target,
+      durationMs: 1200,
+      streaming: true,
+      usage: { promptTokens: 10, completionTokens: 100, totalTokens: 110 },
+    });
+    // Only a stream has a first chunk.
+    logger.record({ ...target, durationMs: 1200, ttftMs: 200 });
+
+    expect(sink.entries[0]!.entry).toMatchObject({ ttftMs: 200, outputTokensPerSec: 100 });
+    expect(sink.entries[1]!.entry).not.toHaveProperty('outputTokensPerSec');
+    expect(sink.entries[2]!.entry).not.toHaveProperty('ttftMs');
+  });
+
+  it('counts recorded quality failures in failureRate, and leaves outages out', () => {
+    const logger = make();
+    const unusable = new LLMError('bad json', 'parse');
+
+    for (let i = 0; i < 3; i++) logger.record({ ...target, durationMs: 10 });
+    logger.record({ ...target, durationMs: 10, error: unusable });
+    for (let i = 0; i < 4; i++) {
+      logger.record({
+        ...target,
+        durationMs: 10,
+        error: new LLMError('down', 'api', { status: 503 }),
+      });
+    }
+    // With retries the earlier answers are unknown, so neither outcome is counted.
+    for (let i = 0; i < 4; i++) {
+      logger.record({ ...target, durationMs: 10, attempts: 2 });
+      logger.record({ ...target, durationMs: 10, attempts: 2, error: unusable });
+    }
+
+    expect(logger.stats.failureRate(target, 'quality')).toBeCloseTo(0.25);
   });
 });

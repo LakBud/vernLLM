@@ -13,12 +13,15 @@ import { createCallFinisher } from './internal/middleware/callFinisher.utils.js'
 import { normalizeOptions } from './internal/options/normalizeOptions.utils.js';
 import { createFinalize } from './internal/pipeline/finalize.js';
 import { applyEvent } from './internal/recorder/applyEvent.utils.js';
+import { buildRecord } from './internal/recorder/buildRecord.utils.js';
 import { CallRecorder } from './internal/recorder/callRecorder.js';
+import { fromFinishedCall } from './internal/recorder/finishedCall.utils.js';
 import { Scheduler } from './internal/scheduler.js';
+import { attachTallies } from './internal/stats/attemptTally.utils.js';
 import { SeriesRegistry } from './internal/stats/seriesRegistry.js';
 import { createStatsApi } from './internal/stats/statsApi.utils.js';
 
-import type { LoggerMiddlewareOptions, StatsApi } from './types/index.js';
+import type { FinishedCall, LoggerMiddlewareOptions, StatsApi } from './types/index.js';
 
 /** One module level ref, so registering two instances hits the core's duplicate ref check. */
 export const loggerMiddlewareRef = createMiddlewareRef('logger');
@@ -28,6 +31,8 @@ export type LoggerMiddleware = VernLLMMiddleware & {
   readonly stats: StatsApi;
   /** Stops the timer and writes any pending error groups. Call it on shutdown. */
   dispose(): void;
+  /** Logs a call made outside VernLLM, through the same stats and pipeline. Never throws. */
+  record(call: FinishedCall): void;
 };
 
 export function loggerMiddleware(options?: LoggerMiddlewareOptions): LoggerMiddleware {
@@ -54,6 +59,21 @@ export function loggerMiddleware(options?: LoggerMiddlewareOptions): LoggerMiddl
   return {
     stats: createStatsApi(registry),
     dispose: () => scheduler.dispose(),
+    record: (call) => {
+      const record = guard(
+        'record',
+        () => {
+          const { input, tally } = fromFinishedCall(call, config);
+          const built = buildRecord(input);
+          if (tally) attachTallies(built, [tally]);
+          return built;
+        },
+        undefined,
+      );
+      if (!record) return;
+      guard('scheduler.start', () => scheduler.ensureStarted(), undefined);
+      finalize(record);
+    },
     name: config.name,
     ref: loggerMiddlewareRef,
     // Outermost, so the record sees the whole call, including rejections.

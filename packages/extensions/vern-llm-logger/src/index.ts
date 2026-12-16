@@ -12,6 +12,7 @@ export type {
   DimensionExtractor,
   Enricher,
   ErrorGroupEntry,
+  FinishedCall,
   JsonValue,
   LogEntry,
   LoggerMiddlewareOptions,

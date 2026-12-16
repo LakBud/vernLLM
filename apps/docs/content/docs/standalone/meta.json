@@ -1,5 +1,5 @@
 {
   "title": "Standalone",
   "icon": "Unplug",
-  "pages": ["index", "core", "redis", "policy", "router"]
+  "pages": ["index", "core", "redis", "policy", "router", "logger"]
 }
