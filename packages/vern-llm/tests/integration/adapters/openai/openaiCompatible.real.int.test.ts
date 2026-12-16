@@ -436,18 +436,19 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
   });
 
   describe('exhausted quota', () => {
-    /** OpenAI's 429 body for an account with no credit left. */
-    const quotaExhausted = {
+    /** OpenAI's 429 body for a billing limit, which may keep `type: 'insufficient_quota'`. */
+    const quotaBody = (code: string, type = 'insufficient_quota') => ({
       status: 429,
       body: {
         error: {
           message: 'You exceeded your current quota, please check your plan and billing details.',
-          type: 'insufficient_quota',
+          type,
           param: null,
-          code: 'insufficient_quota',
+          code,
         },
       },
-    };
+    });
+    const quotaExhausted = quotaBody('insufficient_quota');
 
     const quotaLlm = (srv: RealSdkServer, onEvent?: (event: { kind: string }) => void) =>
       new VernLLM({
@@ -461,8 +462,14 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
         onEvent,
       });
 
-    it('fails once as provider_quota_exhausted instead of retrying', async () => {
-      server = await startRealSdkServer([quotaExhausted]);
+    it.each([
+      'insufficient_quota',
+      'credit_balance_exhausted',
+      'organization_spend_limit_exceeded',
+      'project_spend_limit_exceeded',
+      'organization_usage_limit_exceeded',
+    ])('fails once as provider_quota_exhausted on %s instead of retrying', async (code) => {
+      server = await startRealSdkServer([quotaBody(code)]);
       const events: Array<{ kind: string }> = [];
 
       const error = await quotaLlm(server, (event) => events.push(event))
@@ -471,11 +478,23 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
 
       expect(error).toMatchObject({ type: 'api', status: 429, code: 'provider_quota_exhausted' });
       expect(error).toHaveProperty('retryable', false);
-      expect(error).toHaveProperty('cause.code', 'insufficient_quota');
+      expect(error).toHaveProperty('cause.code', code);
       // The provider's text stays on `cause`, so there is nothing for `redact` to miss.
       expect(error).toHaveProperty('message', expect.not.stringContaining('billing details'));
       expect(server.requests).toHaveLength(1);
       expect(events.some((event) => event.kind === 'retry')).toBe(false);
+    });
+
+    it.each([
+      ['a billing code with another type', quotaBody('credit_balance_exhausted', 'billing_error')],
+      ['a new code that keeps the insufficient_quota type', quotaBody('some_future_billing_code')],
+    ])('fails once as provider_quota_exhausted for %s', async (_case, response) => {
+      server = await startRealSdkServer([response]);
+
+      await expect(
+        quotaLlm(server).call({ userContent: 'hi', jsonMode: false }),
+      ).rejects.toMatchObject({ code: 'provider_quota_exhausted', retryable: false });
+      expect(server.requests).toHaveLength(1);
     });
 
     it('fails once the same way when the stream is refused before it opens', async () => {
