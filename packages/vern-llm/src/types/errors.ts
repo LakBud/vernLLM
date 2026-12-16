@@ -62,7 +62,7 @@ export type LLMErrorCode =
   | 'authorization'
   | 'not_found'
   | 'payload_too_large'
-  /** A provider 429 for an account with no credit left. Not retried, but counts toward the breaker. */
+  /** A provider 429 for a billing limit: no credit left, or a spend or usage limit reached. Not retried, but counts toward the breaker. */
   | 'provider_quota_exhausted'
   | 'server_error'
   | 'empty_response'
@@ -145,7 +145,7 @@ function computeRetryable(type: LLMErrorType, code: LLMErrorCode | undefined): b
   if (code && NON_RETRYABLE_MIDDLEWARE_TIMEOUT_CODES.has(code)) return false;
   // Resending the same oversized body can only be rejected again.
   if (code === 'payload_too_large') return false;
-  // An account out of credit fails the same way on every resend.
+  // An account at a billing limit fails the same way on every resend.
   if (code === 'provider_quota_exhausted') return false;
   return true;
 }
