@@ -160,3 +160,62 @@ describe('store failures', () => {
     expect(spy.open()).toBe(0);
   });
 });
+
+describe('store failures outside VernLLM', () => {
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+  const standalone = (store: UsageStore, onStoreError?: 'allow' | 'deny') => {
+    const { logger, errors } = captureLogger();
+    const usage = usageMiddleware({
+      prices,
+      pricesAsOf: daysAgo(1),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens: 1_000, per: 'day' }],
+      store,
+      onStoreError,
+      logger,
+    });
+    return { usage, errors };
+  };
+
+  it('lets the call go unmetered under allow, and still counts it in the totals', async () => {
+    const { usage, errors } = standalone(failing('reserve'));
+
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    await usage.settle(hold, { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 });
+
+    expect(hold.scopes).toEqual([]);
+    expect(usage.totals({ tenantId: 'acme' }).calls).toBe(1);
+    expect(errors()).toEqual(['[VernLLM] usage: reserve failed']);
+  });
+
+  it('rejects like an exceeded budget, with the cause, under deny', async () => {
+    const { usage } = standalone(failing('reserve'), 'deny');
+
+    const error = await usage
+      .reserve({ targets, context: { tenantId: 'acme' } })
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(LLMError);
+    expect(error).toMatchObject({ code: 'budget_exceeded', cause: new Error('reserve is down') });
+  });
+
+  it('never throws from settle or release when the store does', async () => {
+    const commit = standalone(failing('commit'));
+    const release = standalone(failing('release'));
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+
+    await expect(
+      commit.usage.settle(
+        await commit.usage.reserve({ targets, context: { tenantId: 'acme' } }),
+        report,
+      ),
+    ).resolves.toMatchObject({ estimatedCostUsd: 0.00052 });
+    await expect(
+      release.usage.release(
+        await release.usage.reserve({ targets, context: { tenantId: 'acme' } }),
+      ),
+    ).resolves.toMatchObject({ estimatedCostUsd: 0 });
+    expect(commit.errors()).toEqual(['[VernLLM] usage: commit failed']);
+    expect(release.errors()).toEqual(['[VernLLM] usage: release failed']);
+  });
+});

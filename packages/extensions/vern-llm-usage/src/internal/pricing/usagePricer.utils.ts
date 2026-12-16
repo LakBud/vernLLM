@@ -1,11 +1,11 @@
 import { chargeNanoUsd } from './charge.utils.js';
 
+import type { UsageReport } from '../../types/index.js';
 import type { Guard } from '../guard.utils.js';
 import type { PriceTable } from './priceTable.js';
-import type { TokenUsage } from 'vern-llm';
 
 /** The nano dollar charge for one usage report, or `undefined` when its model has no price. */
-export type UsagePricer = (usage: TokenUsage) => number | undefined;
+export type UsagePricer = (usage: UsageReport) => number | undefined;
 
 /** Prices usage from the table, warning once per model that has no price. */
 export function createUsagePricer(table: PriceTable, guard: Guard): UsagePricer {

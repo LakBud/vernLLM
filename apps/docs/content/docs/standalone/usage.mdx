@@ -1,0 +1,97 @@
+---
+title: Budgets and Cost
+description: Hold, settle and price calls made with any SDK against the usage budgets, store and totals, shared across a fleet with Redis.
+---
+
+`vern-llm-usage` can meter a call made with any SDK. Reserve before the call, then settle with what
+it spent, or release if it failed. The hold counts against the same budgets, store and totals as a
+VernLLM call, so a budget shared with VernLLM calls stays one budget.
+
+```ts title="standalone-usage.ts"
+import OpenAI from 'openai';
+import { usageMiddleware } from 'vern-llm-usage';
+
+const openai = new OpenAI();
+const usage = usageMiddleware({
+  prices: { 'gpt-4o': { input: 2.5, output: 10 } },
+  pricesAsOf: '2026-12-01',
+  attribute: ['tenantId'],
+  budgets: [{ key: 'tenantId', limitUsd: 50, per: 'day' }],
+});
+
+export async function ask(prompt: string, tenantId: string): Promise<string> {
+  const request = {
+    model: 'gpt-4o',
+    max_tokens: 500,
+    messages: [{ role: 'user' as const, content: prompt }],
+  };
+
+  // Rejects with `budget_exceeded` before the provider is called.
+  const hold = await usage.reserve({
+    targets: [{ name: 'openai', model: 'gpt-4o' }],
+    context: { tenantId },
+    request,
+  });
+
+  let res: OpenAI.ChatCompletion;
+  try {
+    res = await openai.chat.completions.create(request);
+  } catch (error) {
+    await usage.release(hold);
+    throw error;
+  }
+
+  await usage.settle(hold, {
+    model: request.model,
+    promptTokens: res.usage?.prompt_tokens ?? 0,
+    completionTokens: res.usage?.completion_tokens ?? 0,
+  });
+  return res.choices[0]?.message.content ?? '';
+}
+```
+
+Settle outside the `try`, so a failure in your own code after the call cannot release a hold that
+already spent money.
+
+## Sizing the hold
+
+The hold is what a budget counts while the call is in flight. It is priced at the dearest of
+`targets`, so a fallback can never overshoot the budget.
+
+- **`request`** sizes it exactly like a VernLLM call, from `messages` and `max_tokens`.
+- **`estimate`** replaces that, for a stack without that request shape. A field left out holds
+  nothing.
+- **Neither** holds the smallest amount, so a budget used up to its limit still blocks.
+
+## Ending the hold
+
+- **`settle(hold, usage)`** replaces the hold with what the call spent and adds the call to
+  `totals()`. What the provider billed, `costUsd`, wins over the price table.
+- **`release(hold)`** frees the hold with no spend and still counts the call, like a VernLLM call
+  that failed.
+- **Only the first counts.** A second `settle` or `release` for the same hold does nothing.
+- **Neither throws.** A store failure is reported through `logger`. A report that cannot be read is
+  reported too, and keeps the held estimate as spend rather than counting the call as free.
+- **A forgotten hold** is freed by the store after 10 minutes.
+
+## Warnings and the logger
+
+`onEvent` on `reserve` receives `usage.budget_exceeded` and `usage.budget_warning`, the events a
+VernLLM call emits. `settle` and `release` return the cost fields a VernLLM call puts in its log
+record, so they go straight into [`logger.record()`](/docs/standalone/logger):
+
+```ts title="standalone-usage-logger.ts"
+const fields = await usage.settle(hold, report);
+logger.record({ provider: 'openai', model: 'gpt-4o', durationMs, fields });
+```
+
+## Pricing one report
+
+`price(usage)` returns the USD cost of one usage report, or `undefined` for a model with no price.
+It holds nothing and counts nothing. It throws a `TypeError` for a report with an unreadable field,
+since that field would otherwise be priced as free.
+
+## Across a fleet
+
+With `redisUsageStore`, every process on the same key prefix shares one budget, whether it calls
+through VernLLM or not. See [Redis Adapters](/docs/standalone/redis#fleet-budgets).

@@ -19,16 +19,20 @@ import { warnIfPricesStale } from './internal/pricing/stalePrices.utils.js';
 import { createUsagePricer } from './internal/pricing/usagePricer.utils.js';
 import { applyEvent } from './internal/recorder/applyEvent.utils.js';
 import { CallRecorder } from './internal/recorder/callRecorder.js';
+import { createStandalone } from './internal/standalone/holds.js';
 import { TotalsRegistry } from './internal/totals/totalsRegistry.js';
-import { usageBudgetKey } from './logFields.js';
+import { usageBudgetKey, type UsageLogFields } from './logFields.js';
 import { memoryUsageStore } from './stores/memoryUsageStore.js';
 
 import type {
   AttributionFilter,
   BudgetStatus,
   CostFor,
+  ReserveInput,
   TotalsOptions,
+  UsageHold,
   UsageMiddlewareOptions,
+  UsageReport,
   UsageTotals,
 } from './types/index.js';
 
@@ -55,6 +59,18 @@ export interface UsageMiddleware extends VernLLMMiddleware {
    * in the store. A budget whose key `filter` lacks does not appear.
    */
   remaining(filter: AttributionFilter): Promise<BudgetStatus[]>;
+
+  /** USD for one usage report, or `undefined` when its model has no price. */
+  price(usage: UsageReport): number | undefined;
+
+  /** Holds an estimate for a call made outside VernLLM. Throws `budget_exceeded` like a call. */
+  reserve(input: ReserveInput): Promise<UsageHold>;
+
+  /** Replaces the hold with the real spend and adds the call to the totals. Never throws. */
+  settle(hold: UsageHold, usage: UsageReport): Promise<Partial<UsageLogFields>>;
+
+  /** Frees the hold with no spend, and still counts the call. Never throws. */
+  release(hold: UsageHold): Promise<Partial<UsageLogFields>>;
 }
 
 export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddleware {
@@ -78,6 +94,8 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
     savedSpend: createSavedSpend(table, guard),
     attribute: config.attribute,
   });
+
+  const standalone = createStandalone({ guard, gate, finish, priceUsage });
 
   warnIfPricesStale(config, guard);
 
@@ -146,5 +164,7 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
     totals: (filter = {}, totalsOptions = {}) => registry.read(filter, totalsOptions, Date.now()),
 
     remaining: createRemaining(config, store),
+
+    ...standalone,
   };
 }

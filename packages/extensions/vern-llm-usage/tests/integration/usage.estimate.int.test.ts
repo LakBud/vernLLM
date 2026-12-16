@@ -165,3 +165,64 @@ describe('costFor', () => {
     expect(usage.costFor({ name: 'primary', model: 'cheap' }, undefined as never)).toBeUndefined();
   });
 });
+
+describe('reserve() estimate', () => {
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+
+  function standalone() {
+    const spy = spyStore();
+    const usage = usageMiddleware({
+      prices,
+      pricesAsOf: daysAgo(1),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens: 1_000_000, per: 'day' }],
+      store: spy.store,
+      logger: 'silent',
+    });
+    return { usage, held: () => spy.reserved()[0]!.amount };
+  }
+
+  it('holds what a VernLLM call holds for the same request', async () => {
+    const viaCall = setup('gpt-6-sol');
+    await viaCall.llm.call(call);
+    const { usage, held } = standalone();
+
+    await usage.reserve({ targets, context: call.context, request: viaCall.calls[0] as never });
+
+    expect(held()).toEqual(viaCall.spy.reserved()[0]!.amount);
+  });
+
+  it('prices the dearest target it may use, like a call with a fallback', async () => {
+    const { usage, held } = standalone();
+    const request = {
+      model: 'cheap',
+      max_tokens: 50,
+      messages: [{ role: 'user' as const, content: 'hi' }],
+    };
+
+    await usage.reserve({
+      targets: [
+        { name: 'primary', model: 'cheap' },
+        { name: 'backup', model: 'gpt-6-sol' },
+      ],
+      context: call.context,
+      request,
+    });
+
+    const input = held().tokens - 50;
+    expect(held().nanoUsd).toBe(input * 2_000 + 50 * 10_000);
+  });
+
+  it('holds estimate in place of the request, and nothing for a field it leaves out', async () => {
+    const { usage, held } = standalone();
+
+    await usage.reserve({
+      targets,
+      context: call.context,
+      request: { model: 'gpt-6-sol', max_tokens: 5_000, messages: [] },
+      estimate: { usd: 0.25 },
+    });
+
+    expect(held()).toEqual({ nanoUsd: 250_000_000, tokens: 0 });
+  });
+});

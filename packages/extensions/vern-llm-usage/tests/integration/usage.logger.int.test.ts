@@ -123,3 +123,35 @@ describe('with the logger', () => {
     expect(mock.calls).toHaveLength(2);
   });
 });
+
+describe('with the logger, outside VernLLM', () => {
+  it('returns from settle the fields a VernLLM call puts in its record', async () => {
+    const mock = createMockClient([textResponse('ok', spent)]);
+    const viaCall = setup(mock.client);
+    await viaCall.llm.call(call);
+    const sink = memorySink();
+    const logger = loggerMiddleware({ sink, logger: 'silent' });
+    const usage = usageMiddleware({
+      prices,
+      pricesAsOf: daysAgo(1),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens: 200, per: 'day' }],
+      logger: 'silent',
+    });
+
+    const hold = await usage.reserve({
+      targets: [{ name: 'primary', model: 'gpt-6-sol' }],
+      context: call.context,
+      // The same request, so the hold, and the budget share it sets, match the call's.
+      request: mock.calls[0] as never,
+    });
+    const fields = await usage.settle(hold, {
+      model: 'gpt-6-sol',
+      promptTokens: 60,
+      completionTokens: 40,
+    });
+    logger.record({ provider: 'primary', model: 'gpt-6-sol', durationMs: 5, fields });
+
+    expect((sink.entries[0]!.entry as CallLogRecord).fields).toEqual(viaCall.records()[0]!.fields);
+  });
+});

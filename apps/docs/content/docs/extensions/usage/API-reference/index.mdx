@@ -19,6 +19,7 @@ description: The public exports of vern-llm-usage, and where each option and res
 | `UsageBudget`, `BudgetWindow`                   | Type     | One budget, and the `'hour' \| 'day' \| 'month'` window it resets on.                                                       |
 | `UsageStore`, `Scope`, `Amount`                 | Type     | The store contract, see [Stores](/docs/extensions/usage/features/stores).                                                   |
 | `MemoryUsageStoreOptions`, `LoggerOption`       | Type     | The options of `memoryUsageStore`, and the `logger` option of `usageMiddleware`.                                            |
+| `ReserveInput`, `UsageHold`, `UsageReport`      | Type     | What `reserve`, `settle` and `price` take and return, see [Calls outside VernLLM](#calls-outside-vernllm).                  |
 
 ## Reads on the middleware
 
@@ -31,3 +32,43 @@ description: The public exports of vern-llm-usage, and where each option and res
 `costFor` is the estimate a budget would hold for that target. It never throws. It is also exported
 as the `CostFor` type, `(target, request) => number | undefined`, so a router can take any function
 of that shape, `usage.costFor` included, without importing this package at runtime.
+
+## Calls outside VernLLM
+
+These meter a call made with any SDK against the same budgets, store and totals as a VernLLM call.
+
+| Method                | Returns                                                                                                        |
+| --------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `price(usage)`        | USD for one `UsageReport`, or `undefined` for an unpriced model. Throws a `TypeError` for an unreadable report |
+| `reserve(input)`      | `Promise<UsageHold>`. Rejects with `budget_exceeded` like a call, or a `TypeError` for invalid input           |
+| `settle(hold, usage)` | `Promise<Partial<UsageLogFields>>`. Replaces the hold with the real spend and adds the call to the totals      |
+| `release(hold)`       | `Promise<Partial<UsageLogFields>>`. Frees the hold with no spend, and still counts the call                    |
+
+`settle` and `release` never throw, and only the first of them for a hold has any effect. A report
+`settle` cannot read is reported through `logger` and keeps the held estimate as spend. A hold
+never settled is freed by the store after 10 minutes.
+
+### ReserveInput
+
+| Field      | Type                                      | What it does                                                                        |
+| ---------- | ----------------------------------------- | ----------------------------------------------------------------------------------- |
+| `targets`  | `{ name: string; model: string }[]`       | Required, primary first. The hold is priced at the dearest, like a call's fallbacks |
+| `context`  | `CallContext`                             | Decides which budgets apply and how the totals attribute the call                   |
+| `request`  | `WireCallRequest`                         | Sizes the hold like a VernLLM call's, from `messages` and `max_tokens`              |
+| `estimate` | `{ usd?: number; tokens?: number }`       | Replaces the estimate from `request`. A field left out holds nothing                |
+| `onEvent`  | `(name: string, data: JsonValue) => void` | Receives `usage.budget_exceeded` and `usage.budget_warning`                         |
+
+With neither `request` nor `estimate`, the hold is the smallest amount, so a budget used up to its
+limit still blocks.
+
+### UsageReport
+
+| Field                                                                             | Type     | What it does                                  |
+| --------------------------------------------------------------------------------- | -------- | --------------------------------------------- |
+| `model`                                                                           | `string` | Required. Looked up in the price table        |
+| `provider`                                                                        | `string` | Default the hold's first target               |
+| `promptTokens`, `completionTokens`                                                | `number` | Required                                      |
+| `reasoningTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cacheWriteTokensByTtl` | `number` | Priced at their own rates, as for a call      |
+| `costUsd`                                                                         | `number` | What the provider billed. Wins over the table |
+
+A vern-llm `TokenUsage` fits as it is.

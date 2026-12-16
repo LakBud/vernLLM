@@ -240,3 +240,61 @@ describe('a call that reports no usage', () => {
     expect(fields).toEqual([{ estimatedCostUsd: 0, wastedUsd: 0 }]);
   });
 });
+
+describe('price()', () => {
+  const usage = () => usageMiddleware({ prices, pricesAsOf: daysAgo(1), logger: 'silent' });
+  const report = {
+    model: 'gpt-6-sol',
+    promptTokens: 1_000,
+    completionTokens: 200,
+    cacheReadTokens: 400,
+    reasoningTokens: 50,
+  };
+
+  it('is the cost a VernLLM call with the same usage reports', async () => {
+    const { llm, fields } = setup({
+      prompt_tokens: 1_000,
+      completion_tokens: 200,
+      total_tokens: 1_200,
+      prompt_tokens_details: { cached_tokens: 400 },
+      completion_tokens_details: { reasoning_tokens: 50 },
+    });
+    await llm.call(call);
+
+    expect(usage().price(report)).toBe(fields[0]!.estimatedCostUsd);
+  });
+
+  it('takes what the provider billed over the table, and has no figure for an unpriced model', () => {
+    expect(usage().price({ ...report, costUsd: 0.5 })).toBe(0.5);
+    expect(usage().price({ ...report, model: 'nobody' })).toBeUndefined();
+  });
+
+  // The charge counts an unreadable number as zero, so each of these would otherwise be free.
+  it.each([
+    ['the report', null, 'usage must be'],
+    ['model', { ...report, model: '' }, 'usage.model must be'],
+    ['provider', { ...report, provider: 7 }, 'usage.provider must be'],
+    ['promptTokens', { ...report, promptTokens: undefined }, 'usage.promptTokens must be'],
+    ['completionTokens', { ...report, completionTokens: -1 }, 'usage.completionTokens must be'],
+    ['reasoningTokens', { ...report, reasoningTokens: '50' }, 'usage.reasoningTokens must be'],
+    ['cacheReadTokens', { ...report, cacheReadTokens: Infinity }, 'usage.cacheReadTokens must be'],
+    [
+      'cacheWriteTokens',
+      { ...report, cacheWriteTokens: Number.NaN },
+      'usage.cacheWriteTokens must be',
+    ],
+    [
+      'cacheWriteTokensByTtl',
+      { ...report, cacheWriteTokensByTtl: [3] },
+      'usage.cacheWriteTokensByTtl must be',
+    ],
+    [
+      'a TTL count',
+      { ...report, cacheWriteTokensByTtl: { '5m': -2 } },
+      'usage.cacheWriteTokensByTtl must be',
+    ],
+    ['costUsd', { ...report, costUsd: Number.NaN }, 'usage.costUsd must be'],
+  ])('throws for an unreadable %s rather than price it as free', (_name, input, message) => {
+    expect(() => usage().price(input as never)).toThrow(`usage: ${message}`);
+  });
+});

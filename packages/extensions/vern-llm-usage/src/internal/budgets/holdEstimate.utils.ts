@@ -2,9 +2,10 @@ import { estimateNanoUsd } from '../pricing/estimate.utils.js';
 import { estimateRequestTokens } from './requestEstimate.js';
 
 import type { Amount } from '../../types/index.js';
+import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
 import type { PriceTable } from '../pricing/priceTable.js';
-import type { PreDispatchContext, WireCallRequest } from 'vern-llm';
+import type { WireCallRequest } from 'vern-llm';
 
 /**
  * The most the call could spend, priced at the dearest allowed target. Unpriced targets are
@@ -12,7 +13,7 @@ import type { PreDispatchContext, WireCallRequest } from 'vern-llm';
  */
 export function holdEstimate(
   request: Readonly<WireCallRequest>,
-  ctx: Pick<PreDispatchContext, 'targets'>,
+  ctx: Pick<CallInfo, 'targets'>,
   table: PriceTable,
   guard: Guard,
 ): Amount {

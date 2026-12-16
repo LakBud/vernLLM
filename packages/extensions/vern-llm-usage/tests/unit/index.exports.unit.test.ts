@@ -29,4 +29,17 @@ describe('package entrypoint exports', () => {
 
     expect(entry.usageMiddleware(options).name).toBe('usage');
   });
+
+  it('exports the standalone types, usable together as documented', async () => {
+    const usage = entry.usageMiddleware({
+      prices: { m: { input: 1, output: 1 } },
+      pricesAsOf: '2026-10-01',
+      logger: 'silent',
+    });
+    const input: entry.ReserveInput = { targets: [{ name: 'primary', model: 'm' }] };
+    const report: entry.UsageReport = { model: 'm', promptTokens: 1, completionTokens: 1 };
+    const hold: entry.UsageHold = await usage.reserve(input);
+
+    expect(await usage.settle(hold, report)).toMatchObject({ costSource: 'table' });
+  });
 });

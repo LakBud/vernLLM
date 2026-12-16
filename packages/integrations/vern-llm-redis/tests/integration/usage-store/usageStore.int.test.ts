@@ -286,4 +286,66 @@ describe.concurrent('redisUsageStore, real Redis', () => {
       (error) => error instanceof LLMError && error.code === 'budget_exceeded',
     );
   });
+
+  // The same budget for a process that calls a provider SDK directly, with no VernLLM.
+  const standaloneUsage = (connection: Redis, prefix: string, limitTokens: number) =>
+    usageMiddleware({
+      prices: { 'gpt-6-sol': { input: 2, output: 10 } },
+      pricesAsOf: new Date().toISOString().slice(0, 10),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens, per: 'day' }],
+      store: redisUsageStore(connection, { keyPrefix: prefix }),
+      logger: 'silent',
+    });
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+
+  it('shares one budget between a process without VernLLM and one with it', async ({
+    redis,
+    newConnection,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const tenant = `acme-${prefix}`;
+    const outside = standaloneUsage(redis, prefix, 120);
+    const llm = new VernLLM({
+      client: {
+        chat: {
+          completions: {
+            create: async () => ({ choices: [{ message: { content: 'ok' } }], model: 'gpt-6-sol' }),
+          },
+        },
+      },
+      model: 'gpt-6-sol',
+      maxRetries: 0,
+      logger: 'silent',
+      defaultMaxTokens: 50,
+      middleware: [standaloneUsage(newConnection(), prefix, 120)],
+    });
+
+    const hold = await outside.reserve({ targets, context: { tenantId: tenant } });
+    await outside.settle(hold, { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 });
+
+    await expect(
+      llm.call({ userContent: 'hi', jsonMode: false, context: { tenantId: tenant } }),
+    ).rejects.toSatisfy((error) => error instanceof LLMError && error.code === 'budget_exceeded');
+  });
+
+  it('lets exactly as many holds through as fit, across two processes without VernLLM', async ({
+    redis,
+    newConnection,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const context = { tenantId: `acme-${prefix}` };
+    const processes = [
+      standaloneUsage(redis, prefix, 100),
+      standaloneUsage(newConnection(), prefix, 100),
+    ];
+
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 10 }, (_, i) =>
+        processes[i % 2]!.reserve({ targets, context, estimate: { tokens: 30 } }),
+      ),
+    );
+
+    expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(3);
+  });
 });

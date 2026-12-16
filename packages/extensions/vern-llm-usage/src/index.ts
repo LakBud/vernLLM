@@ -16,10 +16,13 @@ export type {
   LoggerOption,
   ModelPrice,
   ModelPrices,
+  ReserveInput,
   Scope,
   TotalsOptions,
   UsageBudget,
+  UsageHold,
   UsageMiddlewareOptions,
+  UsageReport,
   UsageStore,
   UsageTotals,
 } from './types/index.js';

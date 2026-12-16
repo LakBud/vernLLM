@@ -113,3 +113,50 @@ describe('events', () => {
     expect(off.events).toEqual([]);
   });
 });
+
+describe('events of calls made outside VernLLM', () => {
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+  const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+
+  it('warns through onEvent when a settle reaches warnAt, as a call does', async () => {
+    const usage = usageMiddleware({
+      prices,
+      pricesAsOf: daysAgo(1),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens: 120, per: 'day' }],
+      warnAt: 0.8,
+      logger: 'silent',
+    });
+    const onEvent = vi.fn();
+
+    await usage.settle(
+      await usage.reserve({ targets, context: { tenantId: 'acme' }, onEvent }),
+      report,
+    );
+
+    expect(onEvent).toHaveBeenCalledWith(
+      'usage.budget_warning',
+      expect.objectContaining({ scope: 'tenantId=acme per day', threshold: 0.8 }),
+    );
+  });
+
+  it('never lets a throwing onEvent change the call', async () => {
+    const errors: string[] = [];
+    const usage = usageMiddleware({
+      prices,
+      pricesAsOf: daysAgo(1),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens: 120, per: 'day' }],
+      warnAt: 0.8,
+      logger: { debug: vi.fn(), warn: vi.fn(), error: (message) => void errors.push(message) },
+    });
+    const onEvent = () => {
+      throw new Error('handler down');
+    };
+
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' }, onEvent });
+
+    await expect(usage.settle(hold, report)).resolves.toMatchObject({ estimatedCostUsd: 0.00052 });
+    expect(errors).toEqual(['[VernLLM] usage: onEvent failed']);
+  });
+});

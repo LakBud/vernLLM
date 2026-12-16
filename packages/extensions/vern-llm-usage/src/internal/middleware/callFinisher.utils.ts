@@ -6,17 +6,18 @@ import { attributionOf } from '../totals/attribution.utils.js';
 import type { Amount } from '../../types/index.js';
 import type { BudgetGate, Reservation } from '../budgets/gate.js';
 import type { BudgetWarnings } from '../budgets/warnings.js';
+import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
 import type { SavedSpend } from '../pricing/savedSpend.utils.js';
 import type { CallRecorder } from '../recorder/callRecorder.js';
 import type { TotalsRegistry } from '../totals/totalsRegistry.js';
-import type { PreDispatchContext, WireCallRequest } from 'vern-llm';
+import type { WireCallRequest } from 'vern-llm';
 
 /** Everything `finish` needs to end one call. */
 export interface Call {
   recorder: CallRecorder;
   request: Readonly<WireCallRequest>;
-  ctx: PreDispatchContext;
+  ctx: CallInfo;
   /** `undefined` when no budget applies, or the store failed and the call went unmetered. */
   reservation: Reservation | undefined;
 }
