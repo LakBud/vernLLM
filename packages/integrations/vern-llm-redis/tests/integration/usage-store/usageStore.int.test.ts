@@ -270,6 +270,42 @@ describe.concurrent('redisUsageStore, real Redis', () => {
     });
   });
 
+  it('refuses a reserve on a scope it could not add to, holding nothing on the others', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b, c] = [scope('a'), scope('b'), scope('c')];
+    // Each reads as a number, but HINCRBY would refuse it after the earlier scopes were written.
+    await redis.hset(`{${prefix}}:s:b`, 'rt', '1.0');
+    await redis.set(`{${prefix}}:s:c`, 'not a hash');
+
+    await expect(store.reserve([a, b], amount(300), 60_000)).rejects.toThrow('not a whole number');
+    await expect(store.reserve([a, c], amount(300), 60_000)).rejects.toThrow('not a usage scope');
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(0) });
+
+    await redis.hset(`{${prefix}}:s:b`, 'rt', '1');
+    const held = await store.reserve([a, b], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(true);
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('refuses a reserve that would pass the safe integer range, before any write', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    // A dollar budget has room, but the tokens it also holds would pass what a number reads exactly.
+    await redis.hset(`{${prefix}}:s:b`, 'rt', String(Number.MAX_SAFE_INTEGER));
+
+    await expect(store.reserve([a, b], amount(300, 5), 60_000)).rejects.toThrow(
+      'safe integer range',
+    );
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(0) });
+  });
+
   it('frees a hold once even when its settle fails partway, so the sweep never frees it again', async ({
     redis,
   }) => {
@@ -367,6 +403,8 @@ describe.concurrent('redisUsageStore, real Redis', () => {
       await expect(store.commit(held.id, amount(250))).resolves.toBe(true);
       await expect(store.read(s)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
     } finally {
+      // Deleting a user disconnects its clients, which would race the fixture's own quit.
+      await restricted.call('AUTH', 'default', 'any');
       await redis.call('ACL', 'DELUSER', user);
     }
   });

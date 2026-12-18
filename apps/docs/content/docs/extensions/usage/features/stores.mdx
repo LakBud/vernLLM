@@ -29,8 +29,9 @@ usageMiddleware({
 
 Finished windows are dropped as new ones start, and a hold that is never settled stops holding room
 after 10 minutes. A call that outlives its hold still has its spend recorded when it settles, for
-up to an hour after the hold expired. The store is synchronous, so a reservation is atomic without
-locks.
+up to an hour after the hold expired. It remembers its last 10,000 settled holds, so a repeated
+commit after a lost reply returns `true` without adding twice. The store is synchronous, so a
+reservation is atomic without locks.
 
 ## Sharing budgets across processes
 
@@ -106,6 +107,9 @@ A `commit` or `release` that throws may be retried with the same id, such as by
 
 - **Never reuse an id,** not even after it was settled, so a retry can only ever reach its own hold.
 - **Change nothing on a repeat.** A second `commit` or `release` for an id that already landed, such as
-  after a lost reply, adds and frees nothing. A store that cannot tell may return `false`. A `commit` that returns `false` is reported through
-  `logger`, since that spend never reached the budget. Returning nothing still means it was added, so
-  an older store keeps working.
+  after a lost reply, adds and frees nothing. A repeated `commit` should return `true` while the store
+  still remembers the id, as both built in stores do.
+- **Return `false` only when unsure the spend is in.** It is reported through `logger`. After a lost
+  reply, a store that has forgotten the id cannot tell whether the first commit landed, so `false`
+  means the spend may be missing, not that it is. Returning nothing still means it was added, so an
+  older store keeps working.

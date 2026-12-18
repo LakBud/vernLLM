@@ -110,7 +110,9 @@ for (let attempt = 1; !stored && attempt <= 3; attempt++) {
   expired more than an hour ago or a Redis that lost its data, `stored` is `false`, the failure is
   reported through `logger`, and a retry returns `false` again without writing anything.
 - **A repeat is safe.** If the first write landed and only its reply was lost, the retry adds
-  nothing twice and returns `true`.
+  nothing twice. It returns `true` while the store remembers the hold: an hour with
+  `redisUsageStore`, the last 10,000 settled holds with `memoryUsageStore`. A store that has
+  forgotten it returns `false`, so the spend may be in after all.
 
 ## Warnings and the logger
 

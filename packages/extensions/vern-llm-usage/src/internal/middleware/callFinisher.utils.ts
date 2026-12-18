@@ -32,7 +32,7 @@ export interface StoreOutcome {
 /** Nothing left to write: the store applied it, or there was no hold. */
 const STORED: StoreOutcome = Object.freeze({ stored: true });
 
-/** The store could not apply it in full, so no retry can. */
+/** The store did not confirm it applied in full, so no retry can. */
 const MISSING: StoreOutcome = Object.freeze({ stored: false });
 
 export interface CallFinisher {

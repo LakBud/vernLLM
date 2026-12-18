@@ -20,6 +20,9 @@ const DEFAULT_MAX_SCOPES = 10_000;
  */
 const EXPIRED_RETENTION_MS = 60 * 60 * 1000;
 
+/** How many settled holds are remembered, so a repeat after a lost reply is answered truly. */
+const SETTLED_REMEMBERED = 10_000;
+
 interface Entry {
   spent: Amount;
   reserved: Amount;
@@ -52,6 +55,8 @@ export function memoryUsageStore(options: MemoryUsageStoreOptions = {}): UsageSt
   const reservations = new Map<string, Reservation>();
   /** Expired holds by id, with when to forget them. Insertion order is forgetting order. */
   const expired = new Map<string, { scopes: readonly Scope[]; forgetAtMs: number }>();
+  /** Settled ids, `true` when committed. Insertion order is forgetting order. */
+  const settled = new Map<string, boolean>();
   let nextId = 0;
   let nextSweepAtMs = Number.POSITIVE_INFINITY;
   let warned = false;
@@ -94,6 +99,11 @@ export function memoryUsageStore(options: MemoryUsageStoreOptions = {}): UsageSt
       entry.spent.nanoUsd += actual.nanoUsd;
       entry.spent.tokens += actual.tokens;
     }
+  };
+
+  const remember = (id: string, committed: boolean): void => {
+    settled.set(id, committed);
+    if (settled.size > SETTLED_REMEMBERED) settled.delete(settled.keys().next().value!);
   };
 
   /** Drops finished windows with nothing in flight, at most once per window boundary. */
@@ -171,27 +181,33 @@ export function memoryUsageStore(options: MemoryUsageStoreOptions = {}): UsageSt
         reservations.delete(id);
         unhold(reservation);
         spend(reservation.scopes, actual);
+        remember(id, true);
         return true;
       }
 
-      // Expired while the call ran: the hold is already freed, but the spend still counts. An
-      // unknown id was settled before, or forgotten, so it adds nothing.
+      // Expired while the call ran: the hold is already freed, but the spend still counts.
       const late = expired.get(id);
-      if (!late) return false;
-      expired.delete(id);
-      spend(late.scopes, actual);
-      return true;
+      if (late) {
+        expired.delete(id);
+        spend(late.scopes, actual);
+        remember(id, true);
+        return true;
+      }
+
+      // Adds nothing: `true` only for a repeat of a commit that landed, such as after a lost reply.
+      return settled.get(id) === true;
     },
 
     release(id) {
       const reservation = reservations.get(id);
       if (!reservation) {
-        expired.delete(id);
+        if (expired.delete(id)) remember(id, false);
         return;
       }
 
       reservations.delete(id);
       unhold(reservation);
+      remember(id, false);
     },
 
     read(scope) {

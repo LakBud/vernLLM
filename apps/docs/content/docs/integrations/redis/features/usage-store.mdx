@@ -44,6 +44,8 @@ usageMiddleware({
   retry after a lost reply, adds nothing twice and resolves `true`. A hold the store no longer has,
   or a scope key lost before its window ended, such as by eviction, resolves `false`, and a repeat
   says the same.
+- A reserve holds on every scope or none. It checks every scope before any write, so a corrupted key
+  makes it fail with nothing held.
 - A settle writes in full or not at all. It checks its amounts and every scope it will write before
   any write, so a corrupted key, or a counter not stored as a plain integer, makes it fail with the
   hold untouched, ready for a retry once the key is repaired. It needs no command a reserve does not,

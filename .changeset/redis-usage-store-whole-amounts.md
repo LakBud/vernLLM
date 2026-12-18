@@ -5,10 +5,13 @@
 `redisUsageStore` now settles a hold in full or not at all, and says whether a commit reached the budget.
 
 - **Amounts are checked before any write.** `reserve()` and `commit()` throw a `TypeError` for an amount Redis could not add exactly, such as a fraction or a number past the safe integer range, and both scripts refuse one too.
+- **A reserve checks every scope before any write.** A corrupted scope makes it fail with nothing held. Before, Redis kept the holds already added to earlier scopes, with no record that frees them, so those scopes stayed too full until their keys expired.
 - **A settle checks every scope it will write before any write.** A corrupted scope, or a counter `HINCRBY` would refuse, such as `1.0`, makes it fail with the hold untouched, so a retry applies it in full once the key is repaired. Before, Redis kept the writes made before the failure, and the sweep could later free the hold again, understating every other hold on its scopes.
 - **A settle that stops partway is resumed.** Each scope is marked done as it is written, and a retry and the sweep both skip done scopes, so each scope frees a hold once.
 - **`commit()` resolves to whether the spend is in.** `true` when it was added, or was already added by an earlier commit whose reply was lost, so a retry adds nothing twice. `false` when the store no longer has the hold, or it was released, so nothing was added, and also when a scope key was lost before its window ended, so a budget missed the spend.
 - **A settled hold keeps only a settled mark,** so an older version of this package sees nothing left to settle.
+
+Before rolling back to an older version, let every settle finish. An older version does not read the progress a settle that failed partway left behind, so it would free that hold's finished scopes again. Holds settled in full, or not settled at all, are safe.
 
 `vern-llm-usage` reads the new `commit()` result, and reports a `false` through its `logger`.
 

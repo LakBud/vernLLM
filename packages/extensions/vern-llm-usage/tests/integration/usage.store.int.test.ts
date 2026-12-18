@@ -263,7 +263,8 @@ describe('store failures outside VernLLM', () => {
   });
 
   /** A store whose commit answers on a later turn of the event loop, failing its first `down`. */
-  const networked = (down: number) => {
+  // Fails the first `down` commits before they reach the store, then loses the reply of `lost` more.
+  const networked = (down: number, lost = 0) => {
     const spy = spyStore();
     const commits: unknown[] = [];
     const store: UsageStore = {
@@ -272,8 +273,10 @@ describe('store failures outside VernLLM', () => {
         new Promise((resolve, reject) =>
           setTimeout(() => {
             commits.push(amount);
-            if (down-- > 0) reject(new Error('commit is down'));
-            else resolve(spy.store.commit(id, amount));
+            if (down-- > 0) return reject(new Error('commit is down'));
+            const applied = spy.store.commit(id, amount);
+            if (lost-- > 0) reject(new Error('reply lost'));
+            else resolve(applied);
           }, 5),
         ),
     };
@@ -296,6 +299,19 @@ describe('store failures outside VernLLM', () => {
       { fields: {}, stored: true },
     ]);
     expect(await usage.settle(hold)).toEqual({ fields: {}, stored: true });
+    expect(commits).toHaveLength(2);
+    expect(await spentOf(spy)).toEqual({ nanoUsd: 520_000, tokens: 100 });
+  });
+
+  it('confirms a retry whose first write landed but lost its reply, with the default store', async () => {
+    const { spy, store, commits } = networked(0, 1);
+    const { usage } = standalone(store);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+    expect(await usage.settle(hold, report)).toMatchObject({ stored: false });
+
+    expect(await usage.settle(hold)).toEqual({ fields: {}, stored: true });
+
     expect(commits).toHaveLength(2);
     expect(await spentOf(spy)).toEqual({ nanoUsd: 520_000, tokens: 100 });
   });

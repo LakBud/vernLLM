@@ -20,6 +20,10 @@ local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
  */
 const WHOLE = `
 local function whole(n) return n ~= nil and n >= 0 and n <= 9007199254740991 and n == math.floor(n) end
+-- A stored counter in exactly the form HINCRBY accepts: tonumber also reads 1.0, 01 and 1e3.
+local function plain(v)
+  return v == false or ((v == '0' or string.match(v, '^[1-9]%d*$') ~= nil) and whole(tonumber(v)))
+end
 `;
 
 /** How long an expired hold is kept for a late settle. */
@@ -61,8 +65,9 @@ end
 `;
 
 /**
- * Holds an amount on every scope or none, refusing an amount it could not add exactly before any
- * write. KEYS: exp, hold, scopes... ARGV: prefix, ttlMs, graceMs,
+ * Holds an amount on every scope or none. Before any write it refuses an amount it could not add
+ * exactly, and a scope it could not add to, since Redis keeps the writes of a script that fails
+ * partway, which would strand a hold no record frees. KEYS: exp, hold, scopes... ARGV: prefix, ttlMs, graceMs,
  * nanoUsd, tokens, then per scope unit ('u'|'t'), limit, resetsAtMs.
  * Returns `{1, used1, used2, ...}`, each scope's spend plus holds after this hold, or
  * `{0, scopeIndex, remaining}` for the first scope without room.
@@ -84,8 +89,18 @@ for i = 1, count do
   local skey = KEYS[2 + i]
   local base = 5 + (i - 1) * 3
   local unit, limit = ARGV[base + 1], tonumber(ARGV[base + 2])
-  local v = redis.call('HMGET', skey, unit == 'u' and 'su' or 'st', unit == 'u' and 'ru' or 'rt')
-  local used = (tonumber(v[1]) or 0) + (tonumber(v[2]) or 0)
+  local v = redis.pcall('HMGET', skey, 'su', 'st', 'ru', 'rt')
+  if v.err then
+    return redis.error_reply('usage store: a scope of this reservation is not a usage scope')
+  end
+  if not (plain(v[1]) and plain(v[2]) and plain(v[3]) and plain(v[4])) then
+    return redis.error_reply('usage store: a scope of this reservation has a value that is not a whole number')
+  end
+  if not (whole((tonumber(v[3]) or 0) + nanoUsd) and whole((tonumber(v[4]) or 0) + tokens)) then
+    return redis.error_reply('usage store: a scope of this reservation would pass the safe integer range')
+  end
+  local used = unit == 'u' and (tonumber(v[1]) or 0) + (tonumber(v[3]) or 0)
+    or (tonumber(v[2]) or 0) + (tonumber(v[4]) or 0)
   local amount = unit == 'u' and nanoUsd or tokens
   if used + amount > limit then
     return { 0, i, math.max(0, limit - used) }
@@ -161,10 +176,6 @@ for i = done + 1, n do
   end
 end
 
--- Exactly the form HINCRBY accepts: tonumber also reads 1.0, 01 and 1e3, which it refuses.
-local function count(v)
-  return v == false or ((v == '0' or string.match(v, '^[1-9]%d*$') ~= nil) and whole(tonumber(v)))
-end
 for i = done + 1, n do
   local skey = skeys[i]
   if skey then
@@ -173,7 +184,7 @@ for i = done + 1, n do
     if v.err then
       return redis.error_reply('usage store: a scope of this hold is not a usage scope')
     end
-    if not (count(v[1]) and count(v[2]) and count(v[3]) and count(v[4])) then
+    if not (plain(v[1]) and plain(v[2]) and plain(v[3]) and plain(v[4])) then
       return redis.error_reply('usage store: a scope of this hold has a value that is not a whole number')
     end
     if record and not (whole((tonumber(v[1]) or 0) + nanoUsd) and whole((tonumber(v[2]) or 0) + tokens)) then
