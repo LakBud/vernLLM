@@ -2,8 +2,9 @@
  * Time comes from Redis `TIME`. Keys share one `{prefix}` hash tag:
  * - `s:<scope>`: `su`, `st` spent and `ru`, `rt` reserved (nano dollars, tokens).
  * - `r:<id>`: `u`, `t` held, `n` scope count, `s1`..`sn` scope keys, `e1`..`en` when each scope
- *   key expires, `x` once expired, `p` scopes already settled. Once settled it holds only `d`: `1`
- *   committed, `m` committed with a live scope missing, `0` released.
+ *   key expires, `x` once expired, `p` scopes already settled, `l` once a live scope was found
+ *   missing. Once settled it holds only `d`: `1` committed, `m` committed with a live scope
+ *   missing, `0` released.
  * - `exp`: sorted set of hold ids by expiry, swept lazily by the next script.
  *
  * ARGV[1] of every script is `{prefix}:`.
@@ -135,11 +136,12 @@ return reply
  * Redis keeps the writes of a script that fails partway, so it fails before any write instead:
  * the amounts and every scope it will write are checked first, each counter in the exact form
  * `HINCRBY` accepts, and an error leaves the hold as it was, still live and still on the expiry
- * list, ready for a retry once the scope is repaired. It needs no command beyond those a
- * reservation already uses.
+ * list, ready for a retry once the scope is repaired. Beyond the commands a reservation uses, it
+ * needs only `DEL`, which Redis 7 and later let it check before any write too.
  * Each scope is then marked done in `p` right after its writes, and the sweep skips done scopes,
- * so even an unexpected failure frees each scope once and a retry finishes the rest. Only when
- * every scope is done is the hold replaced by the settled mark `d`, which a repeat answers from.
+ * so even an unexpected failure frees each scope once and a retry finishes the rest, keeping any
+ * loss found in `l`. Only when every scope is done is the hold replaced by the settled mark `d`,
+ * which a repeat answers from.
  */
 export const SETTLE_SCRIPT = `${SERVER_NOW}
 local expKey, rkey = KEYS[1], KEYS[2]
@@ -153,19 +155,24 @@ end
 ${SWEEP}
 sweep()
 
-local held = redis.call('HMGET', rkey, 'u', 't', 'n', 'x', 'd', 'p')
+local held = redis.call('HMGET', rkey, 'u', 't', 'n', 'x', 'd', 'p', 'l')
 if held[5] then
   if not record then return 2 end
   if held[5] == '1' then return 2 end
   return held[5] == 'm' and 3 or 0
 end
 if not held[3] then return 0 end
+-- The only command a reserve never needs. Redis 7 and later can check it here, before any write.
+if redis.acl_check_cmd and not redis.acl_check_cmd('DEL', rkey) then
+  return redis.error_reply('usage store: settling needs the DEL command')
+end
 local n, done = tonumber(held[3]), tonumber(held[6]) or 0
 local u, tk = tonumber(held[1]), tonumber(held[2])
 local unholding = not held[4]
 
 -- A scope whose key is gone before it was due to expire was lost, so its budget misses the spend.
-local skeys, lost = {}, false
+-- The l field keeps a loss an earlier run found, since its scope is already marked done.
+local skeys, lost = {}, held[7] == '1'
 for i = done + 1, n do
   local skey = redis.call('HGET', rkey, 's' .. i)
   if skey and redis.call('EXISTS', skey) == 1 then
@@ -192,6 +199,9 @@ for i = done + 1, n do
     end
   end
 end
+
+-- After the checks, so a refused settle leaves the hold as it was.
+if lost then redis.call('HSET', rkey, 'l', 1) end
 
 for i = done + 1, n do
   local skey = skeys[i]

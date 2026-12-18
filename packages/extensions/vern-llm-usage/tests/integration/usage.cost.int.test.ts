@@ -1,7 +1,7 @@
 import { VernLLM } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
-import { usageMiddleware, type ModelPrices } from '../../src/index.js';
+import { usageMiddleware, type ModelPrices, type UsageReport } from '../../src/index.js';
 import { UNPRICED_MODELS_REMEMBERED } from '../../src/internal/pricing/usagePricer.utils.js';
 import { captureLogger, costProbe, createMockClient, daysAgo, textResponse } from '../helpers.js';
 
@@ -210,6 +210,25 @@ describe('settle() pricing', () => {
 
     expect(fields.estimatedCostUsd).toBe(viaCall.fields[0]!.estimatedCostUsd);
     expect(fields.estimatedCostUsd).toBe(0.004);
+  });
+  it('reads the provider once, so a getter that changes cannot drop it from the price', async () => {
+    const usage = usageMiddleware({
+      prices: { plain: { input: 2, output: 10 }, 'special/plain': { input: 8, output: 10 } },
+      pricesAsOf: daysAgo(1),
+      logger: 'silent',
+    });
+    let reads = 0;
+    const report = Object.create({
+      get provider() {
+        return reads++ === 0 ? 'special' : undefined;
+      },
+    }) as UsageReport;
+    Object.assign(report, { model: 'plain', promptTokens: 1_000, completionTokens: 0 });
+
+    const hold = await usage.reserve({ targets: [{ name: 'primary', model: 'plain' }] });
+    const { fields } = await usage.settle(hold, report);
+
+    expect(fields.estimatedCostUsd).toBe(0.008);
   });
 });
 

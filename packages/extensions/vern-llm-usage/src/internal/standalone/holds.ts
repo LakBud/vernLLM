@@ -307,9 +307,10 @@ export function createStandalone(deps: StandaloneDeps) {
       () => {
         // Each field read once, inherited ones too. Only a missing provider gets the default, before
         // pricing, so a provider's own price applies; an explicit null is checked as it is.
+        const provider = usage.provider;
         const report: UsageReport = {
           model: usage.model,
-          provider: usage.provider === undefined ? entry.call.ctx.primaryProvider : usage.provider,
+          provider: provider === undefined ? entry.call.ctx.primaryProvider : provider,
           promptTokens: usage.promptTokens,
           completionTokens: usage.completionTokens,
           reasoningTokens: usage.reasoningTokens,

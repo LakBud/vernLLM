@@ -409,6 +409,68 @@ describe.concurrent('redisUsageStore, real Redis', () => {
     }
   });
 
+  it('refuses to settle, before any write, for a user denied DEL', async ({
+    redis,
+    newConnection,
+  }) => {
+    const user = `noDel${Date.now()}`;
+    await redis.call('ACL', 'SETUSER', user, 'on', 'nopass', '~*', '&*', '+@all', '-del');
+    const restricted = newConnection();
+    try {
+      await restricted.call('AUTH', user, 'any');
+      const prefix = uniquePrefix('us');
+      const store = redisUsageStore(restricted, { keyPrefix: prefix });
+      const s = scope('a');
+      const held = await store.reserve([s], amount(300), 60_000);
+      if (!held.ok) throw new Error('expected a hold');
+
+      await expect(store.commit(held.id, amount(250))).rejects.toThrow(
+        'settling needs the DEL command',
+      );
+      await expect(store.read(s)).resolves.toEqual({ spent: amount(0), reserved: amount(300) });
+
+      // Once DEL is allowed, the same commit applies in full.
+      await expect(
+        redisUsageStore(redis, { keyPrefix: prefix }).commit(held.id, amount(250)),
+      ).resolves.toBe(true);
+      await expect(store.read(s)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    } finally {
+      await restricted.call('AUTH', 'default', 'any');
+      await redis.call('ACL', 'DELUSER', user);
+    }
+  });
+
+  it('still reports a lost scope on a retry after a settle failed past its scope writes', async ({
+    redis,
+    newConnection,
+  }) => {
+    const user = `noZrem${Date.now()}`;
+    // Denied ZREM, which a settle runs after its scope writes, so it fails past them.
+    await redis.call('ACL', 'SETUSER', user, 'on', 'nopass', '~*', '&*', '+@all', '-zrem');
+    const restricted = newConnection();
+    try {
+      await restricted.call('AUTH', user, 'any');
+      const prefix = uniquePrefix('us');
+      const store = redisUsageStore(redis, { keyPrefix: prefix });
+      const [a, b] = [scope('a'), scope('b')];
+      const held = await store.reserve([a, b], amount(300), 60_000);
+      if (!held.ok) throw new Error('expected a hold');
+      await redis.del(`{${prefix}}:s:b`);
+
+      await expect(
+        redisUsageStore(restricted, { keyPrefix: prefix }).commit(held.id, amount(250)),
+      ).rejects.toThrow();
+
+      // Every scope is marked done, so only the kept loss can tell the retry b missed the spend.
+      await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+      await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+      await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    } finally {
+      await restricted.call('AUTH', 'default', 'any');
+      await redis.call('ACL', 'DELUSER', user);
+    }
+  });
+
   it('resumes a settle that stopped partway from the scopes it already did', async ({ redis }) => {
     const prefix = uniquePrefix('us');
     const store = redisUsageStore(redis, { keyPrefix: prefix });

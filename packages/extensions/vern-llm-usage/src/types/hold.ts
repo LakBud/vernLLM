@@ -39,6 +39,9 @@ export interface UsageHold {
 export interface UsageSettlement {
   /** The cost fields for a log record. Only the call that ends the hold returns them. */
   fields: Partial<UsageLogFields>;
-  /** `false` when the store write failed. Settle or release the hold again to retry it. */
+  /**
+   * `false` when the store did not confirm the write, so the budget may not have the spend. Settle
+   * or release the hold again to retry it.
+   */
   stored: boolean;
 }

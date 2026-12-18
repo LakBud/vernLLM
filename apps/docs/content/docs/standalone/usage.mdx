@@ -77,7 +77,7 @@ The hold is what a budget counts while the call is in flight. It is priced at th
 - **`release(hold)`** frees the hold with no spend and still counts the call, like a VernLLM call
   that failed.
 - **Only the first counts.** A second `settle` or `release` for the same hold does nothing, unless
-  the store write failed (see below).
+  the first returned `stored: false` (see below).
 - **Neither throws.** A store failure is reported through `logger`. A report that cannot be read,
   such as one with a count that is not a whole number or too large to add exactly, is reported too,
   and keeps the held estimate as spend rather than counting the call as free.
@@ -87,9 +87,10 @@ The hold is what a budget counts while the call is in flight. It is priced at th
 
 ## When the store fails
 
-`settle` and `release` resolve to `{ fields, stored }`. `stored` is `false` when the store write
-failed, such as Redis being down. The call is already counted in `totals()`, but the shared budget
-does not have its spend yet.
+`settle` and `release` resolve to `{ fields, stored }`. `stored` is `false` when the store did not
+confirm the write, such as Redis being down. The call is already counted in `totals()`, but the
+shared budget may not have its spend: a write that never reached the store did not add it, while one
+that lost only its reply did.
 
 ```ts title="standalone-usage-retry.ts"
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -105,10 +106,11 @@ for (let attempt = 1; !stored && attempt <= 3; attempt++) {
   ignored, and the totals are never counted twice.
 - **Either method retries,** so `release(hold)` works too.
 - **Only the first call returns `fields`.** Log the record then, not after a retry.
-- **Without a retry,** the store frees the hold after 10 minutes and the spend is never added.
+- **Without a retry,** the store frees the hold after 10 minutes, and spend that never reached the
+  store is never added.
 - **Some failures no retry can fix.** When the store no longer has the hold, such as one that
-  expired more than an hour ago or a Redis that lost its data, `stored` is `false`, the failure is
-  reported through `logger`, and a retry returns `false` again without writing anything.
+  expired more than an hour ago or a Redis that lost its data, `stored` is `false`, this is reported
+  through `logger`, and a retry returns `false` again without writing anything.
 - **A repeat is safe.** If the first write landed and only its reply was lost, the retry adds
   nothing twice. It returns `true` while the store remembers the hold: an hour with
   `redisUsageStore`, the last 10,000 settled holds with `memoryUsageStore`. A store that has
