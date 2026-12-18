@@ -2,7 +2,7 @@
 'vern-llm-redis': patch
 ---
 
-`redisUsageStore` now settles a hold in full or not at all, and says whether a commit reached the budget.
+`redisUsageStore` now checks every scope before a reserve or settle writes, resumes a settle that stopped partway, and says whether it can confirm a commit.
 
 - **Amounts are checked before any write.** `reserve()` and `commit()` throw a `TypeError` for an amount Redis could not add exactly, such as a fraction or a number past the safe integer range, and both scripts refuse one too.
 - **A reserve checks every scope before any write.** A corrupted scope makes it fail with nothing held. Before, Redis kept the holds already added to earlier scopes, with no record that frees them, so those scopes stayed too full until their keys expired.

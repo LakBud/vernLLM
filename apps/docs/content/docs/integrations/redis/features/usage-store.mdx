@@ -47,14 +47,15 @@ usageMiddleware({
   window ended, such as by eviction, also resolves `false`, and a repeat says the same.
 - A reserve holds on every scope or none. It checks every scope before any write, so a corrupted key
   makes it fail with nothing held.
-- A settle writes in full or not at all. It checks its amounts and every scope it will write before
-  any write, so a corrupted key, or a counter not stored as a plain integer, makes it fail with the
-  hold untouched, ready for a retry once the key is repaired. It needs `DEL` besides the commands a
-  reserve uses, and on Redis 7 and later checks that before any write too. On older Redis, an ACL
-  that denies `DEL` makes a settle fail after its scope writes, and every retry fail the same way,
-  without counting twice. Each scope is also marked done as it is written, and the sweep skips done
-  scopes, so even an unexpected failure frees each scope once and a retry finishes the rest, still
-  reporting a scope it found lost.
+- A settle checks its amounts and every scope it will write before any write, so a corrupted key,
+  or a counter not stored as a plain integer, makes it fail with the hold untouched, ready for a
+  retry once the key is repaired. It needs `DEL` besides the commands a reserve uses, and on Redis 7
+  and later checks that before any write too.
+- A failure after those checks, such as a command an ACL denies, can stop a settle partway. Each
+  scope is marked done as it is written, and the sweep skips done scopes, so each scope frees the
+  hold once, and a retry finishes the rest without counting twice, still reporting a scope it found
+  lost. A failure every retry hits, such as `DEL` denied on Redis older than 7, keeps the commit
+  unconfirmed, though the spend is in.
 - A settled hold keeps only a settled mark for an hour, so a repeat is answered from it, and an older
   version of the package sees nothing left to settle.
 - A scope's keys expire a day after its window ends, so a call that settles just after a rollover

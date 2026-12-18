@@ -133,14 +133,14 @@ return reply
  * scope missing before its window ended, so a budget lost the spend, and 0 when it could not
  * apply: a hold the store no longer has, or a commit for a hold that was released.
  *
- * Redis keeps the writes of a script that fails partway, so it fails before any write instead:
- * the amounts and every scope it will write are checked first, each counter in the exact form
- * `HINCRBY` accepts, and an error leaves the hold as it was, still live and still on the expiry
- * list, ready for a retry once the scope is repaired. Beyond the commands a reservation uses, it
- * needs only `DEL`, which Redis 7 and later let it check before any write too.
- * Each scope is then marked done in `p` right after its writes, and the sweep skips done scopes,
- * so even an unexpected failure frees each scope once and a retry finishes the rest, keeping any
- * loss found in `l`. Only when every scope is done is the hold replaced by the settled mark `d`,
+ * Redis keeps the writes of a script that fails partway, so the checks come before any write:
+ * the amounts and every scope it will write, each counter in the exact form `HINCRBY` accepts.
+ * A failed check leaves the hold as it was, still live and still on the expiry list, ready for a
+ * retry once the scope is repaired. Beyond the commands a reservation uses, it needs only `DEL`,
+ * which Redis 7 and later let it check before any write too.
+ * A failure after the checks, such as a command an ACL denies, can still stop it partway, so each
+ * scope is marked done in `p` right after its writes, and the sweep skips done scopes. Each scope
+ * then frees the hold once, and a retry finishes the rest, keeping any loss found in `l`. Only when every scope is done is the hold replaced by the settled mark `d`,
  * which a repeat answers from.
  */
 export const SETTLE_SCRIPT = `${SERVER_NOW}
