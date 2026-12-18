@@ -91,12 +91,12 @@ granted one may return `used`: each scope's spend plus holds after this hold, in
 `scopes` and in each scope's unit. It is optional, and without it `usageBudgetShare` returns
 `undefined`.
 
-| Method    | Must                                                                                                         |
-| --------- | ------------------------------------------------------------------------------------------------------------ |
-| `reserve` | Check every scope and hold on all or none, atomically, in the unit of each scope                             |
-| `commit`  | Replace the held amount with the real spend. Return `false` for an id it no longer has, so nothing was added |
-| `release` | Free a hold with no spend, used when a call reported no usage                                                |
-| `read`    | Return spent and held for a scope, zeros when it was never used                                              |
+| Method    | Must                                                                                                                                  |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `reserve` | Check every scope and hold on all or none, atomically, in the unit of each scope                                                      |
+| `commit`  | Replace the held amount with the real spend. Return `false` when the spend did not reach every budget, such as an id it no longer has |
+| `release` | Free a hold with no spend, used when a call reported no usage                                                                         |
+| `read`    | Return spent and held for a scope, zeros when it was never used                                                                       |
 
 `ttlMs` lets a store free a hold that is never settled, such as one from a crashed process. A store
 that throws is handled by `onStoreError`.

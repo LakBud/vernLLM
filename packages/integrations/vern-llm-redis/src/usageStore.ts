@@ -41,7 +41,10 @@ export interface RedisUsageStore {
     | { ok: false; scope: UsageScope; remaining: number }
   >;
   /** Frees a hold and adds the real spend. */
-  /** `false` when the store no longer had the hold, so the spend could not be added. */
+  /**
+   * `false` when the spend did not reach every budget: the store no longer had the hold, or a scope
+   * was lost before its window ended.
+   */
   commit(id: string, actual: UsageAmount): Promise<boolean>;
   /** Frees a hold without recording spend. */
   release(id: string): Promise<void>;

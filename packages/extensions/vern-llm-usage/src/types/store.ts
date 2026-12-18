@@ -25,8 +25,8 @@ export interface UsageStore {
   >;
 
   /**
-   * Replaces the held estimate with what the call really spent. Return `false` when the store no
-   * longer has the hold, so the spend could not be added. Nothing, or `true`, means it was added.
+   * Replaces the held estimate with what the call really spent. Return `false` when the spend did
+   * not reach every budget, such as a hold the store no longer has. Nothing, or `true`, means it did.
    * A repeat for the same id must add nothing twice, since a failed write is retried with its id.
    */
   commit(id: string, actual: Amount): MaybePromise<void | boolean>;

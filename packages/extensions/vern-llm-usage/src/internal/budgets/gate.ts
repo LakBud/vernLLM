@@ -32,7 +32,7 @@ const RESERVATION_TTL_MS = 10 * 60 * 1000;
  */
 /**
  * How a store write ended. `failed` threw, so a retry can still apply it. `missing` means the
- * store no longer had the hold, so no retry can.
+ * store said it could not apply it in full, such as a hold it no longer had, so no retry can.
  */
 export type StoreWrite = 'stored' | 'failed' | 'missing';
 
@@ -150,7 +150,7 @@ export class BudgetGate {
   ): MaybePromise<StoreWrite> {
     const done = (applied: void | boolean): StoreWrite => {
       if (applied !== false) return 'stored';
-      this.guard.report(operation, new Error('usage store no longer had the hold'));
+      this.guard.report(operation, new Error('usage store could not apply the hold in full'));
       return 'missing';
     };
     const failed = (error: unknown): StoreWrite => {

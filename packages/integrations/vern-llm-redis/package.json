@@ -251,7 +251,7 @@
     },
     {
       "path": "dist/usageStore.cjs",
-      "limit": "3 KB",
+      "limit": "3.25 KB",
       "ignore": [
         "vern-llm"
       ]

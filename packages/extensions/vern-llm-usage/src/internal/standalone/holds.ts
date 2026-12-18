@@ -21,6 +21,7 @@ import type {
 import type { BudgetGate } from '../budgets/gate.js';
 import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
+import type { MaybePromise } from '../maybePromise.utils.js';
 import type { Call, CallFinisher, StoreOutcome } from '../middleware/callFinisher.utils.js';
 import type { UsagePricer } from '../pricing/usagePricer.utils.js';
 
@@ -33,6 +34,8 @@ interface HoldState {
   stored: boolean;
   /** Set while a retry could still apply it. */
   retry?: StoreOutcome['retry'];
+  /** The store write in flight. Every caller awaits this one, so a hold never writes twice at once. */
+  pending?: Promise<StoreOutcome>;
 }
 
 /** What an operation that changes nothing resolves to. */
@@ -251,6 +254,26 @@ export function createStandalone(deps: StandaloneDeps) {
     return hold;
   };
 
+  /**
+   * Runs one store write for the hold, or joins the one in flight. Its outcome is written to the
+   * hold before it is cleared, so a caller that comes later reads it from the hold.
+   */
+  const writeOnce = (
+    entry: HoldState,
+    write: () => MaybePromise<StoreOutcome>,
+  ): Promise<StoreOutcome> => {
+    entry.pending ??= Promise.resolve(write())
+      .then((outcome) => {
+        entry.stored = outcome.stored;
+        entry.retry = outcome.retry;
+        return outcome;
+      })
+      .finally(() => {
+        entry.pending = undefined;
+      });
+    return entry.pending;
+  };
+
   /** Retries a store write that failed, else reports a hold from elsewhere. */
   const again = async (hold: UsageHold, operation: string): Promise<UsageSettlement> => {
     const entry = holds.get(hold);
@@ -258,19 +281,17 @@ export function createStandalone(deps: StandaloneDeps) {
       guard.report(operation, new TypeError('usage: hold must come from this instance'));
       return { fields: {}, stored: false };
     }
+    // A write in flight, the first or a retry, answers for this call too.
+    if (entry.pending) return { fields: {}, stored: (await entry.pending).stored };
     if (!entry.retry) return entry.stored ? NOTHING_TO_STORE : NEVER_STORED;
-    const outcome = await entry.retry();
-    entry.stored = outcome.stored;
-    entry.retry = outcome.retry;
+    const outcome = await writeOnce(entry, entry.retry);
     return { fields: {}, stored: outcome.stored };
   };
 
   /** Ends the call like a VernLLM call ends, and reads back the cost it published. */
   const end = async (entry: HoldState, unknownSpend: boolean): Promise<UsageSettlement> => {
     entry.done = true;
-    const outcome = await finish(entry.call, undefined, unknownSpend);
-    entry.stored = outcome.stored;
-    entry.retry = outcome.retry;
+    const outcome = await writeOnce(entry, () => finish(entry.call, undefined, unknownSpend));
     return { fields: { ...entry.state.get(usageStateKey) }, stored: outcome.stored };
   };
 
@@ -284,8 +305,19 @@ export function createStandalone(deps: StandaloneDeps) {
     const charged = guard(
       'settle',
       () => {
-        // The default provider before pricing, so a provider's own price applies to the charge.
-        const report = { ...usage, provider: usage.provider ?? entry.call.ctx.primaryProvider };
+        // Each field read once, inherited ones too. Only a missing provider gets the default, before
+        // pricing, so a provider's own price applies; an explicit null is checked as it is.
+        const report: UsageReport = {
+          model: usage.model,
+          provider: usage.provider === undefined ? entry.call.ctx.primaryProvider : usage.provider,
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          reasoningTokens: usage.reasoningTokens,
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheWriteTokens: usage.cacheWriteTokens,
+          cacheWriteTokensByTtl: usage.cacheWriteTokensByTtl,
+          costUsd: usage.costUsd,
+        };
         const nanoUsd = chargeOf(report);
         chargeUsage(entry.call.recorder, report, () => nanoUsd, false);
         return true;

@@ -312,6 +312,65 @@ describe.concurrent('redisUsageStore, real Redis', () => {
     await expect(store.read(b)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
   });
 
+  it('refuses a counter HINCRBY would refuse before any write, so a repaired retry applies once', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const a = scope('a');
+    const mine = await store.reserve([a], amount(300), 60_000);
+    const other = await store.reserve([a], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+    // Reads as a whole number, but HINCRBY refuses it, after the dollar spend would be written.
+    await redis.hset(`{${prefix}}:s:a`, 'st', '1.0');
+
+    await expect(store.commit(mine.id, amount(250))).rejects.toThrow('not a whole number');
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0, 1), reserved: amount(700) });
+
+    await redis.hset(`{${prefix}}:s:a`, 'st', '1');
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250, 1), reserved: amount(400) });
+  });
+
+  it('says a commit did not reach every budget when a live scope was lost, and keeps saying it', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const held = await store.reserve([a, b], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+    // Its window has not ended, so the key should still be there: it was lost, as on an eviction.
+    await redis.del(`{${prefix}}:s:b`);
+
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('settles without the TYPE command, for a user whose commands are restricted', async ({
+    redis,
+    newConnection,
+  }) => {
+    const user = `noType${Date.now()}`;
+    await redis.call('ACL', 'SETUSER', user, 'on', 'nopass', '~*', '&*', '+@all', '-type');
+    const restricted = newConnection();
+    try {
+      await restricted.call('AUTH', user, 'any');
+      const store = redisUsageStore(restricted, { keyPrefix: uniquePrefix('us') });
+      const s = scope('a');
+      const held = await store.reserve([s], amount(300), 60_000);
+      if (!held.ok) throw new Error('expected a hold');
+
+      await expect(store.commit(held.id, amount(250))).resolves.toBe(true);
+      await expect(store.read(s)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    } finally {
+      await redis.call('ACL', 'DELUSER', user);
+    }
+  });
+
   it('resumes a settle that stopped partway from the scopes it already did', async ({ redis }) => {
     const prefix = uniquePrefix('us');
     const store = redisUsageStore(redis, { keyPrefix: prefix });

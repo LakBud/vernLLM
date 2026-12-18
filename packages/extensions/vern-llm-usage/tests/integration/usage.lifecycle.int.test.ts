@@ -1,7 +1,7 @@
 import { VernLLM, type LLMClient } from 'vern-llm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { usageMiddleware } from '../../src/index.js';
+import { usageMiddleware, type UsageReport } from '../../src/index.js';
 import { captureLogger, createMockClient, daysAgo, spyStore, textResponse } from '../helpers.js';
 
 const prices = { 'gpt-6-sol': { input: 2, output: 10 } };
@@ -211,8 +211,8 @@ describe('reserve() and settle()', () => {
       context: { tenantId: 'acme' },
       estimate: { tokens: 80 },
     });
-    // Valid when checked, but only read when the report is copied for its charge.
-    const flaky = Object.defineProperty({ ...report }, 'extra', {
+    // A field that throws when the report is copied for its charge.
+    const flaky = Object.defineProperty({ ...report }, 'cacheReadTokens', {
       enumerable: true,
       get() {
         throw new Error('getter down');
@@ -225,6 +225,35 @@ describe('reserve() and settle()', () => {
     expect(spy.log()).toEqual(['reserve', 'commit']);
     expect((await spy.store.read(scope())).spent.tokens).toBe(80);
     expect(errors()).toEqual(['[VernLLM] usage: settle failed']);
+  });
+
+  it('keeps an explicit null provider, so the report is unreadable and the hold stays as spend', async () => {
+    const { usage, spy, scope, errors } = standalone();
+    const hold = await usage.reserve({
+      targets,
+      context: { tenantId: 'acme' },
+      estimate: { tokens: 80 },
+    });
+
+    await usage.settle(hold, { ...report, provider: null as unknown as string });
+
+    expect((await spy.store.read(scope())).spent.tokens).toBe(80);
+    expect(errors()).toEqual(['[VernLLM] usage: settle failed']);
+  });
+
+  it('charges a reported cost the report inherits', async () => {
+    const { usage, spy, scope } = standalone();
+    const hold = await usage.reserve({
+      targets,
+      context: { tenantId: 'acme' },
+      estimate: { tokens: 80 },
+    });
+    const inherited: UsageReport = Object.assign(Object.create({ costUsd: 0.5 }), report);
+
+    const settled = await usage.settle(hold, inherited);
+
+    expect(settled.fields).toMatchObject({ estimatedCostUsd: 0.5, costSource: 'reported' });
+    expect((await spy.store.read(scope())).spent.nanoUsd).toBe(500_000_000);
   });
 
   it('keeps the hold as spend for counts a store could not add exactly', async () => {

@@ -1,8 +1,9 @@
 /**
  * Time comes from Redis `TIME`. Keys share one `{prefix}` hash tag:
  * - `s:<scope>`: `su`, `st` spent and `ru`, `rt` reserved (nano dollars, tokens).
- * - `r:<id>`: `u`, `t` held, `n` scope count, `s1`..`sn` scope keys, `x` once expired, `p` scopes
- *   already settled. Once settled it holds only `d` (`1` committed, `0` released).
+ * - `r:<id>`: `u`, `t` held, `n` scope count, `s1`..`sn` scope keys, `e1`..`en` when each scope
+ *   key expires, `x` once expired, `p` scopes already settled. Once settled it holds only `d`: `1`
+ *   committed, `m` committed with a live scope missing, `0` released.
  * - `exp`: sorted set of hold ids by expiry, swept lazily by the next script.
  *
  * ARGV[1] of every script is `{prefix}:`.
@@ -99,7 +100,7 @@ for i = 1, count do
   redis.call('HINCRBY', skey, 'ru', nanoUsd)
   redis.call('HINCRBY', skey, 'rt', tokens)
   redis.call('PEXPIREAT', skey, resetsAt + grace)
-  redis.call('HSET', rkey, 's' .. i, skey)
+  redis.call('HSET', rkey, 's' .. i, skey, 'e' .. i, resetsAt + grace)
   local unit = ARGV[5 + (i - 1) * 3 + 1]
   local v = redis.call('HMGET', skey, unit == 'u' and 'su' or 'st', unit == 'u' and 'ru' or 'rt')
   reply[i + 1] = (tonumber(v[1]) or 0) + (tonumber(v[2]) or 0)
@@ -112,12 +113,15 @@ return reply
 /**
  * Frees a hold and, for a commit, adds the real spend, even after the hold expired.
  * KEYS: exp, hold. ARGV: prefix, id, record ('1' to add spend), nanoUsd, tokens.
- * Returns 1 when it applied, 2 when this same settle already applied, and 0 when it could not
+ * Returns 1 when it applied, 2 when this same settle already applied, 3 for a commit that found a
+ * scope missing before its window ended, so a budget lost the spend, and 0 when it could not
  * apply: a hold the store no longer has, or a commit for a hold that was released.
  *
  * Redis keeps the writes of a script that fails partway, so it fails before any write instead:
- * the amounts and every scope it will write are checked first, and an error leaves the hold as it
- * was, still live and still on the expiry list, ready for a retry once the scope is repaired.
+ * the amounts and every scope it will write are checked first, each counter in the exact form
+ * `HINCRBY` accepts, and an error leaves the hold as it was, still live and still on the expiry
+ * list, ready for a retry once the scope is repaired. It needs no command beyond those a
+ * reservation already uses.
  * Each scope is then marked done in `p` right after its writes, and the sweep skips done scopes,
  * so even an unexpected failure frees each scope once and a retry finishes the rest. Only when
  * every scope is done is the hold replaced by the settled mark `d`, which a repeat answers from.
@@ -135,26 +139,40 @@ ${SWEEP}
 sweep()
 
 local held = redis.call('HMGET', rkey, 'u', 't', 'n', 'x', 'd', 'p')
-if held[5] then return (held[5] == '1' or not record) and 2 or 0 end
+if held[5] then
+  if not record then return 2 end
+  if held[5] == '1' then return 2 end
+  return held[5] == 'm' and 3 or 0
+end
 if not held[3] then return 0 end
 local n, done = tonumber(held[3]), tonumber(held[6]) or 0
 local u, tk = tonumber(held[1]), tonumber(held[2])
 local unholding = not held[4]
 
-local skeys = {}
+-- A scope whose key is gone before it was due to expire was lost, so its budget misses the spend.
+local skeys, lost = {}, false
 for i = done + 1, n do
   local skey = redis.call('HGET', rkey, 's' .. i)
-  if skey and redis.call('EXISTS', skey) == 1 then skeys[i] = skey end
+  if skey and redis.call('EXISTS', skey) == 1 then
+    skeys[i] = skey
+  elseif skey then
+    local ends = tonumber(redis.call('HGET', rkey, 'e' .. i))
+    if ends and now < ends then lost = true end
+  end
 end
 
-local function count(v) return v == false or whole(tonumber(v)) end
+-- Exactly the form HINCRBY accepts: tonumber also reads 1.0, 01 and 1e3, which it refuses.
+local function count(v)
+  return v == false or ((v == '0' or string.match(v, '^[1-9]%d*$') ~= nil) and whole(tonumber(v)))
+end
 for i = done + 1, n do
   local skey = skeys[i]
   if skey then
-    if redis.call('TYPE', skey)['ok'] ~= 'hash' then
+    -- pcall, so a key of the wrong type is refused here, without needing TYPE.
+    local v = redis.pcall('HMGET', skey, 'su', 'st', 'ru', 'rt')
+    if v.err then
       return redis.error_reply('usage store: a scope of this hold is not a usage scope')
     end
-    local v = redis.call('HMGET', skey, 'su', 'st', 'ru', 'rt')
     if not (count(v[1]) and count(v[2]) and count(v[3]) and count(v[4])) then
       return redis.error_reply('usage store: a scope of this hold has a value that is not a whole number')
     end
@@ -181,9 +199,9 @@ end
 
 redis.call('ZREM', expKey, id)
 redis.call('DEL', rkey)
-redis.call('HSET', rkey, 'd', record and 1 or 0)
+redis.call('HSET', rkey, 'd', record and (lost and 'm' or 1) or 0)
 redis.call('PEXPIRE', rkey, ${LATE_MS})
-return 1
+return (record and lost) and 3 or 1
 `;
 
 /** Whether a `SETTLE_SCRIPT` reply means the store has this hold's outcome, else a throw. */
@@ -191,7 +209,7 @@ export function parseSettle(reply: unknown): boolean {
   // Only a number, or the string a client may turn one into: `Number` also reads `[1]` and `null`.
   const n = typeof reply === 'number' || typeof reply === 'string' ? Number(reply) : Number.NaN;
   if (n === 1 || n === 2) return true;
-  if (n === 0) return false;
+  if (n === 0 || n === 3) return false;
   throw new Error(`Unexpected usage store script reply: ${JSON.stringify(reply)}`);
 }
 

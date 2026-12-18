@@ -262,6 +262,58 @@ describe('store failures outside VernLLM', () => {
     expect(errors()).toEqual(['[VernLLM] usage: commit failed']);
   });
 
+  /** A store whose commit answers on a later turn of the event loop, failing its first `down`. */
+  const networked = (down: number) => {
+    const spy = spyStore();
+    const commits: unknown[] = [];
+    const store: UsageStore = {
+      ...spy.store,
+      commit: (id, amount) =>
+        new Promise((resolve, reject) =>
+          setTimeout(() => {
+            commits.push(amount);
+            if (down-- > 0) reject(new Error('commit is down'));
+            else resolve(spy.store.commit(id, amount));
+          }, 5),
+        ),
+    };
+    return { spy, store, commits };
+  };
+  const spentOf = async (spy: ReturnType<typeof spyStore>) =>
+    (await spy.store.read(spy.reserved()[0]!.scopes[0]!)).spent;
+
+  it('shares one retry between overlapping calls, so the spend is stored once and stays stored', async () => {
+    const { spy, store, commits } = networked(1);
+    const { usage } = standalone(store);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+    expect(await usage.settle(hold, report)).toMatchObject({ stored: false });
+
+    const retried = await Promise.all([usage.settle(hold), usage.release(hold)]);
+
+    expect(retried).toEqual([
+      { fields: {}, stored: true },
+      { fields: {}, stored: true },
+    ]);
+    expect(await usage.settle(hold)).toEqual({ fields: {}, stored: true });
+    expect(commits).toHaveLength(2);
+    expect(await spentOf(spy)).toEqual({ nanoUsd: 520_000, tokens: 100 });
+  });
+
+  it('answers a call that overlaps the first write with that write, not a guess', async () => {
+    const { spy, store, commits } = networked(0);
+    const { usage } = standalone(store);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+
+    const [first, second] = await Promise.all([usage.settle(hold, report), usage.settle(hold)]);
+
+    expect(first).toMatchObject({ fields: { estimatedCostUsd: 0.00052 }, stored: true });
+    expect(second).toEqual({ fields: {}, stored: true });
+    expect(commits).toHaveLength(1);
+    expect(await spentOf(spy)).toEqual({ nanoUsd: 520_000, tokens: 100 });
+  });
+
   it('retries only the store write when the hold is ended again, with the first amount', async () => {
     const spy = spyStore();
     let down = 2;

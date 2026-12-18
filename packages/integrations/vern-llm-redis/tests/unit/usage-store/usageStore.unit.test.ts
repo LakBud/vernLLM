@@ -122,7 +122,8 @@ describe('script replies', () => {
     expect(parseSettle(1)).toBe(true);
     expect(parseSettle('2')).toBe(true);
     expect(parseSettle(0)).toBe(false);
-    for (const bad of [3, null, 'OK', [1]]) {
+    expect(parseSettle(3)).toBe(false);
+    for (const bad of [4, null, 'OK', [1]]) {
       expect(() => parseSettle(bad)).toThrow('Unexpected usage store script reply');
     }
   });
