@@ -1,5 +1,66 @@
 # vern-llm
 
+## 3.2.0
+
+### Minor Changes
+
+- a51b628: An OpenAI 429 that reports a billing limit, either no credit left or a spend or usage limit reached, now throws with the new code `provider_quota_exhausted` instead of `provider_rate_limited`. It is not retried, since a resend cannot succeed, but it still falls back and counts toward the circuit breaker, so once the circuit opens calls skip the account until a half-open trial finds the limit cleared.
+
+  ```ts
+  try {
+    await llm.call({ userContent: 'hi' });
+  } catch (err) {
+    if (isLLMError(err) && err.code === 'provider_quota_exhausted') {
+      // Add credit or raise the spend limit. Retrying will not help.
+    }
+  }
+  ```
+
+  `fromOpenAICompatible` and its aliases recognise it whenever the client throws an error with `status: 429` and either a billing `code` (`insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_usage_limit_exceeded`) or `type: 'insufficient_quota'`, which OpenAI may keep for newer billing codes. The official `openai` SDK sets both fields, and a custom client that throws the same fields is recognised too. Every other error behaves the same as before, including other 429s. Since the code is no longer `provider_rate_limited`, `vern-llm-router` starts no 429 cooldown for it and leaves the target to the breaker. A new member on `LLMErrorCode` can break an exhaustive `switch` over it, which then needs the new case.
+
+- 6ea07f9: `fromGemini` now sends a function call's `thoughtSignature` back when the call is replayed in `history`. Before, it was dropped, so Gemini models that enforce signatures rejected the next tool loop request with a 400.
+
+  The signature is kept on the new optional `ToolCall.providerMetadata`, for `call()`, `stream: true` chunks, `finalResult` and cached replays:
+
+  ```ts
+  const first = await llm.call({ userContent: 'Weather in New York?', tools: [weatherTool] });
+
+  if (first.type === 'tool_calls') {
+    first.toolCalls[0].providerMetadata; // { gemini: { thoughtSignature: '...' } }
+
+    await llm.call({
+      userContent: 'Weather in New York?',
+      tools: [weatherTool],
+      history: [
+        { role: 'assistant', toolCalls: first.toolCalls },
+        { role: 'tool', toolResults },
+      ],
+    });
+  }
+  ```
+
+  Existing code keeps compiling, and passing `toolCalls` back as returned needs no change. Code that rebuilds calls from `id`, `name` and `arguments` must also copy `providerMetadata`. Each target receives only its own namespace, so an OpenAI compatible fallback never sees it, and request snapshots in `attempts` leave it out. Gemini function responses are now sent in the order of the calls they answer.
+
+- ba1517d: When every target in a fallback chain fails to connect in the same call, the call now fails with `FallbackExhaustedError` code `network_unavailable` instead of `fallback_exhausted`, and no breaker counts it. Before, a local network outage opened every breaker, so calls kept failing with `circuit_open` for the cooldown after the network came back. A lone target, an abort, or any provider response during the call still counts as before.
+
+  ```ts
+  if (isFallbackExhaustedError(err) && err.code === 'network_unavailable') {
+    // the machine is offline, not the providers: retry once the network is back
+  }
+  ```
+
+  `type` stays `fallback_exhausted`, so existing checks keep working. A new member on an exported union can break an exhaustive `switch` over `LLMErrorCode`, which then needs the new case.
+
+  Connection failures from the `openai` and `@anthropic-ai/sdk` SDKs are now typed `network` with code `connection_failed`. Both wrap `fetch`'s error a second time, which was read as `unknown`.
+
+### Patch Changes
+
+- 6ea07f9: A Gemini 429 that names its wait in a `google.rpc.RetryInfo` detail is now retried after that delay, instead of the ordinary jittered backoff. `@google/genai` errors carry no response headers, so `fromGemini` reads `retryDelay` from the error body, for HTTP errors and errors inside a stream.
+
+  The delay is capped by `maxRetryAfterMs` like a `Retry-After` header, sets `retryAfterHonored: true` on the `retry` event and fills `LLMError.retryAfterMs`, also when retries are disabled. A usable header still wins. A malformed or past `Retry-After` now falls through to the body delay instead of ending the lookup. Existing code keeps compiling. Raise `maxRetryAfterMs` above its 10 second default to wait a longer Gemini delay in full.
+
+  A retry wait longer than the timer limit (about 24.8 days), possible with `maxRetryAfterMs: Infinity`, is now waited in full instead of being cut at that limit.
+
 ## 3.1.0
 
 ### Minor Changes
