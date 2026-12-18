@@ -23,6 +23,7 @@ export type {
   UsageHold,
   UsageMiddlewareOptions,
   UsageReport,
+  UsageSettlement,
   UsageStore,
   UsageTotals,
 } from './types/index.js';

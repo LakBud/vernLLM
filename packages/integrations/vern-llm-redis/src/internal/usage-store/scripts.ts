@@ -1,7 +1,8 @@
 /**
  * Time comes from Redis `TIME`. Keys share one `{prefix}` hash tag:
  * - `s:<scope>`: `su`, `st` spent and `ru`, `rt` reserved (nano dollars, tokens).
- * - `r:<id>`: `u`, `t` held, `n` scope count, `s1`..`sn` scope keys, `x` once expired.
+ * - `r:<id>`: `u`, `t` held, `n` scope count, `s1`..`sn` scope keys, `x` once expired, `d` once
+ *   settled (`1` committed, `0` released).
  * - `exp`: sorted set of hold ids by expiry, swept lazily by the next script.
  *
  * ARGV[1] of every script is `{prefix}:`.
@@ -10,6 +11,14 @@ const SERVER_NOW = `
 if redis.replicate_commands then redis.replicate_commands() end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+`;
+
+/**
+ * Defines `whole(n)`: a whole number of at least 0 that Redis and a JavaScript caller both read
+ * exactly. Redis keeps the writes of a script that fails partway, so amounts are checked first.
+ */
+const WHOLE = `
+local function whole(n) return n ~= nil and n >= 0 and n <= 9007199254740991 and n == math.floor(n) end
 `;
 
 /** How long an expired hold is kept for a late settle. */
@@ -48,7 +57,8 @@ end
 `;
 
 /**
- * Holds an amount on every scope or none. KEYS: exp, hold, scopes... ARGV: prefix, ttlMs, graceMs,
+ * Holds an amount on every scope or none, refusing an amount it could not add exactly before any
+ * write. KEYS: exp, hold, scopes... ARGV: prefix, ttlMs, graceMs,
  * nanoUsd, tokens, then per scope unit ('u'|'t'), limit, resetsAtMs.
  * Returns `{1, used1, used2, ...}`, each scope's spend plus holds after this hold, or
  * `{0, scopeIndex, remaining}` for the first scope without room.
@@ -59,6 +69,10 @@ local prefix = ARGV[1]
 local ttl, grace = tonumber(ARGV[2]), tonumber(ARGV[3])
 local nanoUsd, tokens = tonumber(ARGV[4]), tonumber(ARGV[5])
 local count = #KEYS - 2
+${WHOLE}
+if not (whole(nanoUsd) and whole(tokens)) then
+  return redis.error_reply('usage store: reserve amounts must be whole numbers of at least 0')
+end
 ${SWEEP}
 sweep()
 
@@ -95,32 +109,63 @@ return reply
 /**
  * Frees a hold and, for a commit, adds the real spend, even after the hold expired.
  * KEYS: exp, hold. ARGV: prefix, id, record ('1' to add spend), nanoUsd, tokens.
- * Does nothing for a hold already settled or forgotten.
+ * Returns 1 when it applied, 2 when this same settle already applied, and 0 when it could not
+ * apply: a hold the store no longer has, or a commit for a hold that was released.
+ *
+ * Redis keeps the writes of a script that fails partway, so the amounts are checked before any
+ * write, and the hold is taken off the expiry list and marked settled before any scope is
+ * touched. A failure after that can lose this call's spend, but the sweep can never find the
+ * hold to free it a second time and understate every other hold on its scopes. The settled mark
+ * lives as long as an expired hold does, so a retry whose first reply was lost adds nothing twice.
  */
 export const SETTLE_SCRIPT = `${SERVER_NOW}
 local expKey, rkey = KEYS[1], KEYS[2]
 local prefix, id = ARGV[1], ARGV[2]
 local record = ARGV[3] == '1'
 local nanoUsd, tokens = tonumber(ARGV[4]), tonumber(ARGV[5])
+${WHOLE}
+if record and not (whole(nanoUsd) and whole(tokens)) then
+  return redis.error_reply('usage store: commit amounts must be whole numbers of at least 0')
+end
 ${SWEEP}
 sweep()
 
-local held = redis.call('HMGET', rkey, 'u', 't', 'n')
+local held = redis.call('HMGET', rkey, 'u', 't', 'n', 'x', 'd')
 if not held[3] then return 0 end
-if redis.call('HEXISTS', rkey, 'x') == 0 then unhold(rkey) end
-if record then
-  for i = 1, tonumber(held[3]) do
-    local skey = redis.call('HGET', rkey, 's' .. i)
-    if skey and redis.call('EXISTS', skey) == 1 then
+if held[5] then return (held[5] == '1' or not record) and 2 or 0 end
+local n = tonumber(held[3])
+local skeys = {}
+for i = 1, n do skeys[i] = redis.call('HGET', rkey, 's' .. i) end
+
+redis.call('ZREM', expKey, id)
+redis.call('HSET', rkey, 'd', record and 1 or 0)
+redis.call('PEXPIRE', rkey, ${LATE_MS})
+
+local u, tk = tonumber(held[1]), tonumber(held[2])
+for i = 1, n do
+  local skey = skeys[i]
+  if skey and redis.call('EXISTS', skey) == 1 then
+    if not held[4] then
+      local r = redis.call('HMGET', skey, 'ru', 'rt')
+      redis.call('HSET', skey, 'ru', math.max(0, (tonumber(r[1]) or 0) - u), 'rt', math.max(0, (tonumber(r[2]) or 0) - tk))
+    end
+    if record then
       redis.call('HINCRBY', skey, 'su', nanoUsd)
       redis.call('HINCRBY', skey, 'st', tokens)
     end
   end
 end
-redis.call('DEL', rkey)
-redis.call('ZREM', expKey, id)
 return 1
 `;
+
+/** Whether a `SETTLE_SCRIPT` reply means the store has this hold's outcome, else a throw. */
+export function parseSettle(reply: unknown): boolean {
+  // Only a number, or the string a client may turn one into: `Number` also reads `[1]` and `null`.
+  const n = typeof reply === 'number' || typeof reply === 'string' ? Number(reply) : Number.NaN;
+  if (n === 1 || n === 2) return true;
+  if (n === 0) return false;
+  throw new Error(`Unexpected usage store script reply: ${JSON.stringify(reply)}`);
+}
 
 /** Reads a scope. KEYS: exp, scope. ARGV: prefix. Returns spent and reserved, nano dollars then tokens. */
 export const READ_SCRIPT = `${SERVER_NOW}

@@ -1,5 +1,5 @@
 import { LLMError, VernLLM } from 'vern-llm';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware, type UsageBudget } from '../../src/index.js';
 import { createMockClient, daysAgo, textResponse } from '../helpers.js';
@@ -190,6 +190,12 @@ describe('budgets', () => {
 });
 
 describe('reserve()', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+
   const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
   const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
   const acme = { tenantId: 'acme' };
@@ -259,10 +265,21 @@ describe('reserve()', () => {
     ['targets', { targets: [] }, 'targets must be a non empty array'],
     ['a target', { targets: [{ name: 'primary', model: '' }] }, 'targets must be entries'],
     ['context', { targets, context: 'acme' }, 'context must be'],
+    [
+      'context value',
+      { targets, context: { tenantId: () => 'acme' } },
+      'context must be a plain JSON object',
+    ],
     ['request', { targets, request: { messages: [] } }, 'request must be'],
     ['estimate', { targets, estimate: 5 }, 'estimate must be'],
     ['estimate.usd', { targets, estimate: { usd: -1 } }, 'estimate.usd must be'],
     ['estimate.tokens', { targets, estimate: { tokens: Infinity } }, 'estimate.tokens must be'],
+    ['estimate.tokens size', { targets, estimate: { tokens: 2 ** 60 } }, 'estimate.tokens must be'],
+    [
+      'request.max_tokens',
+      { targets, request: { messages: [], max_tokens: 2.5 } },
+      'request must be',
+    ],
     ['onEvent', { targets, onEvent: 'log' }, 'onEvent must be'],
   ])('rejects an invalid %s before holding anything', async (_name, input, message) => {
     const { usage } = setup([{ key: 'tenantId', limitTokens: 100, per: 'day' }]);

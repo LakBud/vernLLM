@@ -2,6 +2,7 @@ import { VernLLM } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
 import { usageMiddleware, type ModelPrices } from '../../src/index.js';
+import { UNPRICED_MODELS_REMEMBERED } from '../../src/internal/pricing/usagePricer.utils.js';
 import { captureLogger, costProbe, createMockClient, daysAgo, textResponse } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const };
@@ -154,6 +155,21 @@ describe('a model with no price', () => {
     ).toHaveLength(1);
   });
 
+  it('remembers a bounded number of unpriced models, forgetting the oldest first', () => {
+    const { logger, warnings } = captureLogger();
+    const usage = usageMiddleware({ prices, pricesAsOf: daysAgo(1), logger });
+    const price = (model: string) => usage.price({ model, promptTokens: 1, completionTokens: 1 });
+    const warnedFor = (model: string) =>
+      warnings().filter((message) => message.includes(`no price for model "${model}"`)).length;
+
+    for (let i = 0; i <= UNPRICED_MODELS_REMEMBERED; i++) price(`mystery-${i}`);
+    price(`mystery-${UNPRICED_MODELS_REMEMBERED}`);
+    price('mystery-0');
+
+    expect(warnedFor(`mystery-${UNPRICED_MODELS_REMEMBERED}`)).toBe(1);
+    expect(warnedFor('mystery-0')).toBe(2);
+  });
+
   it('is priced by a more specific target key before the model key', async () => {
     const { llm, fields } = setup(
       { prompt_tokens: 1_000, completion_tokens: 0, total_tokens: 1_000 },
@@ -294,6 +310,22 @@ describe('price()', () => {
       'usage.cacheWriteTokensByTtl must be',
     ],
     ['costUsd', { ...report, costUsd: Number.NaN }, 'usage.costUsd must be'],
+    ['fractional count', { ...report, promptTokens: 1.5 }, 'usage.promptTokens must be'],
+    [
+      'count past the safe range',
+      { ...report, promptTokens: 2 ** 53 },
+      'usage.promptTokens must be',
+    ],
+    [
+      'pair past the safe range',
+      { ...report, promptTokens: Number.MAX_SAFE_INTEGER, completionTokens: 1 },
+      'usage.promptTokens plus usage.completionTokens must be',
+    ],
+    [
+      'charge past the safe range',
+      { ...report, promptTokens: 10 ** 15 },
+      'usage must be counts small enough',
+    ],
   ])('throws for an unreadable %s rather than price it as free', (_name, input, message) => {
     expect(() => usage().price(input as never)).toThrow(`usage: ${message}`);
   });

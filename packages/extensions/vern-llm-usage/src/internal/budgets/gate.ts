@@ -30,6 +30,12 @@ const RESERVATION_TTL_MS = 10 * 60 * 1000;
 /**
  * Holds an estimate against a call's budgets before it is sent, and settles it with the real spend.
  */
+/**
+ * How a store write ended. `failed` threw, so a retry can still apply it. `missing` means the
+ * store no longer had the hold, so no retry can.
+ */
+export type StoreWrite = 'stored' | 'failed' | 'missing';
+
 export class BudgetGate {
   constructor(
     private readonly config: Pick<ResolvedConfig, 'budgets' | 'onStoreError' | 'timeZone'>,
@@ -128,25 +134,34 @@ export class BudgetGate {
   }
 
   /** Replaces the held estimate with the real spend. Never throws. */
-  settle(reservation: Reservation, actual: Amount): MaybePromise<void> {
+  settle(reservation: Reservation, actual: Amount): MaybePromise<StoreWrite> {
     return this.safely('commit', () => this.store.commit(reservation.id, actual));
   }
 
   /** Frees the held estimate. Never throws. */
-  release(reservation: Reservation): MaybePromise<void> {
+  release(reservation: Reservation): MaybePromise<StoreWrite> {
     return this.safely('release', () => this.store.release(reservation.id));
   }
 
-  private safely(operation: string, run: () => MaybePromise<void>): MaybePromise<void> {
+  /** Runs a store write, reporting what did not apply. */
+  private safely(
+    operation: string,
+    run: () => MaybePromise<void | boolean>,
+  ): MaybePromise<StoreWrite> {
+    const done = (applied: void | boolean): StoreWrite => {
+      if (applied !== false) return 'stored';
+      this.guard.report(operation, new Error('usage store no longer had the hold'));
+      return 'missing';
+    };
+    const failed = (error: unknown): StoreWrite => {
+      this.guard.report(operation, error);
+      return 'failed';
+    };
     try {
       const result = run();
-      if (isThenable(result)) {
-        return Promise.resolve(result).then(undefined, (error: unknown) =>
-          this.guard.report(operation, error),
-        );
-      }
+      return isThenable(result) ? Promise.resolve(result).then(done, failed) : done(result);
     } catch (error) {
-      this.guard.report(operation, error);
+      return failed(error);
     }
   }
 }

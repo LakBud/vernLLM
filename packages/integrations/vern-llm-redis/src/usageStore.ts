@@ -7,6 +7,7 @@ import {
   READ_SCRIPT,
   RESERVE_SCRIPT,
   SETTLE_SCRIPT,
+  parseSettle,
 } from './internal/usage-store/scripts.js';
 
 import type { RedisClient } from './types.js';
@@ -40,7 +41,8 @@ export interface RedisUsageStore {
     | { ok: false; scope: UsageScope; remaining: number }
   >;
   /** Frees a hold and adds the real spend. */
-  commit(id: string, actual: UsageAmount): Promise<void>;
+  /** `false` when the store no longer had the hold, so the spend could not be added. */
+  commit(id: string, actual: UsageAmount): Promise<boolean>;
   /** Frees a hold without recording spend. */
   release(id: string): Promise<void>;
   /** Spent and reserved on a scope. */
@@ -50,6 +52,16 @@ export interface RedisUsageStore {
 export interface RedisUsageStoreOptions {
   /** Key prefix. Stores with the same prefix share budgets. Default "vernllm:usage". */
   keyPrefix?: string;
+}
+
+/** Throws before any write for an amount Redis could not add exactly. */
+function checkAmount(operation: string, amount: UsageAmount): void {
+  const whole = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
+  if (!whole(amount.nanoUsd) || !whole(amount.tokens)) {
+    throw new TypeError(
+      `redisUsageStore: ${operation} amounts must be whole numbers of at least 0 in the safe integer range`,
+    );
+  }
 }
 
 /** How long keys outlive their window or hold, so a late settle or sweep still finds them. */
@@ -88,6 +100,7 @@ export function redisUsageStore(
 
   return {
     async reserve(scopes, amount, ttlMs) {
+      checkAmount('reserve', amount);
       const id = globalThis.crypto.randomUUID();
       const args: (string | number)[] = [
         prefix,
@@ -118,7 +131,8 @@ export function redisUsageStore(
     },
 
     async commit(id, actual) {
-      await run(
+      checkAmount('commit', actual);
+      return run(
         'commit',
         () =>
           redis.eval(
@@ -132,7 +146,7 @@ export function redisUsageStore(
             actual.nanoUsd,
             actual.tokens,
           ),
-        ignore,
+        parseSettle,
       );
     },
 

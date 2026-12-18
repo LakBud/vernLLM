@@ -1,6 +1,6 @@
 ---
 title: Budgets and Cost
-description: Hold, settle and price calls made with any SDK against the usage budgets, store and totals, shared across a fleet with Redis.
+description: Hold, settle and price calls made with any SDK against usage budgets shared across a fleet with Redis, with totals kept per process.
 ---
 
 `vern-llm-usage` can meter a call made with any SDK. Reserve before the call, then settle with what
@@ -41,11 +41,15 @@ export async function ask(prompt: string, tenantId: string): Promise<string> {
     throw error;
   }
 
-  await usage.settle(hold, {
-    model: request.model,
-    promptTokens: res.usage?.prompt_tokens ?? 0,
-    completionTokens: res.usage?.completion_tokens ?? 0,
-  });
+  // No usage in the response means the spend is unknown, so the hold is kept as spent.
+  await usage.settle(
+    hold,
+    res.usage && {
+      model: request.model,
+      promptTokens: res.usage.prompt_tokens,
+      completionTokens: res.usage.completion_tokens,
+    },
+  );
   return res.choices[0]?.message.content ?? '';
 }
 ```
@@ -56,7 +60,8 @@ already spent money.
 ## Sizing the hold
 
 The hold is what a budget counts while the call is in flight. It is priced at the dearest of
-`targets`, so a fallback can never overshoot the budget.
+`targets`, a conservative estimate rather than a cap: what the call really spends can be more, and
+`settle` counts all of it.
 
 - **`request`** sizes it exactly like a VernLLM call, from `messages` and `max_tokens`.
 - **`estimate`** replaces that, for a stack without that request shape. A field left out holds
@@ -67,21 +72,54 @@ The hold is what a budget counts while the call is in flight. It is priced at th
 
 - **`settle(hold, usage)`** replaces the hold with what the call spent and adds the call to
   `totals()`. What the provider billed, `costUsd`, wins over the price table.
+- **`settle(hold)`** with no report keeps the held estimate as spend, for a call whose usage is
+  unknown. Never pass zero counts for that: they would count the call as free.
 - **`release(hold)`** frees the hold with no spend and still counts the call, like a VernLLM call
   that failed.
-- **Only the first counts.** A second `settle` or `release` for the same hold does nothing.
-- **Neither throws.** A store failure is reported through `logger`. A report that cannot be read is
-  reported too, and keeps the held estimate as spend rather than counting the call as free.
+- **Only the first counts.** A second `settle` or `release` for the same hold does nothing, unless
+  the store write failed (see below).
+- **Neither throws.** A store failure is reported through `logger`. A report that cannot be read,
+  such as one with a count that is not a whole number or too large to add exactly, is reported too,
+  and keeps the held estimate as spend rather than counting the call as free.
 - **A forgotten hold** is freed by the store after 10 minutes.
+- **The context is copied at `reserve`,** so reusing the object for another call cannot move this
+  call's spend to another tenant.
+
+## When the store fails
+
+`settle` and `release` resolve to `{ fields, stored }`. `stored` is `false` when the store write
+failed, such as Redis being down. The call is already counted in `totals()`, but the shared budget
+does not have its spend yet.
+
+```ts title="standalone-usage-retry.ts"
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let { stored } = await usage.settle(hold, report);
+for (let attempt = 1; !stored && attempt <= 3; attempt++) {
+  await sleep(attempt * 1_000);
+  ({ stored } = await usage.settle(hold));
+}
+```
+
+- **A retry writes only to the store,** with the amount of the first attempt. Its arguments are
+  ignored, and the totals are never counted twice.
+- **Either method retries,** so `release(hold)` works too.
+- **Only the first call returns `fields`.** Log the record then, not after a retry.
+- **Without a retry,** the store frees the hold after 10 minutes and the spend is never added.
+- **Some failures no retry can fix.** When the store no longer has the hold, such as one that
+  expired more than an hour ago or a Redis that lost its data, `stored` is `false`, the failure is
+  reported through `logger`, and a retry returns `false` again without writing anything.
+- **A repeat is safe.** If the first write landed and only its reply was lost, the retry adds
+  nothing twice and returns `true`.
 
 ## Warnings and the logger
 
 `onEvent` on `reserve` receives `usage.budget_exceeded` and `usage.budget_warning`, the events a
-VernLLM call emits. `settle` and `release` return the cost fields a VernLLM call puts in its log
+VernLLM call emits. `settle` and `release` resolve with `fields`, the cost fields a VernLLM call puts in its log
 record, so they go straight into [`logger.record()`](/docs/standalone/logger):
 
 ```ts title="standalone-usage-logger.ts"
-const fields = await usage.settle(hold, report);
+const { fields } = await usage.settle(hold, report);
 logger.record({ provider: 'openai', model: 'gpt-4o', durationMs, fields });
 ```
 

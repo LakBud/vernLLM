@@ -1,10 +1,10 @@
 import { usageStateKey } from '../../logFields.js';
-import { andThen, type MaybePromise } from '../maybePromise.utils.js';
+import { isThenable, type MaybePromise } from '../maybePromise.utils.js';
 import { nanoToUsd } from '../pricing/charge.utils.js';
 import { attributionOf } from '../totals/attribution.utils.js';
 
 import type { Amount } from '../../types/index.js';
-import type { BudgetGate, Reservation } from '../budgets/gate.js';
+import type { BudgetGate, Reservation, StoreWrite } from '../budgets/gate.js';
 import type { BudgetWarnings } from '../budgets/warnings.js';
 import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
@@ -22,17 +22,30 @@ export interface Call {
   reservation: Reservation | undefined;
 }
 
+/** Whether the store applied the call's hold. When a retry could still apply it, `retry` does. */
+export interface StoreOutcome {
+  stored: boolean;
+  /** Retries only the store write, with the amount of the first attempt. */
+  retry?: () => MaybePromise<StoreOutcome>;
+}
+
+/** Nothing left to write: the store applied it, or there was no hold. */
+const STORED: StoreOutcome = Object.freeze({ stored: true });
+
+/** The store no longer had the hold, so no retry can apply it. */
+const MISSING: StoreOutcome = Object.freeze({ stored: false });
+
 export interface CallFinisher {
   /**
    * Ends the call once: publishes its cost, adds it to the totals, settles the hold and warns.
-   * Never throws.
+   * Never throws. The totals are counted once, whatever the store does.
    */
   finish(
     call: Call,
     cache: 'hit' | 'join' | undefined,
     unknownSpend: boolean,
     answer?: unknown,
-  ): MaybePromise<void>;
+  ): MaybePromise<StoreOutcome>;
   /** Ends a stream's call when `finalResult` settles, observed on the side. */
   observeStream(
     call: Call,
@@ -63,7 +76,7 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
 
   const finish: CallFinisher['finish'] = (call, cache, unknownSpend, answer) => {
     const { recorder, request, ctx, reservation } = call;
-    if (recorder.done) return;
+    if (recorder.done) return STORED;
 
     guard(
       'commit',
@@ -99,16 +112,24 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
       undefined,
     );
 
-    if (!reservation) return;
+    if (!reservation) return STORED;
 
     // No usage frees the hold, but an aborted stream keeps it as spend. Synchronous with a
     // synchronous store, so a stream's warning lands before the logger's record.
     const { tableCharges, reportedCharges, unpricedCharges } = recorder.snapshot();
     const reported = tableCharges + reportedCharges + unpricedCharges > 0;
     const spent = unknownSpend ? atLeast(recorder.amount(), reservation.held) : recorder.amount();
-    const settled =
-      reported || unknownSpend ? gate.settle(reservation, spent) : gate.release(reservation);
-    return andThen(settled, () => warnings.check(reservation.scopes, ctx));
+    const write = (): MaybePromise<StoreOutcome> => {
+      const written =
+        reported || unknownSpend ? gate.settle(reservation, spent) : gate.release(reservation);
+      const after = (result: StoreWrite): StoreOutcome => {
+        warnings.check(reservation.scopes, ctx);
+        if (result === 'stored') return STORED;
+        return result === 'failed' ? { stored: false, retry: write } : MISSING;
+      };
+      return isThenable(written) ? (written as Promise<StoreWrite>).then(after) : after(written);
+    };
+    return write();
   };
 
   const observeStream: CallFinisher['observeStream'] = (call, cache, stream) => {

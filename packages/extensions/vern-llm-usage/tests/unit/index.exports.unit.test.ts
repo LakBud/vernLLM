@@ -40,6 +40,8 @@ describe('package entrypoint exports', () => {
     const report: entry.UsageReport = { model: 'm', promptTokens: 1, completionTokens: 1 };
     const hold: entry.UsageHold = await usage.reserve(input);
 
-    expect(await usage.settle(hold, report)).toMatchObject({ costSource: 'table' });
+    const settled: entry.UsageSettlement = await usage.settle(hold, report);
+
+    expect(settled).toMatchObject({ fields: { costSource: 'table' }, stored: true });
   });
 });

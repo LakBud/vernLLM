@@ -1,6 +1,6 @@
 import { VernLLM, type LLMClient } from 'vern-llm';
 import { loggerMiddleware, memorySink, type CallLogRecord } from 'vern-llm-logger';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageLogFields, usageMiddleware } from '../../src/index.js';
 import { createMockClient, createMockStreamingClient, daysAgo, textResponse } from '../helpers.js';
@@ -125,6 +125,15 @@ describe('with the logger', () => {
 });
 
 describe('with the logger, outside VernLLM', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('returns from settle the fields a VernLLM call puts in its record', async () => {
     const mock = createMockClient([textResponse('ok', spent)]);
     const viaCall = setup(mock.client);
@@ -145,7 +154,7 @@ describe('with the logger, outside VernLLM', () => {
       // The same request, so the hold, and the budget share it sets, match the call's.
       request: mock.calls[0] as never,
     });
-    const fields = await usage.settle(hold, {
+    const { fields } = await usage.settle(hold, {
       model: 'gpt-6-sol',
       promptTokens: 60,
       completionTokens: 40,

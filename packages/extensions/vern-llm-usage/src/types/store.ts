@@ -24,8 +24,11 @@ export interface UsageStore {
     | { ok: false; scope: Scope; remaining: number }
   >;
 
-  /** Replaces the held estimate with what the call really spent. */
-  commit(id: string, actual: Amount): MaybePromise<void>;
+  /**
+   * Replaces the held estimate with what the call really spent. Return `false` when the store no
+   * longer has the hold, so the spend could not be added. Nothing, or `true`, means it was added.
+   */
+  commit(id: string, actual: Amount): MaybePromise<void | boolean>;
 
   /** Frees a reservation without recording any spend. */
   release(id: string): MaybePromise<void>;

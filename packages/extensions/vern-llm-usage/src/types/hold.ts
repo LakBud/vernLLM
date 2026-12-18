@@ -1,3 +1,4 @@
+import type { UsageLogFields } from '../logFields.js';
 import type { CallContext, JsonValue, WireCallRequest } from 'vern-llm';
 
 /** One usage report, for `price()` and `settle()`. A vern-llm `TokenUsage` fits. */
@@ -32,4 +33,12 @@ export interface ReserveInput {
 export interface UsageHold {
   /** Labels of the budgets the hold counts against. */
   readonly scopes: readonly string[];
+}
+
+/** What `settle()` and `release()` resolve to. */
+export interface UsageSettlement {
+  /** The cost fields for a log record. Only the call that ends the hold returns them. */
+  fields: Partial<UsageLogFields>;
+  /** `false` when the store write failed. Settle or release the hold again to retry it. */
+  stored: boolean;
 }

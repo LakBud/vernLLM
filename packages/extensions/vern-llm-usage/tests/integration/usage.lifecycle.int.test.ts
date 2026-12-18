@@ -1,5 +1,5 @@
 import { VernLLM, type LLMClient } from 'vern-llm';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware } from '../../src/index.js';
 import { captureLogger, createMockClient, daysAgo, spyStore, textResponse } from '../helpers.js';
@@ -104,6 +104,15 @@ describe('reservation lifecycle', () => {
 });
 
 describe('reserve() and settle()', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
   const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
 
@@ -156,11 +165,14 @@ describe('reserve() and settle()', () => {
     const settled = await usage.reserve({ targets, context: { tenantId: 'acme' } });
     const released = await usage.reserve({ targets, context: { tenantId: 'acme' } });
 
-    expect(await usage.settle(settled, report)).toMatchObject({ estimatedCostUsd: 0.00052 });
-    expect(await usage.settle(settled, report)).toEqual({});
+    expect(await usage.settle(settled, report)).toMatchObject({
+      fields: { estimatedCostUsd: 0.00052 },
+      stored: true,
+    });
+    expect(await usage.settle(settled, report)).toEqual({ fields: {}, stored: true });
     await usage.release(released);
-    expect(await usage.settle(released, report)).toEqual({});
-    expect(await usage.release(settled)).toEqual({});
+    expect(await usage.settle(released, report)).toEqual({ fields: {}, stored: true });
+    expect(await usage.release(settled)).toEqual({ fields: {}, stored: true });
 
     expect(spy.log()).toEqual(['reserve', 'reserve', 'commit', 'release']);
     expect(usage.totals().calls).toBe(2);
@@ -171,10 +183,65 @@ describe('reserve() and settle()', () => {
     const other = standalone().usage;
     const hold = await other.reserve({ targets, context: { tenantId: 'acme' } });
 
-    expect(await usage.settle(hold, report)).toEqual({});
+    expect(await usage.settle(hold, report)).toEqual({ fields: {}, stored: false });
 
     expect(spy.log()).toEqual([]);
     expect(errors()).toEqual(['[VernLLM] usage: settle failed']);
+  });
+
+  it('keeps the hold as spend when settled with no report, without reporting an error', async () => {
+    const { usage, spy, scope, errors } = standalone();
+    const hold = await usage.reserve({
+      targets,
+      context: { tenantId: 'acme' },
+      estimate: { tokens: 80 },
+    });
+
+    await usage.settle(hold);
+
+    expect(spy.log()).toEqual(['reserve', 'commit']);
+    expect((await spy.store.read(scope())).spent.tokens).toBe(80);
+    expect(errors()).toEqual([]);
+  });
+
+  it('keeps the hold as spend, and settles once, when copying the report throws', async () => {
+    const { usage, spy, scope, errors } = standalone();
+    const hold = await usage.reserve({
+      targets,
+      context: { tenantId: 'acme' },
+      estimate: { tokens: 80 },
+    });
+    // Valid when checked, but only read when the report is copied for its charge.
+    const flaky = Object.defineProperty({ ...report }, 'extra', {
+      enumerable: true,
+      get() {
+        throw new Error('getter down');
+      },
+    });
+
+    await expect(usage.settle(hold, flaky)).resolves.toBeDefined();
+    await usage.settle(hold, report);
+
+    expect(spy.log()).toEqual(['reserve', 'commit']);
+    expect((await spy.store.read(scope())).spent.tokens).toBe(80);
+    expect(errors()).toEqual(['[VernLLM] usage: settle failed']);
+  });
+
+  it('keeps the hold as spend for counts a store could not add exactly', async () => {
+    const { usage, spy, scope } = standalone();
+    const hold = await usage.reserve({
+      targets,
+      context: { tenantId: 'acme' },
+      estimate: { tokens: 80 },
+    });
+
+    await usage.settle(hold, {
+      ...report,
+      promptTokens: Number.MAX_SAFE_INTEGER,
+      completionTokens: 1,
+    });
+
+    expect((await spy.store.read(scope())).spent.tokens).toBe(80);
   });
 
   it('keeps the hold as spend when the report cannot be read, and says which field', async () => {

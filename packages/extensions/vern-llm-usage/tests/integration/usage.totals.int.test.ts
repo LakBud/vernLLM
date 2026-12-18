@@ -1,5 +1,5 @@
 import { VernLLM } from 'vern-llm';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware, type UsageMiddlewareOptions } from '../../src/index.js';
 import { captureLogger, createMockClient, daysAgo, textResponse } from '../helpers.js';
@@ -203,6 +203,12 @@ describe('remaining', () => {
 });
 
 describe('totals of calls made outside VernLLM', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+
   const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
   const report = {
     model: 'gpt-6-sol',
@@ -240,6 +246,18 @@ describe('totals of calls made outside VernLLM', () => {
 
     expect(usage.totals({}, { provider: 'main' }).calls).toBe(1);
     expect(usage.totals({}, { provider: 'backup', model: 'cheap' }).calls).toBe(1);
+  });
+
+  it('attributes the call to its context at reserve time, even if the caller reuses the object', async () => {
+    const { usage } = setup();
+    const context = { tenantId: 'acme' };
+
+    const hold = await usage.reserve({ targets, context });
+    context.tenantId = 'beta';
+    await usage.settle(hold, report);
+
+    expect(usage.totals({ tenantId: 'acme' }).calls).toBe(1);
+    expect(usage.totals({ tenantId: 'beta' }).calls).toBe(0);
   });
 
   it('counts a released call with no spend, like a failed call', async () => {

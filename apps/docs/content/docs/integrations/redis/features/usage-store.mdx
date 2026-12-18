@@ -40,6 +40,12 @@ usageMiddleware({
   operation after its `ttlMs`, with no timer.
 - A call that outlives its hold stops holding room but still records its spend when it settles, for an
   hour after the hold expired, as `memoryUsageStore` does.
+- `commit` resolves to whether the spend is in. A repeat of a commit that already landed, such as a
+  retry after a lost reply, adds nothing twice and resolves `true`. A hold the store no longer has
+  resolves `false`.
+- A settle that fails partway, such as on a corrupted key, never frees its hold twice: the hold
+  leaves the expiry list before any scope is touched. Amounts that are not whole numbers in the
+  safe integer range are refused before any write.
 - A scope's keys expire a day after its window ends, so a call that settles just after a rollover
   still finds its scope.
 - Keys are `{prefix}:s:<scope>` for a scope's spend and holds, `{prefix}:r:<id>` for one hold, and

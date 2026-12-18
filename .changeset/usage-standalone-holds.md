@@ -17,9 +17,15 @@ try {
   await usage.release(hold);
   throw error;
 }
-const fields = await usage.settle(hold, { model: 'gpt-4o', promptTokens, completionTokens });
+const { fields, stored } = await usage.settle(hold, {
+  model: 'gpt-4o',
+  promptTokens,
+  completionTokens,
+});
 ```
 
-`reserve()` rejects with `budget_exceeded` like a call, before the provider is contacted. The hold is sized from `request` like a VernLLM call's, or from `estimate`. `settle()` and `release()` never throw, only the first of them for a hold counts, and both return the cost fields a VernLLM call puts in its log record, ready for `logger.record()`. `price()` returns the USD cost of one usage report.
+`reserve()` rejects with `budget_exceeded` like a call, before the provider is contacted. The hold is sized from `request` like a VernLLM call's, or from `estimate`. `settle()` and `release()` never throw, and both resolve to `{ fields, stored }`: the cost fields a VernLLM call puts in its log record, ready for `logger.record()`, and whether the store applied the write. Only the first of them for a hold counts, except that after a failed store write either one retries just that write. `settle(hold)` with no report keeps the held estimate as spend, for a call whose usage is unknown. `reserve()` copies the context, so the call is attributed to the tenant it was reserved for. `price()` returns the USD cost of one usage report. Token counts must be whole numbers a store can add exactly.
 
-Existing code keeps compiling and behaves the same. `ReserveInput`, `UsageHold` and `UsageReport` are new exported types.
+A `UsageStore`'s `commit` may now return `false` when it no longer has the hold. Usage then reports that the spend never reached the budget, for VernLLM calls too, and `settle()` resolves with `stored: false` that no retry changes. Returning nothing still means the spend was added, so existing stores keep working.
+
+Existing code keeps compiling and behaves the same. `ReserveInput`, `UsageHold`, `UsageReport` and `UsageSettlement` are new exported types.

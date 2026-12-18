@@ -1,7 +1,7 @@
 import { LLMError } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
-import { parseFour, parseReserve } from '../../../src/internal/usage-store/scripts.js';
+import { parseFour, parseReserve, parseSettle } from '../../../src/internal/usage-store/scripts.js';
 import { redisUsageStore, type UsageScope } from '../../../src/usageStore.js';
 import { fakeRedisClient } from '../../helpers.js';
 
@@ -116,6 +116,15 @@ describe('script replies', () => {
     [null],
   ])('rejects %j as a reserve reply', (reply) => {
     expect(() => parseReserve(reply)).toThrow('Unexpected usage store script reply');
+  });
+
+  it('reads a settle reply as whether the store has the spend, and rejects anything else', () => {
+    expect(parseSettle(1)).toBe(true);
+    expect(parseSettle('2')).toBe(true);
+    expect(parseSettle(0)).toBe(false);
+    for (const bad of [3, null, 'OK', [1]]) {
+      expect(() => parseSettle(bad)).toThrow('Unexpected usage store script reply');
+    }
   });
 
   it('reads four whole numbers and nothing else', () => {

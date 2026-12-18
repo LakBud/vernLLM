@@ -171,15 +171,16 @@ export function memoryUsageStore(options: MemoryUsageStoreOptions = {}): UsageSt
         reservations.delete(id);
         unhold(reservation);
         spend(reservation.scopes, actual);
-        return;
+        return true;
       }
 
       // Expired while the call ran: the hold is already freed, but the spend still counts. An
-      // unknown id was settled before, so it adds nothing.
+      // unknown id was settled before, or forgotten, so it adds nothing.
       const late = expired.get(id);
-      if (!late) return;
+      if (!late) return false;
       expired.delete(id);
       spend(late.scopes, actual);
+      return true;
     },
 
     release(id) {

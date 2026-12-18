@@ -71,7 +71,7 @@ describe('memoryUsageStore', () => {
     const outcome = store.reserve([s], amount(60), 1000) as { ok: true; id: string };
     expect(store.read(s)).toEqual({ spent: amount(0), reserved: amount(60) });
 
-    store.commit(outcome.id, amount(25));
+    expect(store.commit(outcome.id, amount(25))).toBe(true);
     expect(store.read(s)).toEqual({ spent: amount(25), reserved: amount(0) });
   });
 
@@ -125,7 +125,7 @@ describe('memoryUsageStore', () => {
     expect(store.reserve([s], amount(30), 1000)).toMatchObject({ ok: true });
     // The expired hold stopped holding room, but what the call really spent still counts.
     expect(store.read(s)).toEqual({ spent: amount(0), reserved: amount(30) });
-    store.commit(id, amount(60));
+    expect(store.commit(id, amount(60))).toBe(true);
 
     expect(store.read(s).spent).toEqual(amount(60));
     // Settled once: a repeated commit adds nothing.
@@ -141,7 +141,8 @@ describe('memoryUsageStore', () => {
 
     vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
     store.read(s);
-    store.commit(id, amount(60));
+    // Says so, so a caller knows the spend never reached the budget.
+    expect(store.commit(id, amount(60))).toBe(false);
 
     expect(store.read(s).spent).toEqual(amount(0));
   });

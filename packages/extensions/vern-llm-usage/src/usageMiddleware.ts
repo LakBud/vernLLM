@@ -21,7 +21,7 @@ import { applyEvent } from './internal/recorder/applyEvent.utils.js';
 import { CallRecorder } from './internal/recorder/callRecorder.js';
 import { createStandalone } from './internal/standalone/holds.js';
 import { TotalsRegistry } from './internal/totals/totalsRegistry.js';
-import { usageBudgetKey, type UsageLogFields } from './logFields.js';
+import { usageBudgetKey } from './logFields.js';
 import { memoryUsageStore } from './stores/memoryUsageStore.js';
 
 import type {
@@ -33,6 +33,7 @@ import type {
   UsageHold,
   UsageMiddlewareOptions,
   UsageReport,
+  UsageSettlement,
   UsageTotals,
 } from './types/index.js';
 
@@ -66,11 +67,14 @@ export interface UsageMiddleware extends VernLLMMiddleware {
   /** Holds an estimate for a call made outside VernLLM. Throws `budget_exceeded` like a call. */
   reserve(input: ReserveInput): Promise<UsageHold>;
 
-  /** Replaces the hold with the real spend and adds the call to the totals. Never throws. */
-  settle(hold: UsageHold, usage: UsageReport): Promise<Partial<UsageLogFields>>;
+  /**
+   * Replaces the hold with the spend, or keeps it without `usage`, and counts the call. Never
+   * throws. Call again with the same hold to retry a store write that failed.
+   */
+  settle(hold: UsageHold, usage?: UsageReport): Promise<UsageSettlement>;
 
-  /** Frees the hold with no spend, and still counts the call. Never throws. */
-  release(hold: UsageHold): Promise<Partial<UsageLogFields>>;
+  /** Frees the hold with no spend, and still counts the call. Never throws, and retries like `settle`. */
+  release(hold: UsageHold): Promise<UsageSettlement>;
 }
 
 export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddleware {
