@@ -63,6 +63,18 @@ export interface CallFinisherDeps {
   attribute: readonly string[];
 }
 
+/** What a store write leaves to do. Only a failed write can still be retried. */
+function outcomeOf(result: StoreWrite, retry: () => MaybePromise<StoreOutcome>): StoreOutcome {
+  switch (result) {
+    case 'stored':
+      return STORED;
+    case 'failed':
+      return { stored: false, retry };
+    case 'missing':
+      return MISSING;
+  }
+}
+
 /** The larger of two amounts, per field. */
 function atLeast(actual: Amount, floor: Amount): Amount {
   return {
@@ -124,12 +136,7 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
         reported || unknownSpend ? gate.settle(reservation, spent) : gate.release(reservation);
       // Ends after the warning check, so its events land before an outer logger's record.
       const after = (result: StoreWrite): MaybePromise<StoreOutcome> => {
-        const outcome: StoreOutcome =
-          result === 'stored'
-            ? STORED
-            : result === 'failed'
-              ? { stored: false, retry: write }
-              : MISSING;
+        const outcome = outcomeOf(result, write);
         const warned = warnings.check(reservation.scopes, ctx);
         return isThenable(warned) ? Promise.resolve(warned).then(() => outcome) : outcome;
       };
