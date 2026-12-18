@@ -1,5 +1,5 @@
 import { VernLLM } from 'vern-llm';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware, type UsageMiddlewareOptions } from '../../src/index.js';
 import { captureLogger, createMockClient, daysAgo, textResponse } from '../helpers.js';
@@ -199,5 +199,84 @@ describe('remaining', () => {
 
     await expect(withBudget.usage.remaining({ feature: 'chat' })).resolves.toEqual([]);
     await expect(without.usage.remaining({ tenantId: 'acme' })).resolves.toEqual([]);
+  });
+});
+
+describe('totals of calls made outside VernLLM', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+  const report = {
+    model: 'gpt-6-sol',
+    promptTokens: 60,
+    completionTokens: 40,
+    cacheReadTokens: 10,
+    reasoningTokens: 5,
+  };
+
+  it('adds what a VernLLM call with the same usage adds', async () => {
+    const viaCall = setup();
+    await viaCall.llm.call(as('acme'));
+    const { usage } = setup();
+
+    await usage.settle(
+      await usage.reserve({ targets, context: { tenantId: 'acme', feature: 'chat' } }),
+      report,
+    );
+
+    expect(usage.totals({ tenantId: 'acme' })).toEqual(viaCall.usage.totals({ tenantId: 'acme' }));
+  });
+
+  it('counts the spend under the first target unless the report names its provider', async () => {
+    const { usage } = setup();
+    const hold = () =>
+      usage.reserve({
+        targets: [
+          { name: 'main', model: 'gpt-6-sol' },
+          { name: 'backup', model: 'cheap' },
+        ],
+      });
+
+    await usage.settle(await hold(), report);
+    await usage.settle(await hold(), { ...report, model: 'cheap', provider: 'backup' });
+
+    expect(usage.totals({}, { provider: 'main' }).calls).toBe(1);
+    expect(usage.totals({}, { provider: 'backup', model: 'cheap' }).calls).toBe(1);
+  });
+
+  it('attributes the call to its context at reserve time, even if the caller reuses the object', async () => {
+    const { usage } = setup();
+    const context = { tenantId: 'acme' };
+
+    const hold = await usage.reserve({ targets, context });
+    context.tenantId = 'beta';
+    await usage.settle(hold, report);
+
+    expect(usage.totals({ tenantId: 'acme' }).calls).toBe(1);
+    expect(usage.totals({ tenantId: 'beta' }).calls).toBe(0);
+  });
+
+  it('takes a context with a shared or cyclic object, freezing each once', async () => {
+    const { usage } = setup();
+    const shared = { region: 'eu' };
+    const context: Record<string, unknown> = { tenantId: 'acme', a: shared, b: shared };
+    context.self = context;
+
+    const hold = await usage.reserve({ targets, context: context as never });
+    await usage.settle(hold, report);
+
+    expect(usage.totals({ tenantId: 'acme' }).calls).toBe(1);
+  });
+
+  it('counts a released call with no spend, like a failed call', async () => {
+    const { usage } = setup();
+
+    await usage.release(await usage.reserve({ targets, context: { tenantId: 'acme' } }));
+
+    expect(usage.totals({ tenantId: 'acme' })).toMatchObject({ calls: 1, estimatedCostUsd: 0 });
   });
 });

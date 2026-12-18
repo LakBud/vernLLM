@@ -174,14 +174,14 @@
   "size-limit": [
     {
       "path": "dist/index.mjs",
-      "limit": "13.5 KB",
+      "limit": "14.5 KB",
       "ignore": [
         "vern-llm"
       ]
     },
     {
       "path": "dist/index.cjs",
-      "limit": "14 KB",
+      "limit": "15 KB",
       "ignore": [
         "vern-llm"
       ]
@@ -244,14 +244,14 @@
     },
     {
       "path": "dist/usageStore.mjs",
-      "limit": "3 KB",
+      "limit": "3.25 KB",
       "ignore": [
         "vern-llm"
       ]
     },
     {
       "path": "dist/usageStore.cjs",
-      "limit": "3 KB",
+      "limit": "3.5 KB",
       "ignore": [
         "vern-llm"
       ]

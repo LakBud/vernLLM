@@ -1,4 +1,4 @@
-import { LLMError, type PreDispatchContext, type WireCallRequest } from 'vern-llm';
+import { LLMError, type WireCallRequest } from 'vern-llm';
 
 import { isThenable, type MaybePromise } from '../maybePromise.utils.js';
 import { toPublicAmount } from '../pricing/charge.utils.js';
@@ -7,6 +7,7 @@ import { matchBudgets, scopeOf } from './scopes.utils.js';
 
 import type { BudgetShare } from '../../logFields.js';
 import type { Amount, ResolvedConfig, Scope, UsageStore } from '../../types/index.js';
+import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
 import type { PriceTable } from '../pricing/priceTable.js';
 
@@ -29,6 +30,12 @@ const RESERVATION_TTL_MS = 10 * 60 * 1000;
 /**
  * Holds an estimate against a call's budgets before it is sent, and settles it with the real spend.
  */
+/**
+ * How a store write ended. `failed` threw, so a retry can still apply it. `missing` means the
+ * store did not confirm it applied in full, such as a hold it no longer had, so no retry can.
+ */
+export type StoreWrite = 'stored' | 'failed' | 'missing';
+
 export class BudgetGate {
   constructor(
     private readonly config: Pick<ResolvedConfig, 'budgets' | 'onStoreError' | 'timeZone'>,
@@ -42,10 +49,14 @@ export class BudgetGate {
     return this.config.budgets.length > 0;
   }
 
-  /** Holds the estimate against every budget the call falls under, or throws `budget_exceeded`. */
+  /**
+   * Holds the estimate against every budget the call falls under, or throws `budget_exceeded`.
+   * `fixed` replaces the estimate from `request`.
+   */
   async reserve(
     request: Readonly<WireCallRequest>,
-    ctx: PreDispatchContext,
+    ctx: Pick<CallInfo, 'context' | 'targets' | 'emit'>,
+    fixed?: Amount,
   ): Promise<Reservation | undefined> {
     // A gate failure follows `onStoreError`, like a failing store.
     let scopes: Scope[];
@@ -56,7 +67,7 @@ export class BudgetGate {
       matches = matchBudgets(this.config.budgets, ctx.context);
       scopes = matches.map((match) => scopeOf(match, nowMs, this.config.timeZone));
       if (scopes.length === 0) return undefined;
-      estimate = holdEstimate(request, ctx, this.table, this.guard);
+      estimate = fixed ?? holdEstimate(request, ctx, this.table, this.guard);
     } catch (error) {
       this.guard.report('reserve', error);
       if (this.config.onStoreError === 'deny') throw this.unavailable(error);
@@ -123,25 +134,37 @@ export class BudgetGate {
   }
 
   /** Replaces the held estimate with the real spend. Never throws. */
-  settle(reservation: Reservation, actual: Amount): MaybePromise<void> {
+  settle(reservation: Reservation, actual: Amount): MaybePromise<StoreWrite> {
     return this.safely('commit', () => this.store.commit(reservation.id, actual));
   }
 
   /** Frees the held estimate. Never throws. */
-  release(reservation: Reservation): MaybePromise<void> {
+  release(reservation: Reservation): MaybePromise<StoreWrite> {
     return this.safely('release', () => this.store.release(reservation.id));
   }
 
-  private safely(operation: string, run: () => MaybePromise<void>): MaybePromise<void> {
+  /** Runs a store write, reporting what did not apply. */
+  private safely(
+    operation: string,
+    run: () => MaybePromise<void | boolean>,
+  ): MaybePromise<StoreWrite> {
+    const done = (applied: void | boolean): StoreWrite => {
+      if (applied !== false) return 'stored';
+      this.guard.report(
+        operation,
+        new Error('usage store did not confirm the hold was applied in full'),
+      );
+      return 'missing';
+    };
+    const failed = (error: unknown): StoreWrite => {
+      this.guard.report(operation, error);
+      return 'failed';
+    };
     try {
       const result = run();
-      if (isThenable(result)) {
-        return Promise.resolve(result).then(undefined, (error: unknown) =>
-          this.guard.report(operation, error),
-        );
-      }
+      return isThenable(result) ? Promise.resolve(result).then(done, failed) : done(result);
     } catch (error) {
-      this.guard.report(operation, error);
+      return failed(error);
     }
   }
 }

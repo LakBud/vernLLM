@@ -1,5 +1,5 @@
 import { LLMError, VernLLM } from 'vern-llm';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware, type UsageBudget } from '../../src/index.js';
 import { createMockClient, daysAgo, textResponse } from '../helpers.js';
@@ -186,5 +186,104 @@ describe('budgets', () => {
 
     await llm.call(params);
     await expect(llm.call(params)).rejects.toThrow('Budget exceeded: team=search per hour');
+  });
+});
+
+describe('reserve()', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+  const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+  const acme = { tenantId: 'acme' };
+
+  it('shares one budget with the VernLLM calls of the same instance', async () => {
+    const { llm, calls, usage } = setup([{ key: 'tenantId', limitTokens: 120, per: 'day' }]);
+
+    await usage.settle(await usage.reserve({ targets, context: acme }), report);
+    const error = await llm.call(as('acme')).catch((e: unknown) => e);
+
+    expect(error).toMatchObject({ type: 'quota_exceeded', code: 'budget_exceeded' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('throws budget_exceeded like a call, and tells onEvent which budget', async () => {
+    const { llm, usage } = setup([{ key: 'tenantId', limitTokens: 120, per: 'day' }]);
+    await llm.call(as('acme'));
+    const onEvent = vi.fn();
+
+    const error = await usage
+      .reserve({ targets, context: acme, estimate: { tokens: 50 }, onEvent })
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(LLMError);
+    expect(error).toMatchObject({ message: 'Budget exceeded: tenantId=acme per day' });
+    expect(onEvent).toHaveBeenCalledWith(
+      'usage.budget_exceeded',
+      expect.objectContaining({ scope: 'tenantId=acme per day', blocked: true }),
+    );
+  });
+
+  it('counts a hold while it is open, and frees it on release', async () => {
+    const { usage } = setup([{ key: 'tenantId', limitTokens: 100, per: 'day' }]);
+    const first = await usage.reserve({ targets, context: acme, estimate: { tokens: 80 } });
+
+    await expect(
+      usage.reserve({ targets, context: acme, estimate: { tokens: 80 } }),
+    ).rejects.toMatchObject({ code: 'budget_exceeded' });
+    await usage.release(first);
+
+    await expect(
+      usage.reserve({ targets, context: acme, estimate: { tokens: 80 } }),
+    ).resolves.toEqual({ scopes: ['tenantId=acme per day'] });
+  });
+
+  it('holds the smallest amount without a request or an estimate, so a used up budget blocks', async () => {
+    const { usage } = setup([{ key: 'tenantId', limitTokens: 100, per: 'day' }]);
+
+    const hold = await usage.reserve({ targets, context: acme });
+    await usage.settle(hold, { ...report, promptTokens: 60, completionTokens: 40 });
+
+    await expect(usage.reserve({ targets, context: acme })).rejects.toMatchObject({
+      code: 'budget_exceeded',
+    });
+  });
+
+  it('holds nothing, and blocks nothing, for a call no budget applies to', async () => {
+    const { usage } = setup([{ key: 'tenantId', limitTokens: 1, per: 'day' }]);
+
+    await expect(usage.reserve({ targets, estimate: { tokens: 50 } })).resolves.toEqual({
+      scopes: [],
+    });
+  });
+
+  it.each([
+    ['the input', null, 'the input must be'],
+    ['targets', { targets: [] }, 'targets must be a non empty array'],
+    ['a target', { targets: [{ name: 'primary', model: '' }] }, 'targets must be entries'],
+    ['context', { targets, context: 'acme' }, 'context must be'],
+    [
+      'context value',
+      { targets, context: { tenantId: () => 'acme' } },
+      'context must be a plain JSON object',
+    ],
+    ['request', { targets, request: { messages: [] } }, 'request must be'],
+    ['estimate', { targets, estimate: 5 }, 'estimate must be'],
+    ['estimate.usd', { targets, estimate: { usd: -1 } }, 'estimate.usd must be'],
+    ['estimate.tokens', { targets, estimate: { tokens: Infinity } }, 'estimate.tokens must be'],
+    ['estimate.tokens size', { targets, estimate: { tokens: 2 ** 60 } }, 'estimate.tokens must be'],
+    [
+      'request.max_tokens',
+      { targets, request: { messages: [], max_tokens: 2.5 } },
+      'request must be',
+    ],
+    ['onEvent', { targets, onEvent: 'log' }, 'onEvent must be'],
+  ])('rejects an invalid %s before holding anything', async (_name, input, message) => {
+    const { usage } = setup([{ key: 'tenantId', limitTokens: 100, per: 'day' }]);
+
+    await expect(usage.reserve(input as never)).rejects.toThrow(`usage: ${message}`);
   });
 });

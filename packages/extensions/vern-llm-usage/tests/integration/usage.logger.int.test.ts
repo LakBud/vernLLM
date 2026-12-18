@@ -1,15 +1,20 @@
 import { VernLLM, type LLMClient } from 'vern-llm';
 import { loggerMiddleware, memorySink, type CallLogRecord } from 'vern-llm-logger';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { usageLogFields, usageMiddleware } from '../../src/index.js';
+import {
+  memoryUsageStore,
+  usageLogFields,
+  usageMiddleware,
+  type UsageStore,
+} from '../../src/index.js';
 import { createMockClient, createMockStreamingClient, daysAgo, textResponse } from '../helpers.js';
 
 const prices = { 'gpt-6-sol': { input: 2, output: 10 } };
 const spent = { prompt_tokens: 60, completion_tokens: 40, total_tokens: 100 };
 const call = { userContent: 'hi', jsonMode: false as const, context: { tenantId: 'acme' } };
 
-function setup(client: LLMClient, warnAt?: number) {
+function setup(client: LLMClient, warnAt?: number, store?: UsageStore) {
   const sink = memorySink();
   const llm = new VernLLM({
     client,
@@ -26,6 +31,7 @@ function setup(client: LLMClient, warnAt?: number) {
         attribute: ['tenantId'],
         budgets: [{ key: 'tenantId', limitTokens: 200, per: 'day' }],
         warnAt,
+        store,
         logger: 'silent',
       }),
     ],
@@ -85,6 +91,30 @@ describe('with the logger', () => {
     });
   });
 
+  it('carries the budget warning in the record with an async store too', async () => {
+    const memory = memoryUsageStore();
+    // Every method answers on a later turn of the event loop, as a networked store does.
+    const later = <T>(answer: () => T) =>
+      new Promise<Awaited<T>>((resolve) => setTimeout(() => resolve(answer() as Awaited<T>), 5));
+    const networked: UsageStore = {
+      reserve: (...args) => later(() => memory.reserve(...args)),
+      commit: (...args) => later(() => memory.commit(...args)),
+      release: (...args) => later(() => memory.release(...args)),
+      read: (...args) => later(() => memory.read(...args)),
+    };
+    const { llm, records } = setup(
+      createMockClient([textResponse('ok', spent)]).client,
+      0.5,
+      networked,
+    );
+
+    await llm.call(call);
+
+    expect(records()[0]!.custom).toMatchObject({
+      'usage.budget_warning': [expect.objectContaining({ threshold: 0.5 })],
+    });
+  });
+
   it('carries the budget warning of a stream in its record too', async () => {
     const { llm, records } = setup(
       createMockStreamingClient([
@@ -121,5 +151,46 @@ describe('with the logger', () => {
       },
     });
     expect(mock.calls).toHaveLength(2);
+  });
+});
+
+describe('with the logger, outside VernLLM', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('returns from settle the fields a VernLLM call puts in its record', async () => {
+    const mock = createMockClient([textResponse('ok', spent)]);
+    const viaCall = setup(mock.client);
+    await viaCall.llm.call(call);
+    const sink = memorySink();
+    const logger = loggerMiddleware({ sink, logger: 'silent' });
+    const usage = usageMiddleware({
+      prices,
+      pricesAsOf: daysAgo(1),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens: 200, per: 'day' }],
+      logger: 'silent',
+    });
+
+    const hold = await usage.reserve({
+      targets: [{ name: 'primary', model: 'gpt-6-sol' }],
+      context: call.context,
+      // The same request, so the hold, and the budget share it sets, match the call's.
+      request: mock.calls[0] as never,
+    });
+    const { fields } = await usage.settle(hold, {
+      model: 'gpt-6-sol',
+      promptTokens: 60,
+      completionTokens: 40,
+    });
+    logger.record({ provider: 'primary', model: 'gpt-6-sol', durationMs: 5, fields });
+
+    expect((sink.entries[0]!.entry as CallLogRecord).fields).toEqual(viaCall.records()[0]!.fields);
   });
 });

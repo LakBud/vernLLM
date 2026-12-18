@@ -120,7 +120,7 @@ export function spyStore(overrides: Partial<UsageStore> = {}) {
     commit: async (id, actual) => {
       log.push('commit');
       open.delete(id);
-      await inner.commit(id, actual);
+      return inner.commit(id, actual);
     },
     release: async (id) => {
       log.push('release');

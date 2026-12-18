@@ -34,4 +34,25 @@ guards.budget.dispose();
   Redis must never delay a call.
 - **Import only what you use.** Each adapter has its own subpath, such as `vern-llm-redis/rateLimit`.
 
+## Fleet budgets
+
+`redisUsageStore` shares usage budgets the same way. Every process on one key prefix holds and
+spends against one budget, whether it calls through VernLLM or uses
+[`reserve()` and `settle()`](/docs/standalone/usage) around its own SDK:
+
+```ts title="standalone-redis-usage.ts"
+import { redisUsageStore } from 'vern-llm-redis';
+import { usageMiddleware } from 'vern-llm-usage';
+
+const usage = usageMiddleware({
+  prices,
+  pricesAsOf: '2026-12-01',
+  attribute: ['tenantId'],
+  budgets: [{ key: 'tenantId', limitUsd: 50, per: 'day' }],
+  store: redisUsageStore(client),
+});
+```
+
+`totals()` stays per process. Only the budgets are shared.
+
 See [Redis](/docs/integrations/redis) for options and key prefixes.

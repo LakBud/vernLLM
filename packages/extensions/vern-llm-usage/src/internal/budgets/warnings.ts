@@ -2,8 +2,8 @@ import { isThenable, type MaybePromise } from '../maybePromise.utils.js';
 import { toPublicAmount } from '../pricing/charge.utils.js';
 
 import type { Amount, Scope, UsageStore } from '../../types/index.js';
+import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
-import type { PreDispatchContext } from 'vern-llm';
 
 /** Most scopes remembered as warned. */
 const DEFAULT_MAX_REMEMBERED = 10_000;
@@ -39,7 +39,7 @@ export class BudgetWarnings {
   }
 
   /** Checks each scope in turn. */
-  check(scopes: readonly Scope[], ctx: PreDispatchContext): MaybePromise<void> {
+  check(scopes: readonly Scope[], ctx: Pick<CallInfo, 'emit'>): MaybePromise<void> {
     const step = (from: number): MaybePromise<void> => {
       for (let i = from; i < scopes.length; i++) {
         const scope = scopes[i]!;
@@ -73,7 +73,7 @@ export class BudgetWarnings {
   private evaluate(
     scope: Scope,
     { spent, reserved }: { spent: Amount; reserved: Amount },
-    ctx: PreDispatchContext,
+    ctx: Pick<CallInfo, 'emit'>,
   ): void {
     try {
       const unit = scope.unit === 'usd' ? 'nanoUsd' : 'tokens';

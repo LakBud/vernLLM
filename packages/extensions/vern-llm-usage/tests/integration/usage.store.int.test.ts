@@ -1,5 +1,5 @@
 import { LLMError, VernLLM } from 'vern-llm';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware, type UsageStore } from '../../src/index.js';
 import {
@@ -158,5 +158,212 @@ describe('store failures', () => {
 
     await expect(llm.call(call)).resolves.toBe('ok');
     expect(spy.open()).toBe(0);
+  });
+});
+
+it('reports a VernLLM call whose spend the store could not add, without failing the call', async () => {
+  const spy = spyStore();
+  const { llm, errors } = setup({ ...spy.store, commit: () => false });
+
+  await expect(llm.call(call)).resolves.toBeDefined();
+
+  expect(errors()).toEqual(['[VernLLM] usage: commit failed']);
+});
+
+describe('store failures outside VernLLM', () => {
+  // One fixed day, so a daily budget's reserve and settle can never straddle midnight.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-20T12:00:00Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+  const standalone = (store: UsageStore, onStoreError?: 'allow' | 'deny') => {
+    const { logger, errors } = captureLogger();
+    const usage = usageMiddleware({
+      prices,
+      pricesAsOf: daysAgo(1),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens: 1_000, per: 'day' }],
+      store,
+      onStoreError,
+      logger,
+    });
+    return { usage, errors };
+  };
+
+  it('lets the call go unmetered under allow, and still counts it in the totals', async () => {
+    const { usage, errors } = standalone(failing('reserve'));
+
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    await usage.settle(hold, { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 });
+
+    expect(hold.scopes).toEqual([]);
+    expect(usage.totals({ tenantId: 'acme' }).calls).toBe(1);
+    expect(errors()).toEqual(['[VernLLM] usage: reserve failed']);
+  });
+
+  it('rejects like an exceeded budget, with the cause, under deny', async () => {
+    const { usage } = standalone(failing('reserve'), 'deny');
+
+    const error = await usage
+      .reserve({ targets, context: { tenantId: 'acme' } })
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(LLMError);
+    expect(error).toMatchObject({ code: 'budget_exceeded', cause: new Error('reserve is down') });
+  });
+
+  it('never throws from settle or release when the store does, and says it did not store', async () => {
+    const commit = standalone(failing('commit'));
+    const release = standalone(failing('release'));
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+
+    await expect(
+      commit.usage.settle(
+        await commit.usage.reserve({ targets, context: { tenantId: 'acme' } }),
+        report,
+      ),
+    ).resolves.toEqual({
+      fields: expect.objectContaining({ estimatedCostUsd: 0.00052 }),
+      stored: false,
+    });
+    await expect(
+      release.usage.release(
+        await release.usage.reserve({ targets, context: { tenantId: 'acme' } }),
+      ),
+    ).resolves.toEqual({ fields: expect.objectContaining({ estimatedCostUsd: 0 }), stored: false });
+    expect(commit.errors()).toEqual(['[VernLLM] usage: commit failed']);
+    expect(release.errors()).toEqual(['[VernLLM] usage: release failed']);
+  });
+
+  it('reports a store that no longer had the hold, and does not retry what cannot apply', async () => {
+    const spy = spyStore();
+    let commits = 0;
+    // Says the hold is gone, as a store does once an expired hold was forgotten.
+    const forgetful: UsageStore = {
+      ...spy.store,
+      commit: () => {
+        commits++;
+        return false;
+      },
+    };
+    const { usage, errors } = standalone(forgetful);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+
+    expect(await usage.settle(hold, report)).toMatchObject({ stored: false });
+    expect(await usage.settle(hold)).toEqual({ fields: {}, stored: false });
+
+    expect(commits).toBe(1);
+    expect(errors()).toEqual(['[VernLLM] usage: commit failed']);
+  });
+
+  /** A store whose commit answers on a later turn of the event loop, failing its first `down`. */
+  // Fails the first `down` commits before they reach the store, then loses the reply of `lost` more.
+  const networked = (down: number, lost = 0) => {
+    const spy = spyStore();
+    const commits: unknown[] = [];
+    const store: UsageStore = {
+      ...spy.store,
+      commit: (id, amount) =>
+        new Promise((resolve, reject) =>
+          setTimeout(() => {
+            commits.push(amount);
+            if (down-- > 0) return reject(new Error('commit is down'));
+            const applied = spy.store.commit(id, amount);
+            if (lost-- > 0) reject(new Error('reply lost'));
+            else resolve(applied);
+          }, 5),
+        ),
+    };
+    return { spy, store, commits };
+  };
+  const spentOf = async (spy: ReturnType<typeof spyStore>) =>
+    (await spy.store.read(spy.reserved()[0]!.scopes[0]!)).spent;
+
+  it('shares one retry between overlapping calls, so the spend is stored once and stays stored', async () => {
+    const { spy, store, commits } = networked(1);
+    const { usage } = standalone(store);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+    expect(await usage.settle(hold, report)).toMatchObject({ stored: false });
+
+    const retried = await Promise.all([usage.settle(hold), usage.release(hold)]);
+
+    expect(retried).toEqual([
+      { fields: {}, stored: true },
+      { fields: {}, stored: true },
+    ]);
+    expect(await usage.settle(hold)).toEqual({ fields: {}, stored: true });
+    expect(commits).toHaveLength(2);
+    expect(await spentOf(spy)).toEqual({ nanoUsd: 520_000, tokens: 100 });
+  });
+
+  it('confirms a retry whose first write landed but lost its reply, with the default store', async () => {
+    const { spy, store, commits } = networked(0, 1);
+    const { usage } = standalone(store);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+    expect(await usage.settle(hold, report)).toMatchObject({ stored: false });
+
+    expect(await usage.settle(hold)).toEqual({ fields: {}, stored: true });
+
+    expect(commits).toHaveLength(2);
+    expect(await spentOf(spy)).toEqual({ nanoUsd: 520_000, tokens: 100 });
+  });
+
+  it('answers a call that overlaps the first write with that write, not a guess', async () => {
+    const { spy, store, commits } = networked(0);
+    const { usage } = standalone(store);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+
+    const [first, second] = await Promise.all([usage.settle(hold, report), usage.settle(hold)]);
+
+    expect(first).toMatchObject({ fields: { estimatedCostUsd: 0.00052 }, stored: true });
+    expect(second).toEqual({ fields: {}, stored: true });
+    expect(commits).toHaveLength(1);
+    expect(await spentOf(spy)).toEqual({ nanoUsd: 520_000, tokens: 100 });
+  });
+
+  it('retries only the store write when the hold is ended again, with the first amount', async () => {
+    const spy = spyStore();
+    let down = 2;
+    const commits: unknown[] = [];
+    // Fails its first two commits, then recovers.
+    const flaky: UsageStore = {
+      ...spy.store,
+      commit: (id, amount) => {
+        commits.push(amount);
+        if (down-- > 0) throw new Error('commit is down');
+        return spy.store.commit(id, amount);
+      },
+    };
+    const { usage } = standalone(flaky);
+    const hold = await usage.reserve({ targets, context: { tenantId: 'acme' } });
+    const report = { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 };
+
+    expect(await usage.settle(hold, report)).toMatchObject({ stored: false });
+    // Still down: another retry, and its new arguments are ignored.
+    expect(await usage.settle(hold, { ...report, promptTokens: 9_000 })).toEqual({
+      fields: {},
+      stored: false,
+    });
+    expect(await usage.release(hold)).toEqual({ fields: {}, stored: true });
+    expect(await usage.settle(hold, report)).toEqual({ fields: {}, stored: true });
+
+    expect(commits).toEqual([commits[0], commits[0], commits[0]]);
+    expect((await spy.store.read(spy.reserved()[0]!.scopes[0]!)).spent).toEqual({
+      nanoUsd: 520_000,
+      tokens: 100,
+    });
+    expect(usage.totals({ tenantId: 'acme' })).toMatchObject({
+      calls: 1,
+      estimatedCostUsd: 0.00052,
+    });
   });
 });

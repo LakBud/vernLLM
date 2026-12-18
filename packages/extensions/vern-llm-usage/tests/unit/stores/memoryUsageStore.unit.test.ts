@@ -71,7 +71,7 @@ describe('memoryUsageStore', () => {
     const outcome = store.reserve([s], amount(60), 1000) as { ok: true; id: string };
     expect(store.read(s)).toEqual({ spent: amount(0), reserved: amount(60) });
 
-    store.commit(outcome.id, amount(25));
+    expect(store.commit(outcome.id, amount(25))).toBe(true);
     expect(store.read(s)).toEqual({ spent: amount(25), reserved: amount(0) });
   });
 
@@ -110,9 +110,31 @@ describe('memoryUsageStore', () => {
 
     store.release(id);
     store.release(id);
-    store.commit('nope', amount(5));
+    expect(store.commit('nope', amount(5))).toBe(false);
+    // Released, so a commit after it adds nothing and says so.
+    expect(store.commit(id, amount(5))).toBe(false);
 
     expect(store.read(s)).toEqual({ spent: amount(0), reserved: amount(0) });
+  });
+
+  it('confirms a repeated commit without adding it twice, for its last 10,000 settled holds', () => {
+    const store = memoryUsageStore();
+    const s = scope('a', Number.MAX_SAFE_INTEGER);
+    const hold = () => (store.reserve([s], amount(1), 60_000) as { ok: true; id: string }).id;
+    const first = hold();
+    store.commit(first, amount(1));
+
+    // A retry after a lost reply: the spend landed, so it says so, and adds nothing.
+    expect(store.commit(first, amount(1))).toBe(true);
+    // A late release of a committed hold does not turn it into a release.
+    store.release(first);
+    expect(store.commit(first, amount(1))).toBe(true);
+    expect(store.read(s).spent).toEqual(amount(1));
+
+    for (let i = 0; i < 10_000; i++) store.release(hold());
+    // Forgotten, so memory stays bounded: an unknown id adds nothing.
+    expect(store.commit(first, amount(1))).toBe(false);
+    expect(store.read(s).spent).toEqual(amount(1));
   });
 
   it('still records the spend of a commit that arrives after its hold expired', () => {
@@ -125,11 +147,11 @@ describe('memoryUsageStore', () => {
     expect(store.reserve([s], amount(30), 1000)).toMatchObject({ ok: true });
     // The expired hold stopped holding room, but what the call really spent still counts.
     expect(store.read(s)).toEqual({ spent: amount(0), reserved: amount(30) });
-    store.commit(id, amount(60));
+    expect(store.commit(id, amount(60))).toBe(true);
 
     expect(store.read(s).spent).toEqual(amount(60));
-    // Settled once: a repeated commit adds nothing.
-    store.commit(id, amount(60));
+    // Settled once: a repeated commit adds nothing, and confirms the spend landed.
+    expect(store.commit(id, amount(60))).toBe(true);
     expect(store.read(s).spent).toEqual(amount(60));
   });
 
@@ -141,8 +163,23 @@ describe('memoryUsageStore', () => {
 
     vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
     store.read(s);
-    store.commit(id, amount(60));
+    // Says so, so a caller knows the spend never reached the budget.
+    expect(store.commit(id, amount(60))).toBe(false);
 
+    expect(store.read(s).spent).toEqual(amount(0));
+  });
+
+  it('refuses a commit after an expired hold was released', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const store = memoryUsageStore();
+    const s = scope('a', 100, 'tokens', Date.now() + 100_000_000);
+    const { id } = store.reserve([s], amount(60), 1000) as { ok: true; id: string };
+    vi.setSystemTime(Date.now() + 1500);
+    store.read(s);
+
+    store.release(id);
+
+    expect(store.commit(id, amount(60))).toBe(false);
     expect(store.read(s).spent).toEqual(amount(0));
   });
 

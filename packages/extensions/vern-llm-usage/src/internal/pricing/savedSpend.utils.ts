@@ -1,8 +1,9 @@
 import { estimateAnswerTokens, estimateRequestTokens } from '../budgets/requestEstimate.js';
 
+import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
 import type { PriceTable } from './priceTable.js';
-import type { PreDispatchContext, WireCallRequest } from 'vern-llm';
+import type { WireCallRequest } from 'vern-llm';
 
 /**
  * What a hit or join spared: its input and the answer at the primary's price. `undefined` when
@@ -11,7 +12,7 @@ import type { PreDispatchContext, WireCallRequest } from 'vern-llm';
 export type SavedSpend = (
   request: Readonly<WireCallRequest>,
   answer: unknown,
-  ctx: Pick<PreDispatchContext, 'primaryModel' | 'primaryProvider'>,
+  ctx: Pick<CallInfo, 'primaryModel' | 'primaryProvider'>,
 ) => number | undefined;
 
 export function createSavedSpend(table: PriceTable, guard: Guard): SavedSpend {

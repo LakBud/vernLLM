@@ -1,7 +1,8 @@
 import { VernLLM } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
-import { usageMiddleware, type ModelPrices } from '../../src/index.js';
+import { usageMiddleware, type ModelPrices, type UsageReport } from '../../src/index.js';
+import { UNPRICED_MODELS_REMEMBERED } from '../../src/internal/pricing/usagePricer.utils.js';
 import { captureLogger, costProbe, createMockClient, daysAgo, textResponse } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const };
@@ -154,6 +155,21 @@ describe('a model with no price', () => {
     ).toHaveLength(1);
   });
 
+  it('remembers a bounded number of unpriced models, forgetting the oldest first', () => {
+    const { logger, warnings } = captureLogger();
+    const usage = usageMiddleware({ prices, pricesAsOf: daysAgo(1), logger });
+    const price = (model: string) => usage.price({ model, promptTokens: 1, completionTokens: 1 });
+    const warnedFor = (model: string) =>
+      warnings().filter((message) => message.includes(`no price for model "${model}"`)).length;
+
+    for (let i = 0; i <= UNPRICED_MODELS_REMEMBERED; i++) price(`mystery-${i}`);
+    price(`mystery-${UNPRICED_MODELS_REMEMBERED}`);
+    price('mystery-0');
+
+    expect(warnedFor(`mystery-${UNPRICED_MODELS_REMEMBERED}`)).toBe(1);
+    expect(warnedFor('mystery-0')).toBe(2);
+  });
+
   it('is priced by a more specific target key before the model key', async () => {
     const { llm, fields } = setup(
       { prompt_tokens: 1_000, completion_tokens: 0, total_tokens: 1_000 },
@@ -164,6 +180,55 @@ describe('a model with no price', () => {
     await llm.call(call);
 
     expect(fields[0]!.estimatedCostUsd).toBe(0.004);
+  });
+});
+
+describe('settle() pricing', () => {
+  it('prices a report without a provider at its first target, like a VernLLM call', async () => {
+    const tablePrices = {
+      plain: { input: 2, output: 10 },
+      'primary/plain': { input: 4, output: 10 },
+    };
+    const viaCall = setup(
+      { prompt_tokens: 1_000, completion_tokens: 0, total_tokens: 1_000 },
+      'plain',
+      { prices: tablePrices },
+    );
+    await viaCall.llm.call(call);
+    const usage = usageMiddleware({
+      prices: tablePrices,
+      pricesAsOf: daysAgo(1),
+      logger: 'silent',
+    });
+
+    const hold = await usage.reserve({ targets: [{ name: 'primary', model: 'plain' }] });
+    const { fields } = await usage.settle(hold, {
+      model: 'plain',
+      promptTokens: 1_000,
+      completionTokens: 0,
+    });
+
+    expect(fields.estimatedCostUsd).toBe(viaCall.fields[0]!.estimatedCostUsd);
+    expect(fields.estimatedCostUsd).toBe(0.004);
+  });
+  it('reads the provider once, so a getter that changes cannot drop it from the price', async () => {
+    const usage = usageMiddleware({
+      prices: { plain: { input: 2, output: 10 }, 'special/plain': { input: 8, output: 10 } },
+      pricesAsOf: daysAgo(1),
+      logger: 'silent',
+    });
+    let reads = 0;
+    const report = Object.create({
+      get provider() {
+        return reads++ === 0 ? 'special' : undefined;
+      },
+    }) as UsageReport;
+    Object.assign(report, { model: 'plain', promptTokens: 1_000, completionTokens: 0 });
+
+    const hold = await usage.reserve({ targets: [{ name: 'primary', model: 'plain' }] });
+    const { fields } = await usage.settle(hold, report);
+
+    expect(fields.estimatedCostUsd).toBe(0.008);
   });
 });
 
@@ -238,5 +303,79 @@ describe('a call that reports no usage', () => {
     await llm.call(call);
 
     expect(fields).toEqual([{ estimatedCostUsd: 0, wastedUsd: 0 }]);
+  });
+});
+
+describe('price()', () => {
+  const usage = () => usageMiddleware({ prices, pricesAsOf: daysAgo(1), logger: 'silent' });
+  const report = {
+    model: 'gpt-6-sol',
+    promptTokens: 1_000,
+    completionTokens: 200,
+    cacheReadTokens: 400,
+    reasoningTokens: 50,
+  };
+
+  it('is the cost a VernLLM call with the same usage reports', async () => {
+    const { llm, fields } = setup({
+      prompt_tokens: 1_000,
+      completion_tokens: 200,
+      total_tokens: 1_200,
+      prompt_tokens_details: { cached_tokens: 400 },
+      completion_tokens_details: { reasoning_tokens: 50 },
+    });
+    await llm.call(call);
+
+    expect(usage().price(report)).toBe(fields[0]!.estimatedCostUsd);
+  });
+
+  it('takes what the provider billed over the table, and has no figure for an unpriced model', () => {
+    expect(usage().price({ ...report, costUsd: 0.5 })).toBe(0.5);
+    expect(usage().price({ ...report, model: 'nobody' })).toBeUndefined();
+  });
+
+  // The charge counts an unreadable number as zero, so each of these would otherwise be free.
+  it.each([
+    ['the report', null, 'usage must be'],
+    ['model', { ...report, model: '' }, 'usage.model must be'],
+    ['provider', { ...report, provider: 7 }, 'usage.provider must be'],
+    ['promptTokens', { ...report, promptTokens: undefined }, 'usage.promptTokens must be'],
+    ['completionTokens', { ...report, completionTokens: -1 }, 'usage.completionTokens must be'],
+    ['reasoningTokens', { ...report, reasoningTokens: '50' }, 'usage.reasoningTokens must be'],
+    ['cacheReadTokens', { ...report, cacheReadTokens: Infinity }, 'usage.cacheReadTokens must be'],
+    [
+      'cacheWriteTokens',
+      { ...report, cacheWriteTokens: Number.NaN },
+      'usage.cacheWriteTokens must be',
+    ],
+    [
+      'cacheWriteTokensByTtl',
+      { ...report, cacheWriteTokensByTtl: [3] },
+      'usage.cacheWriteTokensByTtl must be',
+    ],
+    [
+      'a TTL count',
+      { ...report, cacheWriteTokensByTtl: { '5m': -2 } },
+      'usage.cacheWriteTokensByTtl must be',
+    ],
+    ['costUsd', { ...report, costUsd: Number.NaN }, 'usage.costUsd must be'],
+    ['fractional count', { ...report, promptTokens: 1.5 }, 'usage.promptTokens must be'],
+    [
+      'count past the safe range',
+      { ...report, promptTokens: 2 ** 53 },
+      'usage.promptTokens must be',
+    ],
+    [
+      'pair past the safe range',
+      { ...report, promptTokens: Number.MAX_SAFE_INTEGER, completionTokens: 1 },
+      'usage.promptTokens plus usage.completionTokens must be',
+    ],
+    [
+      'charge past the safe range',
+      { ...report, promptTokens: 10 ** 15 },
+      'usage must be counts small enough',
+    ],
+  ])('throws for an unreadable %s rather than price it as free', (_name, input, message) => {
+    expect(() => usage().price(input as never)).toThrow(`usage: ${message}`);
   });
 });

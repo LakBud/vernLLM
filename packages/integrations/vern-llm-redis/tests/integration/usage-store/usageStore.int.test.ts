@@ -2,10 +2,12 @@ import { LLMError, VernLLM, type LLMClient } from 'vern-llm';
 import { usageMiddleware, type UsageStore } from 'vern-llm-usage';
 import { describe, expect } from 'vitest';
 
+import { SETTLE_SCRIPT } from '../../../src/internal/usage-store/scripts.js';
 import { redisUsageStore, type UsageScope } from '../../../src/usageStore.js';
 import { it } from '../../fixtures.js';
 import { uniquePrefix, waitUntil } from '../../helpers.js';
 
+import type { RedisClient } from '../../../src/types.js';
 import type { Redis } from 'ioredis';
 
 const HOUR = 60 * 60 * 1000;
@@ -87,7 +89,8 @@ describe.concurrent('redisUsageStore, real Redis', () => {
     for (let i = 0; i < 3; i++) {
       const held = await store.reserve([soft], amount(1_000_000_000_000), 60_000);
       expect(held.ok).toBe(true);
-      if (held.ok) await store.commit(held.id, amount(1_000_000_000_000));
+      if (held.ok)
+        await expect(store.commit(held.id, amount(1_000_000_000_000))).resolves.toBe(true);
     }
 
     await expect(store.read(soft)).resolves.toEqual({
@@ -183,12 +186,13 @@ describe.concurrent('redisUsageStore, real Redis', () => {
 
     const held = await store.reserve([s], amount(80), 100);
     await waitUntil(async () => (await store.read(s)).reserved.nanoUsd === 0);
-    if (held.ok) await store.commit(held.id, amount(80));
+    if (!held.ok) throw new Error('expected a hold');
+    await expect(store.commit(held.id, amount(80))).resolves.toBe(true);
 
     await expect(store.read(s)).resolves.toEqual({ spent: amount(80), reserved: amount(0) });
 
-    // A second settle of the same id adds nothing.
-    if (held.ok) await store.commit(held.id, amount(80));
+    // A second settle of the same id adds nothing, and says the spend is in.
+    await expect(store.commit(held.id, amount(80))).resolves.toBe(true);
     await expect(store.read(s)).resolves.toEqual({ spent: amount(80), reserved: amount(0) });
   });
 
@@ -198,19 +202,352 @@ describe.concurrent('redisUsageStore, real Redis', () => {
 
     const held = await store.reserve([s], amount(80), 100);
     await waitUntil(async () => (await store.read(s)).reserved.nanoUsd === 0);
-    if (held.ok) {
-      await store.release(held.id);
-      await store.commit(held.id, amount(80));
-    }
+    if (!held.ok) throw new Error('expected a hold');
+    await store.release(held.id);
+    // Released first, so the spend has nowhere to go, and the commit says so.
+    await expect(store.commit(held.id, amount(80))).resolves.toBe(false);
 
     await expect(store.read(s)).resolves.toEqual({ spent: amount(0), reserved: amount(0) });
   });
 
-  it('ignores a commit or release for an id it never saw', async ({ redis }) => {
+  it('says a commit for an id it never saw added nothing, and ignores its release', async ({
+    redis,
+  }) => {
     const store = redisUsageStore(redis, { keyPrefix: uniquePrefix('us') });
 
-    await expect(store.commit('nope', amount(5))).resolves.toBeUndefined();
+    await expect(store.commit('nope', amount(5))).resolves.toBe(false);
     await expect(store.release('nope')).resolves.toBeUndefined();
+  });
+
+  it('says a commit applied, and adds nothing twice when a lost reply makes it repeat', async ({
+    redis,
+  }) => {
+    const store = redisUsageStore(redis, { keyPrefix: uniquePrefix('us') });
+    const s = scope('a');
+    const held = await store.reserve([s], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(true);
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(true);
+
+    await expect(store.read(s)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('rejects an amount it could not add exactly, before writing anything', async ({ redis }) => {
+    const store = redisUsageStore(redis, { keyPrefix: uniquePrefix('us') });
+    const s = scope('a');
+    const held = await store.reserve([s], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+
+    await expect(store.commit(held.id, amount(1.5))).rejects.toThrow(TypeError);
+    await expect(store.commit(held.id, amount(2 ** 53))).rejects.toThrow(TypeError);
+    await expect(store.reserve([s], amount(-1), 60_000)).rejects.toThrow(TypeError);
+    await expect(store.read(s)).resolves.toEqual({ spent: amount(0), reserved: amount(300) });
+
+    await store.commit(held.id, amount(250));
+    await expect(store.read(s)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('refuses a reserve amount in the script too, before holding anything', async ({ redis }) => {
+    // Swaps in an amount the client side check would have refused, as another caller could send.
+    const raw: RedisClient = {
+      get: (key) => redis.get(key),
+      set: (key, value, mode, ms) => redis.set(key, value, mode, ms),
+      del: (...keys) => redis.del(...keys),
+      eval: (script, keys, ...args) =>
+        redis.eval(script, keys, ...args.map((arg, i) => (i === keys + 3 ? '1.5' : arg))),
+    };
+    const prefix = uniquePrefix('us');
+    const s = scope('a');
+
+    await expect(
+      redisUsageStore(raw, { keyPrefix: prefix }).reserve([s], amount(2), 60_000),
+    ).rejects.toThrow('whole numbers');
+
+    await expect(redisUsageStore(redis, { keyPrefix: prefix }).read(s)).resolves.toEqual({
+      spent: amount(0),
+      reserved: amount(0),
+    });
+  });
+
+  it('refuses a reserve on a scope it could not add to, holding nothing on the others', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b, c] = [scope('a'), scope('b'), scope('c')];
+    // Each reads as a number, but HINCRBY would refuse it after the earlier scopes were written.
+    await redis.hset(`{${prefix}}:s:b`, 'rt', '1.0');
+    await redis.set(`{${prefix}}:s:c`, 'not a hash');
+
+    await expect(store.reserve([a, b], amount(300), 60_000)).rejects.toThrow('not a whole number');
+    await expect(store.reserve([a, c], amount(300), 60_000)).rejects.toThrow('not a usage scope');
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(0) });
+
+    await redis.hset(`{${prefix}}:s:b`, 'rt', '1');
+    const held = await store.reserve([a, b], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(true);
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('refuses a reserve that would pass the safe integer range, before any write', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    // A dollar budget has room, but the tokens it also holds would pass what a number reads exactly.
+    await redis.hset(`{${prefix}}:s:b`, 'rt', String(Number.MAX_SAFE_INTEGER));
+
+    await expect(store.reserve([a, b], amount(300, 5), 60_000)).rejects.toThrow(
+      'safe integer range',
+    );
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(0) });
+  });
+
+  it('frees a hold once even when its settle fails partway, so the sweep never frees it again', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const s = scope('a');
+    const mine = await store.reserve([s], amount(300), 50);
+    const other = await store.reserve([s], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+    // A spend field that is not a number makes the script's HINCRBY fail after the hold is freed.
+    await redis.hset(`{${prefix}}:s:${s.key}`, 'su', 'corrupt');
+
+    await expect(store.commit(mine.id, amount(250))).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Past mine's ttl, and a read runs the sweep first: the other hold is still counted in full.
+    await expect(store.read(s)).resolves.toMatchObject({ reserved: amount(400) });
+  });
+
+  it('refuses a settle it could not finish before any write, then applies it in full once repaired', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const mine = await store.reserve([a, b], amount(300), 60_000);
+    const other = await store.reserve([a], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+    // The second scope is corrupt, so a settle that wrote the first could never finish.
+    await redis.hset(`{${prefix}}:s:b`, 'su', 'corrupt');
+
+    await expect(store.commit(mine.id, amount(250))).rejects.toThrow('not a whole number');
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(700) });
+
+    await redis.hdel(`{${prefix}}:s:b`, 'su');
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(400) });
+    await expect(store.read(b)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('refuses a counter HINCRBY would refuse before any write, so a repaired retry applies once', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const a = scope('a');
+    const mine = await store.reserve([a], amount(300), 60_000);
+    const other = await store.reserve([a], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+    // Reads as a whole number, but HINCRBY refuses it, after the dollar spend would be written.
+    await redis.hset(`{${prefix}}:s:a`, 'st', '1.0');
+
+    await expect(store.commit(mine.id, amount(250))).rejects.toThrow('not a whole number');
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0, 1), reserved: amount(700) });
+
+    await redis.hset(`{${prefix}}:s:a`, 'st', '1');
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250, 1), reserved: amount(400) });
+  });
+
+  it('says a commit did not reach every budget when a live scope was lost, and keeps saying it', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const held = await store.reserve([a, b], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+    // Its window has not ended, so the key should still be there: it was lost, as on an eviction.
+    await redis.del(`{${prefix}}:s:b`);
+
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+    await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('settles without the TYPE command, for a user whose commands are restricted', async ({
+    redis,
+    newConnection,
+  }) => {
+    const user = `noType${Date.now()}`;
+    await redis.call('ACL', 'SETUSER', user, 'on', 'nopass', '~*', '&*', '+@all', '-type');
+    const restricted = newConnection();
+    try {
+      await restricted.call('AUTH', user, 'any');
+      const store = redisUsageStore(restricted, { keyPrefix: uniquePrefix('us') });
+      const s = scope('a');
+      const held = await store.reserve([s], amount(300), 60_000);
+      if (!held.ok) throw new Error('expected a hold');
+
+      await expect(store.commit(held.id, amount(250))).resolves.toBe(true);
+      await expect(store.read(s)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    } finally {
+      // Deleting a user disconnects its clients, which would race the fixture's own quit.
+      await restricted.call('AUTH', 'default', 'any');
+      await redis.call('ACL', 'DELUSER', user);
+    }
+  });
+
+  it('refuses to settle, before any write, for a user denied DEL', async ({
+    redis,
+    newConnection,
+  }) => {
+    const user = `noDel${Date.now()}`;
+    await redis.call('ACL', 'SETUSER', user, 'on', 'nopass', '~*', '&*', '+@all', '-del');
+    const restricted = newConnection();
+    try {
+      await restricted.call('AUTH', user, 'any');
+      const prefix = uniquePrefix('us');
+      const store = redisUsageStore(restricted, { keyPrefix: prefix });
+      const s = scope('a');
+      const held = await store.reserve([s], amount(300), 60_000);
+      if (!held.ok) throw new Error('expected a hold');
+
+      await expect(store.commit(held.id, amount(250))).rejects.toThrow(
+        'settling needs the DEL command',
+      );
+      await expect(store.read(s)).resolves.toEqual({ spent: amount(0), reserved: amount(300) });
+
+      // Once DEL is allowed, the same commit applies in full.
+      await expect(
+        redisUsageStore(redis, { keyPrefix: prefix }).commit(held.id, amount(250)),
+      ).resolves.toBe(true);
+      await expect(store.read(s)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    } finally {
+      await restricted.call('AUTH', 'default', 'any');
+      await redis.call('ACL', 'DELUSER', user);
+    }
+  });
+
+  it('still reports a lost scope on a retry after a settle failed past its scope writes', async ({
+    redis,
+    newConnection,
+  }) => {
+    const user = `noZrem${Date.now()}`;
+    // Denied ZREM, which a settle runs after its scope writes, so it fails past them.
+    await redis.call('ACL', 'SETUSER', user, 'on', 'nopass', '~*', '&*', '+@all', '-zrem');
+    const restricted = newConnection();
+    try {
+      await restricted.call('AUTH', user, 'any');
+      const prefix = uniquePrefix('us');
+      const store = redisUsageStore(redis, { keyPrefix: prefix });
+      const [a, b] = [scope('a'), scope('b')];
+      const held = await store.reserve([a, b], amount(300), 60_000);
+      if (!held.ok) throw new Error('expected a hold');
+      await redis.del(`{${prefix}}:s:b`);
+
+      await expect(
+        redisUsageStore(restricted, { keyPrefix: prefix }).commit(held.id, amount(250)),
+      ).rejects.toThrow();
+
+      // Every scope is marked done, so only the kept loss can tell the retry b missed the spend.
+      await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+      await expect(store.commit(held.id, amount(250))).resolves.toBe(false);
+      await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    } finally {
+      await restricted.call('AUTH', 'default', 'any');
+      await redis.call('ACL', 'DELUSER', user);
+    }
+  });
+
+  it('resumes a settle that stopped partway from the scopes it already did', async ({ redis }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const mine = await store.reserve([a, b], amount(300), 60_000);
+    if (!mine.ok) throw new Error('expected a hold');
+    // What a settle had written when it stopped after its first scope.
+    await redis.hset(`{${prefix}}:s:a`, 'ru', 0, 'su', 250);
+    await redis.hset(`{${prefix}}:r:${mine.id}`, 'p', 1);
+
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    await expect(store.read(b)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('frees only the scopes a stopped settle did not reach once the hold expires', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const mine = await store.reserve([a, b], amount(300), 50);
+    const other = await store.reserve([a], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+    // A release that stopped after its first scope.
+    await redis.hset(`{${prefix}}:s:a`, 'ru', 400);
+    await redis.hset(`{${prefix}}:r:${mine.id}`, 'p', 1);
+
+    await waitUntil(async () => (await store.read(b)).reserved.nanoUsd === 0);
+
+    // The first scope was not freed again, so the other call's hold still counts in full.
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(400) });
+  });
+
+  it('keeps only the settled mark, so an older version of the script finds nothing to settle', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const held = await store.reserve([scope('a')], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+
+    await store.commit(held.id, amount(250));
+
+    // An older script reads `n` to find a live hold: without it, it settles nothing.
+    await expect(redis.hgetall(`{${prefix}}:r:${held.id}`)).resolves.toEqual({ d: '1' });
+  });
+
+  it('keeps every other hold intact when the settle script refuses an amount', async ({
+    redis,
+  }) => {
+    // Swaps in an amount the client side check would have refused, as another caller could send.
+    const raw: RedisClient = {
+      get: (key) => redis.get(key),
+      set: (key, value, mode, ms) => redis.set(key, value, mode, ms),
+      del: (...keys) => redis.del(...keys),
+      eval: (script, keys, ...args) =>
+        script === SETTLE_SCRIPT && args[keys + 2] === '1'
+          ? redis.eval(script, keys, ...args.slice(0, -1), '1.5')
+          : redis.eval(script, keys, ...args),
+    };
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const s = scope('a');
+    const mine = await store.reserve([s], amount(300), 60_000);
+    const other = await store.reserve([s], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+
+    await expect(
+      redisUsageStore(raw, { keyPrefix: prefix }).commit(mine.id, amount(2)),
+    ).rejects.toThrow('whole numbers');
+    await expect(store.read(s)).resolves.toEqual({ spent: amount(0), reserved: amount(700) });
+
+    // Freed once, so the other call's hold is still counted in full.
+    await store.release(mine.id);
+    await expect(store.read(s)).resolves.toEqual({ spent: amount(0), reserved: amount(400) });
   });
 
   it('lets a scope expire after its window, with a day of grace', async ({ redis }) => {
@@ -285,5 +622,67 @@ describe.concurrent('redisUsageStore, real Redis', () => {
     await expect(b.call(call)).rejects.toSatisfy(
       (error) => error instanceof LLMError && error.code === 'budget_exceeded',
     );
+  });
+
+  // The same budget for a process that calls a provider SDK directly, with no VernLLM.
+  const standaloneUsage = (connection: Redis, prefix: string, limitTokens: number) =>
+    usageMiddleware({
+      prices: { 'gpt-6-sol': { input: 2, output: 10 } },
+      pricesAsOf: new Date().toISOString().slice(0, 10),
+      attribute: ['tenantId'],
+      budgets: [{ key: 'tenantId', limitTokens, per: 'day' }],
+      store: redisUsageStore(connection, { keyPrefix: prefix }),
+      logger: 'silent',
+    });
+  const targets = [{ name: 'primary', model: 'gpt-6-sol' }];
+
+  it('shares one budget between a process without VernLLM and one with it', async ({
+    redis,
+    newConnection,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const tenant = `acme-${prefix}`;
+    const outside = standaloneUsage(redis, prefix, 120);
+    const llm = new VernLLM({
+      client: {
+        chat: {
+          completions: {
+            create: async () => ({ choices: [{ message: { content: 'ok' } }], model: 'gpt-6-sol' }),
+          },
+        },
+      },
+      model: 'gpt-6-sol',
+      maxRetries: 0,
+      logger: 'silent',
+      defaultMaxTokens: 50,
+      middleware: [standaloneUsage(newConnection(), prefix, 120)],
+    });
+
+    const hold = await outside.reserve({ targets, context: { tenantId: tenant } });
+    await outside.settle(hold, { model: 'gpt-6-sol', promptTokens: 60, completionTokens: 40 });
+
+    await expect(
+      llm.call({ userContent: 'hi', jsonMode: false, context: { tenantId: tenant } }),
+    ).rejects.toSatisfy((error) => error instanceof LLMError && error.code === 'budget_exceeded');
+  });
+
+  it('lets exactly as many holds through as fit, across two processes without VernLLM', async ({
+    redis,
+    newConnection,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const context = { tenantId: `acme-${prefix}` };
+    const processes = [
+      standaloneUsage(redis, prefix, 100),
+      standaloneUsage(newConnection(), prefix, 100),
+    ];
+
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 10 }, (_, i) =>
+        processes[i % 2]!.reserve({ targets, context, estimate: { tokens: 30 } }),
+      ),
+    );
+
+    expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(3);
   });
 });

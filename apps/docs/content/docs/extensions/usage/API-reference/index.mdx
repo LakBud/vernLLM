@@ -3,22 +3,23 @@ title: API Reference Overview
 description: The public exports of vern-llm-usage, and where each option and result is documented
 ---
 
-| Export                                          | Kind     | What it is                                                                                                                  |
-| ----------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `usageMiddleware`                               | Function | Takes `UsageMiddlewareOptions` and returns one middleware with `totals`, `remaining` and `costFor`.                         |
-| `usageMiddlewareRef`                            | Constant | The `MiddlewareRef` of that entry, so a second one in the same `VernLLM` is rejected.                                       |
-| `usageLogFields`                                | Function | Cost fields for `vern-llm-logger`'s `enrich`, see [Logger and Events](/docs/extensions/usage/features/logging).             |
-| `usageBudgetShare`                              | Function | How full a call's budgets are, see [Logger and Events](/docs/extensions/usage/features/logging#how-full-a-budget-is).       |
-| `memoryUsageStore`                              | Function | The in process `UsageStore`, see [Stores](/docs/extensions/usage/features/stores).                                          |
-| `UsageMiddlewareOptions`                        | Type     | Every option, see [Configuration](/docs/extensions/usage/API-reference/configuration).                                      |
-| `UsageMiddleware`                               | Type     | The middleware plus its reads.                                                                                              |
-| `UsageTotals`, `BudgetStatus`, `UsageLogFields` | Type     | Shapes returned by `totals`, `remaining` and `usageLogFields`, see [Results](/docs/extensions/usage/API-reference/results). |
-| `TotalsOptions`, `AttributionFilter`            | Type     | The arguments of `totals` and `remaining`.                                                                                  |
-| `CostFor`                                       | Type     | The shape of `costFor`, for a router that takes any pricing function.                                                       |
-| `ModelPrice`, `ModelPrices`, `CostSource`       | Type     | The price table, and where a charge's price came from.                                                                      |
-| `UsageBudget`, `BudgetWindow`                   | Type     | One budget, and the `'hour' \| 'day' \| 'month'` window it resets on.                                                       |
-| `UsageStore`, `Scope`, `Amount`                 | Type     | The store contract, see [Stores](/docs/extensions/usage/features/stores).                                                   |
-| `MemoryUsageStoreOptions`, `LoggerOption`       | Type     | The options of `memoryUsageStore`, and the `logger` option of `usageMiddleware`.                                            |
+| Export                                                        | Kind     | What it is                                                                                                                  |
+| ------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `usageMiddleware`                                             | Function | Takes `UsageMiddlewareOptions` and returns one middleware with `totals`, `remaining` and `costFor`.                         |
+| `usageMiddlewareRef`                                          | Constant | The `MiddlewareRef` of that entry, so a second one in the same `VernLLM` is rejected.                                       |
+| `usageLogFields`                                              | Function | Cost fields for `vern-llm-logger`'s `enrich`, see [Logger and Events](/docs/extensions/usage/features/logging).             |
+| `usageBudgetShare`                                            | Function | How full a call's budgets are, see [Logger and Events](/docs/extensions/usage/features/logging#how-full-a-budget-is).       |
+| `memoryUsageStore`                                            | Function | The in process `UsageStore`, see [Stores](/docs/extensions/usage/features/stores).                                          |
+| `UsageMiddlewareOptions`                                      | Type     | Every option, see [Configuration](/docs/extensions/usage/API-reference/configuration).                                      |
+| `UsageMiddleware`                                             | Type     | The middleware plus its reads.                                                                                              |
+| `UsageTotals`, `BudgetStatus`, `UsageLogFields`               | Type     | Shapes returned by `totals`, `remaining` and `usageLogFields`, see [Results](/docs/extensions/usage/API-reference/results). |
+| `TotalsOptions`, `AttributionFilter`                          | Type     | The arguments of `totals` and `remaining`.                                                                                  |
+| `CostFor`                                                     | Type     | The shape of `costFor`, for a router that takes any pricing function.                                                       |
+| `ModelPrice`, `ModelPrices`, `CostSource`                     | Type     | The price table, and where a charge's price came from.                                                                      |
+| `UsageBudget`, `BudgetWindow`                                 | Type     | One budget, and the `'hour' \| 'day' \| 'month'` window it resets on.                                                       |
+| `UsageStore`, `Scope`, `Amount`                               | Type     | The store contract, see [Stores](/docs/extensions/usage/features/stores).                                                   |
+| `MemoryUsageStoreOptions`, `LoggerOption`                     | Type     | The options of `memoryUsageStore`, and the `logger` option of `usageMiddleware`.                                            |
+| `ReserveInput`, `UsageHold`, `UsageReport`, `UsageSettlement` | Type     | What `reserve`, `settle` and `price` take and return, see [Calls outside VernLLM](#calls-outside-vernllm).                  |
 
 ## Reads on the middleware
 
@@ -31,3 +32,48 @@ description: The public exports of vern-llm-usage, and where each option and res
 `costFor` is the estimate a budget would hold for that target. It never throws. It is also exported
 as the `CostFor` type, `(target, request) => number | undefined`, so a router can take any function
 of that shape, `usage.costFor` included, without importing this package at runtime.
+
+## Calls outside VernLLM
+
+These meter a call made with any SDK against the same budgets, store and totals as a VernLLM call.
+
+| Method                 | Returns                                                                                                                 |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `price(usage)`         | USD for one `UsageReport`, or `undefined` for an unpriced model. Throws a `TypeError` for an unreadable report          |
+| `reserve(input)`       | `Promise<UsageHold>`. Rejects with `budget_exceeded` like a call, or a `TypeError` for invalid input                    |
+| `settle(hold, usage?)` | `Promise<UsageSettlement>`. Replaces the hold with the spend, or keeps it as spent without `usage`, and counts the call |
+| `release(hold)`        | `Promise<UsageSettlement>`. Frees the hold with no spend, and still counts the call                                     |
+
+`settle` and `release` never throw. A `UsageSettlement` is `{ fields, stored }`: `fields` are the
+cost fields for a log record, returned only by the call that ends the hold, and `stored` is `false`
+when the store did not confirm the write, so the budget may not have the spend. Only the first of
+them for a hold has any effect, except that after `stored: false`, either one retries just that write, with its first amount. A report
+`settle` cannot read is reported through `logger` and keeps the held estimate as spend. A hold
+never settled is freed by the store after 10 minutes. `reserve` copies and freezes `context`, so
+the call is attributed to the context it was reserved with.
+
+### ReserveInput
+
+| Field      | Type                                      | What it does                                                                        |
+| ---------- | ----------------------------------------- | ----------------------------------------------------------------------------------- |
+| `targets`  | `{ name: string; model: string }[]`       | Required, primary first. The hold is priced at the dearest, like a call's fallbacks |
+| `context`  | `CallContext`                             | Decides which budgets apply and how the totals attribute the call                   |
+| `request`  | `WireCallRequest`                         | Sizes the hold like a VernLLM call's, from `messages` and `max_tokens`              |
+| `estimate` | `{ usd?: number; tokens?: number }`       | Replaces the estimate from `request`. A field left out holds nothing                |
+| `onEvent`  | `(name: string, data: JsonValue) => void` | Receives `usage.budget_exceeded` and `usage.budget_warning`                         |
+
+With neither `request` nor `estimate`, the hold is the smallest amount, so a budget used up to its
+limit still blocks.
+
+### UsageReport
+
+| Field                                                    | Type                               | What it does                                                                     |
+| -------------------------------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------- |
+| `model`                                                  | `string`                           | Required. Looked up in the price table                                           |
+| `provider`                                               | `string`                           | Default the hold's first target                                                  |
+| `promptTokens`, `completionTokens`                       | `number`                           | Required. Whole numbers in the safe integer range                                |
+| `reasoningTokens`, `cacheReadTokens`, `cacheWriteTokens` | `number`                           | Priced at their own rates, as for a call. Whole numbers                          |
+| `cacheWriteTokensByTtl`                                  | `Readonly<Record<string, number>>` | Cache writes split by TTL, such as `{ '5m': 10 }`, each priced at its TTL's rate |
+| `costUsd`                                                | `number`                           | What the provider billed. Wins over the table                                    |
+
+A vern-llm `TokenUsage` fits as it is.
