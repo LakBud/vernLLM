@@ -122,10 +122,16 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
     const write = (): MaybePromise<StoreOutcome> => {
       const written =
         reported || unknownSpend ? gate.settle(reservation, spent) : gate.release(reservation);
-      const after = (result: StoreWrite): StoreOutcome => {
-        warnings.check(reservation.scopes, ctx);
-        if (result === 'stored') return STORED;
-        return result === 'failed' ? { stored: false, retry: write } : MISSING;
+      // Ends after the warning check, so its events land before an outer logger's record.
+      const after = (result: StoreWrite): MaybePromise<StoreOutcome> => {
+        const outcome: StoreOutcome =
+          result === 'stored'
+            ? STORED
+            : result === 'failed'
+              ? { stored: false, retry: write }
+              : MISSING;
+        const warned = warnings.check(reservation.scopes, ctx);
+        return isThenable(warned) ? Promise.resolve(warned).then(() => outcome) : outcome;
       };
       return isThenable(written) ? (written as Promise<StoreWrite>).then(after) : after(written);
     };

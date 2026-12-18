@@ -2,10 +2,12 @@
 'vern-llm-redis': patch
 ---
 
-`redisUsageStore` now settles a hold so the sweep can never free it twice, and says whether a commit reached the budget.
+`redisUsageStore` now settles a hold in full or not at all, and says whether a commit reached the budget.
 
 - **Amounts are checked before any write.** `reserve()` and `commit()` throw a `TypeError` for an amount Redis could not add exactly, such as a fraction or a number past the safe integer range, and both scripts refuse one too.
-- **A failed settle can no longer free a hold twice.** Redis keeps the writes of a script that fails partway. The settle script now takes the hold off the expiry list and marks it settled before it touches any scope, so a later sweep cannot free it again and understate every other hold on its scopes.
+- **A settle checks every scope it will write before any write.** A corrupted scope makes it fail with the hold untouched, so a retry applies it in full once the key is repaired. Before, Redis kept the writes made before the failure, and the sweep could later free the hold again, understating every other hold on its scopes.
+- **A settle that stops partway is resumed.** Each scope is marked done as it is written, and a retry and the sweep both skip done scopes, so each scope frees a hold once.
 - **`commit()` resolves to whether the spend is in.** `true` when it was added, or was already added by an earlier commit whose reply was lost, so a retry adds nothing twice. `false` when the store no longer has the hold, or it was released, so nothing was added.
+- **A settled hold keeps only a settled mark,** so an older version of this package sees nothing left to settle.
 
 Existing code keeps compiling. `vern-llm-usage` reads the new `commit()` result, and reports a `false` through its `logger`.

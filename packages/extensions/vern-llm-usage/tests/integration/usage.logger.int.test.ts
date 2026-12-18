@@ -2,14 +2,19 @@ import { VernLLM, type LLMClient } from 'vern-llm';
 import { loggerMiddleware, memorySink, type CallLogRecord } from 'vern-llm-logger';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { usageLogFields, usageMiddleware } from '../../src/index.js';
+import {
+  memoryUsageStore,
+  usageLogFields,
+  usageMiddleware,
+  type UsageStore,
+} from '../../src/index.js';
 import { createMockClient, createMockStreamingClient, daysAgo, textResponse } from '../helpers.js';
 
 const prices = { 'gpt-6-sol': { input: 2, output: 10 } };
 const spent = { prompt_tokens: 60, completion_tokens: 40, total_tokens: 100 };
 const call = { userContent: 'hi', jsonMode: false as const, context: { tenantId: 'acme' } };
 
-function setup(client: LLMClient, warnAt?: number) {
+function setup(client: LLMClient, warnAt?: number, store?: UsageStore) {
   const sink = memorySink();
   const llm = new VernLLM({
     client,
@@ -26,6 +31,7 @@ function setup(client: LLMClient, warnAt?: number) {
         attribute: ['tenantId'],
         budgets: [{ key: 'tenantId', limitTokens: 200, per: 'day' }],
         warnAt,
+        store,
         logger: 'silent',
       }),
     ],
@@ -82,6 +88,30 @@ describe('with the logger', () => {
           used: 0.5,
         },
       ],
+    });
+  });
+
+  it('carries the budget warning in the record with an async store too', async () => {
+    const memory = memoryUsageStore();
+    // Every method answers on a later turn of the event loop, as a networked store does.
+    const later = <T>(answer: () => T) =>
+      new Promise<Awaited<T>>((resolve) => setTimeout(() => resolve(answer() as Awaited<T>), 5));
+    const networked: UsageStore = {
+      reserve: (...args) => later(() => memory.reserve(...args)),
+      commit: (...args) => later(() => memory.commit(...args)),
+      release: (...args) => later(() => memory.release(...args)),
+      read: (...args) => later(() => memory.read(...args)),
+    };
+    const { llm, records } = setup(
+      createMockClient([textResponse('ok', spent)]).client,
+      0.5,
+      networked,
+    );
+
+    await llm.call(call);
+
+    expect(records()[0]!.custom).toMatchObject({
+      'usage.budget_warning': [expect.objectContaining({ threshold: 0.5 })],
     });
   });
 

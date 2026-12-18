@@ -43,9 +43,12 @@ usageMiddleware({
 - `commit` resolves to whether the spend is in. A repeat of a commit that already landed, such as a
   retry after a lost reply, adds nothing twice and resolves `true`. A hold the store no longer has
   resolves `false`.
-- A settle that fails partway, such as on a corrupted key, never frees its hold twice: the hold
-  leaves the expiry list before any scope is touched. Amounts that are not whole numbers in the
-  safe integer range are refused before any write.
+- A settle writes in full or not at all. It checks its amounts and every scope it will write before
+  any write, so a corrupted key makes it fail with the hold untouched, ready for a retry once the key
+  is repaired. Each scope is also marked done as it is written, and the sweep skips done scopes, so
+  even an unexpected failure frees each scope once and a retry finishes the rest.
+- A settled hold keeps only a settled mark for an hour, so a repeat is answered from it, and an older
+  version of the package sees nothing left to settle.
 - A scope's keys expire a day after its window ends, so a call that settles just after a rollover
   still finds its scope.
 - Keys are `{prefix}:s:<scope>` for a scope's spend and holds, `{prefix}:r:<id>` for one hold, and

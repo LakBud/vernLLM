@@ -260,6 +260,18 @@ describe('totals of calls made outside VernLLM', () => {
     expect(usage.totals({ tenantId: 'beta' }).calls).toBe(0);
   });
 
+  it('takes a context with a shared or cyclic object, freezing each once', async () => {
+    const { usage } = setup();
+    const shared = { region: 'eu' };
+    const context: Record<string, unknown> = { tenantId: 'acme', a: shared, b: shared };
+    context.self = context;
+
+    const hold = await usage.reserve({ targets, context: context as never });
+    await usage.settle(hold, report);
+
+    expect(usage.totals({ tenantId: 'acme' }).calls).toBe(1);
+  });
+
   it('counts a released call with no spend, like a failed call', async () => {
     const { usage } = setup();
 

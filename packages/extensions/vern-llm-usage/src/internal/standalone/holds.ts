@@ -130,10 +130,14 @@ function checkReserve(input: ReserveInput): void {
   if (onEvent !== undefined && typeof onEvent !== 'function') fail('onEvent', 'a function');
 }
 
-/** Freezes `value` and everything in it. Only ever handed a clone of plain JSON. */
-function deepFreeze<T>(value: T): T {
-  if (typeof value === 'object' && value !== null) {
-    Object.values(value).forEach(deepFreeze);
+/**
+ * Freezes `value` and everything in it, each object once. A clone keeps shared references and
+ * cycles, so `seen` stops both from being walked again.
+ */
+function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value === 'object' && value !== null && !seen.has(value)) {
+    seen.add(value);
+    for (const child of Object.values(value)) deepFreeze(child, seen);
     Object.freeze(value);
   }
   return value;
@@ -280,9 +284,10 @@ export function createStandalone(deps: StandaloneDeps) {
     const charged = guard(
       'settle',
       () => {
-        const nanoUsd = chargeOf(usage);
-        const provider = usage.provider ?? entry.call.ctx.primaryProvider;
-        chargeUsage(entry.call.recorder, { ...usage, provider }, () => nanoUsd, false);
+        // The default provider before pricing, so a provider's own price applies to the charge.
+        const report = { ...usage, provider: usage.provider ?? entry.call.ctx.primaryProvider };
+        const nanoUsd = chargeOf(report);
+        chargeUsage(entry.call.recorder, report, () => nanoUsd, false);
         return true;
       },
       false,

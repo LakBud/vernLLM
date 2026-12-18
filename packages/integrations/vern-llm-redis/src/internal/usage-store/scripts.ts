@@ -1,8 +1,8 @@
 /**
  * Time comes from Redis `TIME`. Keys share one `{prefix}` hash tag:
  * - `s:<scope>`: `su`, `st` spent and `ru`, `rt` reserved (nano dollars, tokens).
- * - `r:<id>`: `u`, `t` held, `n` scope count, `s1`..`sn` scope keys, `x` once expired, `d` once
- *   settled (`1` committed, `0` released).
+ * - `r:<id>`: `u`, `t` held, `n` scope count, `s1`..`sn` scope keys, `x` once expired, `p` scopes
+ *   already settled. Once settled it holds only `d` (`1` committed, `0` released).
  * - `exp`: sorted set of hold ids by expiry, swept lazily by the next script.
  *
  * ARGV[1] of every script is `{prefix}:`.
@@ -24,13 +24,16 @@ local function whole(n) return n ~= nil and n >= 0 and n <= 9007199254740991 and
 /** How long an expired hold is kept for a late settle. */
 const LATE_MS = 60 * 60 * 1000;
 
-/** Frees every expired hold, 100 at a time, keeping each marked `x` for `LATE_MS`. Needs `prefix`, `now`, `expKey`. */
+/**
+ * Frees every expired hold, 100 at a time, keeping each marked `x` for `LATE_MS`. Needs `prefix`,
+ * `now`, `expKey`. Skips the scopes a settle already did, so each scope frees a hold once.
+ */
 const SWEEP = `
 local function unhold(rkey)
-  local held = redis.call('HMGET', rkey, 'u', 't', 'n')
+  local held = redis.call('HMGET', rkey, 'u', 't', 'n', 'p')
   if not held[3] then return end
   local u, tk = tonumber(held[1]), tonumber(held[2])
-  for i = 1, tonumber(held[3]) do
+  for i = (tonumber(held[4]) or 0) + 1, tonumber(held[3]) do
     local skey = redis.call('HGET', rkey, 's' .. i)
     if skey and redis.call('EXISTS', skey) == 1 then
       local r = redis.call('HMGET', skey, 'ru', 'rt')
@@ -112,11 +115,12 @@ return reply
  * Returns 1 when it applied, 2 when this same settle already applied, and 0 when it could not
  * apply: a hold the store no longer has, or a commit for a hold that was released.
  *
- * Redis keeps the writes of a script that fails partway, so the amounts are checked before any
- * write, and the hold is taken off the expiry list and marked settled before any scope is
- * touched. A failure after that can lose this call's spend, but the sweep can never find the
- * hold to free it a second time and understate every other hold on its scopes. The settled mark
- * lives as long as an expired hold does, so a retry whose first reply was lost adds nothing twice.
+ * Redis keeps the writes of a script that fails partway, so it fails before any write instead:
+ * the amounts and every scope it will write are checked first, and an error leaves the hold as it
+ * was, still live and still on the expiry list, ready for a retry once the scope is repaired.
+ * Each scope is then marked done in `p` right after its writes, and the sweep skips done scopes,
+ * so even an unexpected failure frees each scope once and a retry finishes the rest. Only when
+ * every scope is done is the hold replaced by the settled mark `d`, which a repeat answers from.
  */
 export const SETTLE_SCRIPT = `${SERVER_NOW}
 local expKey, rkey = KEYS[1], KEYS[2]
@@ -130,22 +134,40 @@ end
 ${SWEEP}
 sweep()
 
-local held = redis.call('HMGET', rkey, 'u', 't', 'n', 'x', 'd')
-if not held[3] then return 0 end
+local held = redis.call('HMGET', rkey, 'u', 't', 'n', 'x', 'd', 'p')
 if held[5] then return (held[5] == '1' or not record) and 2 or 0 end
-local n = tonumber(held[3])
-local skeys = {}
-for i = 1, n do skeys[i] = redis.call('HGET', rkey, 's' .. i) end
-
-redis.call('ZREM', expKey, id)
-redis.call('HSET', rkey, 'd', record and 1 or 0)
-redis.call('PEXPIRE', rkey, ${LATE_MS})
-
+if not held[3] then return 0 end
+local n, done = tonumber(held[3]), tonumber(held[6]) or 0
 local u, tk = tonumber(held[1]), tonumber(held[2])
-for i = 1, n do
+local unholding = not held[4]
+
+local skeys = {}
+for i = done + 1, n do
+  local skey = redis.call('HGET', rkey, 's' .. i)
+  if skey and redis.call('EXISTS', skey) == 1 then skeys[i] = skey end
+end
+
+local function count(v) return v == false or whole(tonumber(v)) end
+for i = done + 1, n do
   local skey = skeys[i]
-  if skey and redis.call('EXISTS', skey) == 1 then
-    if not held[4] then
+  if skey then
+    if redis.call('TYPE', skey)['ok'] ~= 'hash' then
+      return redis.error_reply('usage store: a scope of this hold is not a usage scope')
+    end
+    local v = redis.call('HMGET', skey, 'su', 'st', 'ru', 'rt')
+    if not (count(v[1]) and count(v[2]) and count(v[3]) and count(v[4])) then
+      return redis.error_reply('usage store: a scope of this hold has a value that is not a whole number')
+    end
+    if record and not (whole((tonumber(v[1]) or 0) + nanoUsd) and whole((tonumber(v[2]) or 0) + tokens)) then
+      return redis.error_reply('usage store: a scope of this hold would pass the safe integer range')
+    end
+  end
+end
+
+for i = done + 1, n do
+  local skey = skeys[i]
+  if skey then
+    if unholding then
       local r = redis.call('HMGET', skey, 'ru', 'rt')
       redis.call('HSET', skey, 'ru', math.max(0, (tonumber(r[1]) or 0) - u), 'rt', math.max(0, (tonumber(r[2]) or 0) - tk))
     end
@@ -154,7 +176,13 @@ for i = 1, n do
       redis.call('HINCRBY', skey, 'st', tokens)
     end
   end
+  redis.call('HSET', rkey, 'p', i)
 end
+
+redis.call('ZREM', expKey, id)
+redis.call('DEL', rkey)
+redis.call('HSET', rkey, 'd', record and 1 or 0)
+redis.call('PEXPIRE', rkey, ${LATE_MS})
 return 1
 `;
 

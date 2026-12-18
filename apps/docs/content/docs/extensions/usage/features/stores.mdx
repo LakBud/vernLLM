@@ -99,6 +99,13 @@ granted one may return `used`: each scope's spend plus holds after this hold, in
 | `read`    | Return spent and held for a scope, zeros when it was never used                                              |
 
 `ttlMs` lets a store free a hold that is never settled, such as one from a crashed process. A store
-that throws is handled by `onStoreError`. A `commit` that returns `false` is reported through
-`logger`, since that spend never reached the budget. Returning nothing still means it was added, so
-an older store keeps working.
+that throws is handled by `onStoreError`.
+
+A `commit` or `release` that throws may be retried with the same id, such as by
+[`settle()`](/docs/standalone/usage#when-the-store-fails), so every store must also:
+
+- **Never reuse an id,** not even after it was settled, so a retry can only ever reach its own hold.
+- **Change nothing on a repeat.** A second `commit` or `release` for an id that already landed, such as
+  after a lost reply, adds and frees nothing. A store that cannot tell may return `false`. A `commit` that returns `false` is reported through
+  `logger`, since that spend never reached the budget. Returning nothing still means it was added, so
+  an older store keeps working.

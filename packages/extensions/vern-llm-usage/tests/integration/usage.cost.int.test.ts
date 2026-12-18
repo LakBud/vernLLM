@@ -183,6 +183,36 @@ describe('a model with no price', () => {
   });
 });
 
+describe('settle() pricing', () => {
+  it('prices a report without a provider at its first target, like a VernLLM call', async () => {
+    const tablePrices = {
+      plain: { input: 2, output: 10 },
+      'primary/plain': { input: 4, output: 10 },
+    };
+    const viaCall = setup(
+      { prompt_tokens: 1_000, completion_tokens: 0, total_tokens: 1_000 },
+      'plain',
+      { prices: tablePrices },
+    );
+    await viaCall.llm.call(call);
+    const usage = usageMiddleware({
+      prices: tablePrices,
+      pricesAsOf: daysAgo(1),
+      logger: 'silent',
+    });
+
+    const hold = await usage.reserve({ targets: [{ name: 'primary', model: 'plain' }] });
+    const { fields } = await usage.settle(hold, {
+      model: 'plain',
+      promptTokens: 1_000,
+      completionTokens: 0,
+    });
+
+    expect(fields.estimatedCostUsd).toBe(viaCall.fields[0]!.estimatedCostUsd);
+    expect(fields.estimatedCostUsd).toBe(0.004);
+  });
+});
+
 describe('the price table', () => {
   it('warns once when pricesAsOf is older than maxPriceAgeDays', () => {
     const { logger, warnings } = captureLogger();

@@ -289,6 +289,78 @@ describe.concurrent('redisUsageStore, real Redis', () => {
     await expect(store.read(s)).resolves.toMatchObject({ reserved: amount(400) });
   });
 
+  it('refuses a settle it could not finish before any write, then applies it in full once repaired', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const mine = await store.reserve([a, b], amount(300), 60_000);
+    const other = await store.reserve([a], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+    // The second scope is corrupt, so a settle that wrote the first could never finish.
+    await redis.hset(`{${prefix}}:s:b`, 'su', 'corrupt');
+
+    await expect(store.commit(mine.id, amount(250))).rejects.toThrow('not a whole number');
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(700) });
+
+    await redis.hdel(`{${prefix}}:s:b`, 'su');
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(400) });
+    await expect(store.read(b)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('resumes a settle that stopped partway from the scopes it already did', async ({ redis }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const mine = await store.reserve([a, b], amount(300), 60_000);
+    if (!mine.ok) throw new Error('expected a hold');
+    // What a settle had written when it stopped after its first scope.
+    await redis.hset(`{${prefix}}:s:a`, 'ru', 0, 'su', 250);
+    await redis.hset(`{${prefix}}:r:${mine.id}`, 'p', 1);
+
+    await expect(store.commit(mine.id, amount(250))).resolves.toBe(true);
+
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+    await expect(store.read(b)).resolves.toEqual({ spent: amount(250), reserved: amount(0) });
+  });
+
+  it('frees only the scopes a stopped settle did not reach once the hold expires', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const [a, b] = [scope('a'), scope('b')];
+    const mine = await store.reserve([a, b], amount(300), 50);
+    const other = await store.reserve([a], amount(400), 60_000);
+    if (!mine.ok || !other.ok) throw new Error('expected holds');
+    // A release that stopped after its first scope.
+    await redis.hset(`{${prefix}}:s:a`, 'ru', 400);
+    await redis.hset(`{${prefix}}:r:${mine.id}`, 'p', 1);
+
+    await waitUntil(async () => (await store.read(b)).reserved.nanoUsd === 0);
+
+    // The first scope was not freed again, so the other call's hold still counts in full.
+    await expect(store.read(a)).resolves.toEqual({ spent: amount(0), reserved: amount(400) });
+  });
+
+  it('keeps only the settled mark, so an older version of the script finds nothing to settle', async ({
+    redis,
+  }) => {
+    const prefix = uniquePrefix('us');
+    const store = redisUsageStore(redis, { keyPrefix: prefix });
+    const held = await store.reserve([scope('a')], amount(300), 60_000);
+    if (!held.ok) throw new Error('expected a hold');
+
+    await store.commit(held.id, amount(250));
+
+    // An older script reads `n` to find a live hold: without it, it settles nothing.
+    await expect(redis.hgetall(`{${prefix}}:r:${held.id}`)).resolves.toEqual({ d: '1' });
+  });
+
   it('keeps every other hold intact when the settle script refuses an amount', async ({
     redis,
   }) => {
