@@ -3,11 +3,10 @@ import { scan } from '../scan/scan.js';
 import { applyReplacements } from '../segments/applyReplacements.utils.js';
 import { requestSegments } from '../segments/requestSegments.utils.js';
 import { hasMarkable, spotlight } from '../spotlight/spotlight.js';
-import { tokenFor } from '../tokens/tokens.js';
+import { redactionsOf } from '../tokens/redactions.utils.js';
 import { STATE, redactsFor, type CallState } from './state.js';
 
-import type { GuardMiddleware, Segment } from '../../types/index.js';
-import type { Replacement } from '../segments/types.js';
+import type { GuardMiddleware } from '../../types/index.js';
 import type { Live } from './live.js';
 
 /**
@@ -60,22 +59,14 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
         );
       }
 
-      const replacements: Replacement[] = [];
-      for (const { check, segment, span } of scanned.findings) {
-        if (check.action !== 'redact') continue;
-        if (!redactsFor(check, ctx)) continue;
-
-        const { start, end } = { start: span.start!, end: span.end! };
-        const label = span.label ?? check.label;
-        const token = tokenFor(
-          state.tokens,
-          key,
-          label,
-          (extracted.segments[segment] as Segment).text.slice(start, end),
-          check.restore ? undefined : state.compiled.mask(label),
-        );
-        replacements.push({ segment, start, end, text: token });
-      }
+      const replacements = redactionsOf(
+        scanned.findings,
+        extracted.segments,
+        state.tokens,
+        key,
+        state.compiled.mask,
+        (check) => redactsFor(check, ctx),
+      );
 
       let messages = request.messages;
       if (replacements.length > 0) {

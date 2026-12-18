@@ -1,9 +1,12 @@
 import { evaluate } from '../evaluate/evaluate.js';
 import { redactText } from '../evaluate/redactText.js';
 import { invalid } from '../options/invalid.utils.js';
+import { redact } from '../standalone/redact.utils.js';
+import { restore } from '../standalone/restore.utils.js';
 import { createLive, type Live } from './live.js';
 
 import type { GuardMiddleware, GuardOptions } from '../../types/index.js';
+import type { Sessions } from '../standalone/sessions.utils.js';
 
 export function createEvaluate(getLive: () => Live): GuardMiddleware['evaluate'] {
   return (input) => {
@@ -50,4 +53,13 @@ export function createRedactText(getLive: () => Live): GuardMiddleware['redactTe
       return '[REDACTED]';
     }
   };
+}
+
+export function createRedact(getLive: () => Live, sessions: Sessions): GuardMiddleware['redact'] {
+  // One `Live` for the whole scan, so an update during it does not mix two versions.
+  return (input) => redact(getLive(), sessions, input);
+}
+
+export function createRestore(sessions: Sessions): GuardMiddleware['restore'] {
+  return (text, session, options) => restore(sessions, text, session, options);
 }

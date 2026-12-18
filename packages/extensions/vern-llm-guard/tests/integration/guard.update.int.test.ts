@@ -2,6 +2,7 @@ import { isLLMError } from 'vern-llm';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  guardMiddleware,
   keywords,
   patterns,
   type Check,
@@ -136,5 +137,25 @@ describe('update', () => {
     await llm.call({ ...call, userContent: 'jane@acme.com' });
 
     expect(lastUserText(primary.calls[1]!)).toBe(lastUserText(primary.calls[0]!));
+  });
+});
+
+describe('update outside a call', () => {
+  it('keeps a session restoring after an update, and redact uses the new checks', async () => {
+    const guard = guardMiddleware({
+      version: 'v1',
+      logger: 'silent',
+      checks: [{ id: 'pii', detect: patterns(['email']), action: 'redact' }],
+    });
+    const { text, session } = await guard.redact({ text: 'jane@acme.com' });
+
+    guard.update({
+      version: 'v2',
+      checks: [{ id: 'secrets', detect: patterns(['secrets']), action: 'block' }],
+    });
+    const after = await guard.redact({ text: 'jane@acme.com AKIAIOSFODNN7EXAMPLE', session });
+
+    expect(guard.restore(text!, session).text).toBe('jane@acme.com');
+    expect(after.result).toMatchObject({ version: 'v2', outcome: 'blocked' });
   });
 });

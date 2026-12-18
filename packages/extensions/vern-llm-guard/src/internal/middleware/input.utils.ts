@@ -5,7 +5,8 @@ import { scan } from '../scan/scan.js';
 import { isImage } from '../segments/isImage.utils.js';
 import { requestSegments } from '../segments/requestSegments.utils.js';
 import { hasMarkable, markerFor } from '../spotlight/spotlight.js';
-import { createTokenMap, tokenFor } from '../tokens/tokens.js';
+import { redactionsOf } from '../tokens/redactions.utils.js';
+import { createTokenMap } from '../tokens/tokens.js';
 import { STATE, type CallState } from './state.js';
 
 import type { GuardResult, Segment } from '../../types/index.js';
@@ -64,19 +65,7 @@ export async function scanRequest(
     // it was given, and it is tokenized from this map when the answer comes back.
     const tokens = createTokenMap();
     if (scanned.blocked === undefined) {
-      for (const { check, segment, span } of scanned.findings) {
-        if (check.action !== 'redact') continue;
-        // An image has no offsets, so a redact check on one blocked the call and never gets here.
-        const text = (extracted.segments[segment] as Segment).text;
-        const label = span.label ?? check.label;
-        tokenFor(
-          tokens,
-          key,
-          label,
-          text.slice(span.start!, span.end),
-          check.restore ? undefined : compiled.mask(label),
-        );
-      }
+      redactionsOf(scanned.findings, extracted.segments, tokens, key, compiled.mask);
     }
 
     const state: CallState = {

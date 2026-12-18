@@ -12,6 +12,9 @@ export type {
   ImageDetector,
   ImageSegment,
   LoggerOption,
+  RedactInput,
+  RedactSession,
+  RestoreOptions,
   Segment,
   Source,
   SpotlightOptions,
@@ -25,5 +28,7 @@ export type {
   GuardResult,
   OutputReport,
   PhaseReport,
+  RedactOutput,
+  RestoreOutput,
 } from './result.js';
 export type { GuardMiddleware } from './middleware.js';

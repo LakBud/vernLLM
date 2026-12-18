@@ -1,3 +1,6 @@
+import type { RedactSession } from './options.js';
+import type { WireMessage } from 'vern-llm';
+
 /** What one check did in one phase. Counts and ids only, never content or offsets. */
 export interface CheckReport {
   /** How many things it found. */
@@ -53,4 +56,24 @@ export interface GuardResult {
   input: PhaseReport;
   /** Absent when the call never got an answer. */
   output?: OutputReport;
+}
+
+/** What `redact` gives back. */
+export interface RedactOutput {
+  /** The result a call would have emitted for its input, with no output phase. */
+  result: GuardResult;
+  session: RedactSession;
+  /** The text with values replaced. Absent when blocked, or when `messages` was given. */
+  text?: string;
+  /** The messages with values replaced, and marked when spotlight is on. Absent when blocked, or when `text` was given. */
+  messages?: WireMessage[];
+}
+
+/** What `restore` gives back. */
+export interface RestoreOutput {
+  text: string;
+  /** Tokens turned back into values or masks. */
+  restored: number;
+  /** Token shaped text this session does not know. Left as it is. */
+  unrestored: number;
 }

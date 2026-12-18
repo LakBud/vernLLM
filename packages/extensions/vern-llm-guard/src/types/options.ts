@@ -181,6 +181,28 @@ export interface EvaluateInput {
   context?: CheckContext['context'];
 }
 
+/** Opaque. Holds the redacted values in memory only. */
+export interface RedactSession {
+  /** How many tokens it holds. */
+  readonly tokens: number;
+}
+
+/** What `redact` takes: `text` or `messages`, not both. */
+export interface RedactInput {
+  text?: string;
+  messages?: readonly WireMessage[];
+  /** What a check's `when` reads as `ctx.context`. */
+  context?: CheckContext['context'];
+  /** Reuse for later turns, so a value keeps one token and every value can be restored. */
+  session?: RedactSession;
+}
+
+/** What `restore` takes besides the text. */
+export interface RestoreOptions {
+  /** Set for text inside a JSON string, such as tool call arguments. */
+  json?: boolean;
+}
+
 /** What `update` swaps in. The rest of the options stay as they were. */
 export interface GuardUpdate {
   checks: readonly Check[];

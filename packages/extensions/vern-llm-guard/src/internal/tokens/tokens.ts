@@ -1,5 +1,7 @@
 import { createHmac } from 'node:crypto';
 
+import type { RestoreOutput } from '../../types/index.js';
+
 /** What a token stands for. */
 interface TokenEntry {
   value: string;
@@ -114,14 +116,6 @@ export function tokenizeKnown(text: string, map: TokenMap): string {
   return text.replace(map.echoPattern, (match) => map.values.get(match)!);
 }
 
-export interface Restored {
-  text: string;
-  /** Tokens turned back into values. */
-  restored: number;
-  /** Token shaped text that stands for nothing in this call. It is left as it is. */
-  unrestored: number;
-}
-
 /**
  * Turns tokens back into the values they stood for, or the mask text for a check that never lets
  * a value out. Matching ignores case. Pass `json` when `text` is inside a JSON string, so a value
@@ -131,7 +125,7 @@ export function restoreTokens(
   text: string,
   map: TokenMap,
   options: { json?: boolean } = {},
-): Restored {
+): RestoreOutput {
   let restored = 0;
   let unrestored = 0;
 

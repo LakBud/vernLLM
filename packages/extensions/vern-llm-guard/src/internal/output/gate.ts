@@ -89,7 +89,7 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
     (check.action === 'redact' && extracted.fixed[segment] === true) ||
     (span.start !== undefined &&
       span.end !== undefined &&
-      (ranges[segment] ?? []).some(([start, end]) => span.start! < end && span.end! > start));
+      ranges[segment]!.some(([start, end]) => span.start! < end && span.end! > start));
 
   const scanned = await scan(compiled, segments, input.cache, { ...input.deps, skip });
   const { unscanned: _unscanned, ...phase } = scanned.report;

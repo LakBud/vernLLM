@@ -55,6 +55,80 @@ kind of error), `late` and `unscanned`.
 
 Pass either `messages` or `text`, never both. `messages` is for `'input'` only.
 
+## redact
+
+`guard.redact(input)` swaps what `redact` checks find for tokens, with no call. See
+[Redaction](/docs/standalone/guard).
+
+<TypeTable
+  type={{
+    text: {
+      description: 'One piece of text, as a user message. Not with messages.',
+      type: 'string',
+    },
+    messages: {
+      description: 'A request, as the guard would see it on the way in.',
+      type: 'Message[]',
+    },
+    context: { description: "What a check's when reads as ctx.context.", type: 'unknown' },
+    session: {
+      description: 'A session from an earlier redact on this guard, so a value keeps its token.',
+      type: 'RedactSession',
+    },
+  }}
+/>
+
+It resolves to a `RedactOutput`:
+
+<TypeTable
+  type={{
+    result: {
+      description: 'The result evaluate gives for the same input, apart from ms and memo.',
+      type: 'GuardResult',
+    },
+    session: { description: 'The session given, or a new one.', type: 'RedactSession' },
+    text: {
+      description: 'The text with tokens. Absent when blocked or for messages.',
+      type: 'string',
+    },
+    messages: {
+      description:
+        'The messages with tokens, marked when spotlight is on. Absent when blocked or for text.',
+      type: 'Message[]',
+    },
+  }}
+/>
+
+A `RedactSession` is opaque. Its only field is `tokens`, how many tokens it holds.
+
+## restore
+
+`guard.restore(text, session, options?)` puts the session's values back in `text`. It checks
+nothing.
+
+<TypeTable
+  type={{
+    json: {
+      description: 'For text inside a JSON string, such as tool call arguments.',
+      type: 'boolean',
+      default: 'false',
+    },
+  }}
+/>
+
+It returns a `RestoreOutput`:
+
+<TypeTable
+  type={{
+    text: { description: 'The text with values or masks back.', type: 'string' },
+    restored: { description: 'Tokens turned back into values or masks.', type: 'number' },
+    unrestored: {
+      description: 'Token shaped text this session does not know, left as it is.',
+      type: 'number',
+    },
+  }}
+/>
+
 ## content_blocked
 
 A refusal is an `LLMError` of type `invalid_params` with the code `content_blocked`.
