@@ -16,7 +16,8 @@ Fixed for calls too:
 
 - **Overlapping `redact` findings become one token.** Before, a finding that overlapped an earlier one was dropped, and any part of it past the earlier one was sent raw.
 - **A value that also appears inside a token no longer breaks it.** Before, turning raw echoes back into tokens could rewrite part of a token, so it was not restored.
+- **An echo of a value found under two labels is masked when either check masks it.** Before, the echo followed whichever token the value got first.
 - **A streamed JSON answer or tool call masks an escaped echo too.** Before, a `restore: false` value with a quote or a backslash, echoed inside a JSON string, came back raw.
-- **When the output gate itself fails and the guard fails open, the answer is restored the same way.** Before, a raw echo of a `restore: false` value came back unmasked, a streamed tool call kept its tokens, and the whole answer of a stream kept its tokens too.
+- **When the output gate itself fails and the guard fails open, the answer is restored the same way.** Before, a raw echo of a `restore: false` value came back unmasked, a streamed tool call kept its tokens, the whole answer of a stream kept its tokens too, and its report counted no restored tokens.
 
 `GuardMiddleware` has two new required methods. Code that calls the guard is unaffected. An object you build yourself and annotate as `GuardMiddleware`, such as a test double, must add `redact` and `restore`.

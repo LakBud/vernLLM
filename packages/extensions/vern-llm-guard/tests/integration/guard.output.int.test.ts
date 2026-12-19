@@ -193,6 +193,24 @@ describe('a check that is given the call', () => {
     expect(text).toMatch(/redacted\.invalid/);
   });
 
+  it('shows a value shaped like a token as its token too', async () => {
+    const { detect, views } = viewing();
+    const note: Detector = (segments) =>
+      segments.flatMap((segment, index) => {
+        const start = segment.text.indexOf('[NOTE_abcd]');
+        return start < 0 ? [] : [{ segment: index, start, end: start + 11 }];
+      });
+    const { llm } = harness({
+      checks: [{ id: 'note', detect: note, action: 'redact' }, out({ id: 'g', detect })],
+    });
+
+    await llm.call({ ...call, userContent: 'ref [NOTE_abcd]' });
+
+    const text = views[0]!.input.map((segment) => segment.text).join(' ');
+    expect(text).not.toContain('[NOTE_abcd]');
+    expect(text).toMatch(/\[NOTE_[0-9a-f]{4}\]/);
+  });
+
   it('is asked again for the same answer in the next call, since it is never memoized', async () => {
     const { detect, views } = viewing();
     const { llm } = harness({ checks: [out({ id: 'grounded', detect })] });

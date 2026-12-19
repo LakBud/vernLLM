@@ -15,29 +15,31 @@ interface Piece {
   masked: string | undefined;
 }
 
+/** A finding as a piece of its own. */
+function pieceOf({ check, segment, span }: ScanFinding): Piece {
+  const label = span.label ?? check.label;
+  return {
+    segment,
+    start: span.start!,
+    end: span.end!,
+    label,
+    masked: check.restore ? undefined : label,
+  };
+}
+
 /**
- * Overlapping findings merged into one piece, so no part of either is left out. An image has no
- * offsets, so a redact check on one blocked the scan and never gets here.
+ * Overlapping pieces merged into one, so no part of either is left out. An image has no offsets,
+ * so a redact check on one blocked the scan and never gets here.
  */
-function piecesOf(findings: readonly ScanFinding[]): Piece[] {
-  const sorted = findings
-    .map(({ check, segment, span }) => {
-      const label = span.label ?? check.label;
-      return {
-        segment,
-        start: span.start!,
-        end: span.end!,
-        label,
-        masked: check.restore ? undefined : label,
-      };
-    })
-    .sort((a, b) => a.segment - b.segment || a.start - b.start);
+function merged(found: readonly Piece[]): Piece[] {
+  const sorted = [...found].sort((a, b) => a.segment - b.segment || a.start - b.start);
 
   const pieces: Piece[] = [];
   for (const next of sorted) {
     const last = pieces.at(-1);
     if (last?.segment !== next.segment || next.start >= last.end) {
-      pieces.push(next);
+      // A copy, since a merge changes it and the finding is recorded as it was.
+      pieces.push({ ...next });
       continue;
     }
     last.end = Math.max(last.end, next.end);
@@ -58,23 +60,28 @@ export function redactionsOf(
   mask: (label: string) => string,
   applies: (check: CompiledCheck) => boolean = () => true,
 ): Replacement[] {
-  const pieces = piecesOf(
-    findings.filter(({ check }) => check.action === 'redact' && applies(check)),
-  ).map((piece) => ({
-    ...piece,
+  const found = findings
+    .filter(({ check }) => check.action === 'redact' && applies(check))
+    .map(pieceOf);
+  const withMask = (piece: Piece) => ({
+    piece,
     mask: piece.masked === undefined ? undefined : mask(piece.masked),
-  }));
+  });
+  const parts = found.map(withMask);
+  const pieces = merged(found).map(withMask);
 
-  return pieces.map(({ segment, start, end, label, mask: masked }) => ({
-    segment,
-    start,
-    end,
-    text: tokenFor(
+  const record = ({ piece, mask: masked }: ReturnType<typeof withMask>) =>
+    tokenFor(
       tokens,
       key,
-      label,
-      (segments[segment] as Segment).text.slice(start, end),
+      piece.label,
+      (segments[piece.segment] as Segment).text.slice(piece.start, piece.end),
       masked,
-    ),
-  }));
+    );
+  // Each finding on its own too, so an echo of only its value is still known.
+  for (const part of parts) record(part);
+  return pieces.map((planned) => {
+    const { segment, start, end } = planned.piece;
+    return { segment, start, end, text: record(planned) };
+  });
 }

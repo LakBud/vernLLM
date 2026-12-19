@@ -71,6 +71,13 @@ function remember(map: TokenMap, token: string, value: string, mask: string | un
   }
 }
 
+/** Whether `at` follows an odd run of backslashes in JSON text, so it is inside an escape. */
+function inEscape(text: string, at: number): boolean {
+  let backslashes = 0;
+  while (at - backslashes > 0 && text[at - backslashes - 1] === '\\') backslashes++;
+  return backslashes % 2 === 1;
+}
+
 /**
  * The token for `value`: a keyed hash of its label and the value, so the same value has the same
  * token in a call and across turns, and no other process can tell what it stands for. An email
@@ -90,13 +97,14 @@ export function tokenFor(
   if (token === undefined) {
     token = makeToken(map, key, label, value);
     map.byValue.set(lookup, token);
-    if (!map.values.has(value)) {
-      map.values.set(value, token);
-      map.echo = undefined;
-    }
   }
 
   remember(map, token, value, mask);
+  // An echo of the value becomes a token that masks it, once any of its tokens does.
+  if (!map.values.has(value) || mask !== undefined) {
+    map.values.set(value, token);
+    map.echo = undefined;
+  }
   return token;
 }
 
@@ -124,9 +132,10 @@ function echoOf(map: TokenMap, json: boolean): Echo {
 
 /**
  * Turns raw values the request held into their tokens. A target that was given the raw text may
- * echo it, and after this its answer looks like any other target's. Token shaped text is left
- * whole, so a value that also appears inside a token cannot break it. Pass `json` when `text` is
- * inside a JSON string, so an echo written with escapes is found too.
+ * echo it, and after this its answer looks like any other target's. A token of this map is left
+ * whole, so a value that also appears inside it cannot break it. Text only shaped like a token is
+ * not, since it may be a value. Pass `json` when `text` is inside a JSON string, so an echo
+ * written with escapes is found too, but not one that starts inside an escape already there.
  */
 export function tokenizeKnown(
   text: string,
@@ -138,11 +147,15 @@ export function tokenizeKnown(
   const mode = options.json === true ? 'json' : 'raw';
   map.echo ??= {};
   const echo = (map.echo[mode] ??= echoOf(map, mode === 'json'));
-  const tokenize = (part: string) => part.replace(echo.pattern, (match) => echo.forms.get(match)!);
+  const tokenize = (part: string) =>
+    part.replace(echo.pattern, (match, at: number) =>
+      mode === 'json' && inEscape(part, at) ? match : echo.forms.get(match)!,
+    );
 
   let result = '';
   let cursor = 0;
   for (const match of text.matchAll(TOKEN_PATTERN)) {
+    if (!map.entries.has(match[0].toLowerCase())) continue;
     result += tokenize(text.slice(cursor, match.index)) + match[0];
     cursor = match.index + match[0].length;
   }

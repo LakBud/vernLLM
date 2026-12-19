@@ -270,7 +270,7 @@ class StreamGate {
       return toolChunk(
         index,
         call,
-        restoreOnly(call.args, tokens, marker, { json: true }) as string,
+        restoreOnly(call.args, tokens, marker, { json: true }).value as string,
       );
     }
 
@@ -331,8 +331,10 @@ class StreamGate {
     } catch (error) {
       const refusal = this.guardFailed(error);
       if (refusal !== undefined) throw refusal;
-      this.settle(false);
-      return restoreOnly(value, input.tokens, input.marker);
+      // Counted as `gateOutput` would have counted the whole answer.
+      const { value: restored, ...counts } = restoreOnly(value, input.tokens, input.marker);
+      this.settle(false, { ...this.lastReport, ...counts });
+      return restored;
     }
 
     this.ms += answer.ms;

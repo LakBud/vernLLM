@@ -84,9 +84,11 @@ describe('gateStream when the guard itself fails', () => {
     const token = tokenFor(s.tokens, key, 'email', 'jane@acme.com');
     tokenFor(s.tokens, key, 'secret', 'hunter2', '[SECRET]');
 
-    const { final } = await run(s, source(deltas('hello'), `to ${token} hunter2`)).drain();
+    const { drain, done } = run(s, source(deltas('hello'), `to ${token} hunter2 [X_ffff]`));
+    const { final } = await drain();
 
-    expect(final).toEqual({ value: 'to jane@acme.com [SECRET]' });
+    expect(final).toEqual({ value: 'to jane@acme.com [SECRET] [X_ffff]' });
+    expect(done[0]!.report).toMatchObject({ restored: 2, unrestored: 1 });
   });
 
   it('fails closed or open for a tool call it cannot read', async () => {

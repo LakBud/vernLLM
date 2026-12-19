@@ -51,6 +51,20 @@ describe('redact', () => {
     expect(answer).toBe('Noted mail jane@acme.com!');
   });
 
+  it('masks an echo of the masked part of an overlap, from a target given it raw', async () => {
+    const { llm } = harness(
+      {
+        checks: [overlapping[0]!, { ...overlapping[1]!, restore: false, redactFor: () => false }],
+      },
+      {},
+      { primary: () => 'it is acme.com' },
+    );
+
+    const answer = await llm.call({ userContent: 'mail jane@acme.com!', jsonMode: false });
+
+    expect(answer).toBe('it is [TAIL]');
+  });
+
   it('restores a value that is also part of its own token', async () => {
     const { llm } = harness(
       { checks: [{ id: 'kw', detect: keywords(['KEYWORD']), action: 'redact', label: 'keyword' }] },
@@ -300,9 +314,60 @@ describe('redact outside a call', () => {
     const masked = await masking.redact({ text: 'mail jane@acme.com!' });
 
     expect(text).toMatch(/^mail \[HEAD_[0-9a-f]{4}\]!$/);
-    expect(session.tokens).toBe(1);
+    // The merged value, and each finding on its own so an echo of just one is known.
+    expect(session.tokens).toBe(3);
     expect(guard.restore(text!, session).text).toBe('mail jane@acme.com!');
     expect(masking.restore(masked.text!, masked.session).text).toBe('mail [TAIL]!');
+    expect(masking.restore('it is acme.com', masked.session).text).toBe('it is [TAIL]');
+  });
+
+  it('masks a restore: false value shaped like a token, which was never issued', async () => {
+    const guard = standalone({
+      checks: [
+        { id: 'note', detect: finds('[NOTE_abcd]', 'note'), action: 'redact', restore: false },
+      ],
+    });
+
+    const { text, session } = await guard.redact({ text: 'ref [NOTE_abcd]' });
+
+    expect(text).not.toContain('[NOTE_abcd]');
+    expect(guard.restore('ref [NOTE_abcd]', session).text).toBe('ref [NOTE]');
+  });
+
+  it('masks an escaped newline inside JSON, and leaves a literal backslash n alone', async () => {
+    const value = '\nsecret';
+    const guard = standalone({
+      checks: [{ id: 'secret', detect: finds(value, 'secret'), action: 'redact', restore: false }],
+    });
+    const { session } = await guard.redact({ text: `x${value}` });
+
+    const escaped = guard.restore(JSON.stringify({ a: value }), session, { json: true }).text;
+    // A literal backslash, then the value: the escape before it is finished.
+    const after = guard.restore(JSON.stringify({ a: `\\${value}` }), session, { json: true }).text;
+    const literal = guard.restore(JSON.stringify({ a: '\\nsecret' }), session, { json: true }).text;
+
+    expect(JSON.parse(escaped)).toEqual({ a: '[SECRET]' });
+    expect(JSON.parse(after)).toEqual({ a: '\\[SECRET]' });
+    expect(JSON.parse(literal)).toEqual({ a: '\\nsecret' });
+  });
+
+  it('masks a raw echo of a value that a later turn masks under another label', async () => {
+    const guard = standalone({
+      checks: [{ id: 'a', detect: finds('jane@acme.com', 'first'), action: 'redact' }],
+    });
+    const first = await guard.redact({ text: 'jane@acme.com' });
+
+    guard.update({
+      version: 'v2',
+      checks: [
+        { id: 'b', detect: finds('jane@acme.com', 'second'), action: 'redact', restore: false },
+      ],
+    });
+    await guard.redact({ text: 'jane@acme.com', session: first.session });
+
+    expect(guard.restore('to jane@acme.com', first.session).text).toBe('to [SECOND]');
+    // The earlier token was issued restorable, and still restores.
+    expect(guard.restore(first.text!, first.session).text).toBe('jane@acme.com');
   });
 
   it('restores a value that is also part of its own token', async () => {
@@ -373,6 +438,29 @@ describe('redact outside a call', () => {
     await expect(guard.redact({ text: 'jane@acme.com boom', session })).rejects.toThrow(RangeError);
 
     expect(session.tokens).toBe(1);
+    expect(guard.restore(text!, session).text).toBe('jane@acme.com');
+  });
+
+  it('leaves earlier tokens as they were when the mask of an overlapped finding throws', async () => {
+    const guard = standalone({
+      checks: [email],
+      // The merged piece and its first finding mask as email, then the tail mask throws.
+      mask: (label) => {
+        if (label !== 'email') throw new RangeError('no mask');
+        return `[${label}]`;
+      },
+    });
+    const { text, session } = await guard.redact({ text: 'jane@acme.com' });
+
+    guard.update({
+      version: 'v2',
+      checks: [
+        { ...email, restore: false },
+        { id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact', restore: false },
+      ],
+    });
+    await expect(guard.redact({ text: 'jane@acme.com', session })).rejects.toThrow(RangeError);
+
     expect(guard.restore(text!, session).text).toBe('jane@acme.com');
   });
 
