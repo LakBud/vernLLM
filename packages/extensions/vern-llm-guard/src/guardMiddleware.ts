@@ -1,9 +1,16 @@
 import { createMiddlewareRef } from 'vern-llm';
 
-import { createEvaluate, createRedactText, createUpdate } from './internal/middleware/api.utils.js';
+import {
+  createEvaluate,
+  createRedact,
+  createRedactText,
+  createRestore,
+  createUpdate,
+} from './internal/middleware/api.utils.js';
 import { createLive } from './internal/middleware/live.js';
 import { createTransform } from './internal/middleware/transform.utils.js';
 import { createWrap } from './internal/middleware/wrap.utils.js';
+import { createSessions } from './internal/standalone/sessions.utils.js';
 
 import type { GuardMiddleware, GuardOptions } from './types/index.js';
 
@@ -19,6 +26,8 @@ export function guardMiddleware(options: GuardOptions): GuardMiddleware {
   // What a new call starts on. `update` swaps it; a call keeps the one it read.
   let live = createLive(options);
   const getLive = () => live;
+  // Outside `live`, so sessions survive an update.
+  const sessions = createSessions();
 
   return {
     name: 'guard',
@@ -35,5 +44,7 @@ export function guardMiddleware(options: GuardOptions): GuardMiddleware {
       live = next;
     }),
     redactText: createRedactText(getLive),
+    redact: createRedact(getLive, sessions),
+    restore: createRestore(sessions),
   };
 }

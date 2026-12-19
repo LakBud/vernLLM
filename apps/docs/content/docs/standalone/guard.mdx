@@ -1,0 +1,99 @@
+---
+title: Redaction
+description: Swap values for keyed tokens before any SDK sends a prompt, and put them back in the answer, with no VernLLM.
+---
+
+`guard.redact()` runs the guard's checks on text or messages and swaps what the `redact` checks find
+for keyed tokens, the same tokens a VernLLM call would send. `guard.restore()` puts the values back
+in the answer. Build the middleware, never register it, and call both around your own provider call:
+
+```ts title="standalone-guard.ts"
+import OpenAI from 'openai';
+import { guardMiddleware, openaiModeration, patterns } from 'vern-llm-guard';
+
+const openai = new OpenAI();
+const moderation = openaiModeration({ client: openai, model: 'omni-moderation-2024-09-26' });
+
+const guard = guardMiddleware({
+  version: '2026-12-18.1',
+  checks: [
+    { id: 'pii', detect: patterns(['email', 'phone']), action: 'redact', on: ['input', 'output'] },
+    {
+      id: 'self-harm',
+      detect: moderation.only('self-harm/intent'),
+      action: 'block',
+      on: ['input', 'output'],
+    },
+  ],
+});
+
+export async function ask(prompt: string): Promise<string> {
+  const { text, session, result } = await guard.redact({ text: prompt });
+  if (text === undefined) throw new Error(`refused: ${result.outcome}`);
+
+  const res = await openai.chat.completions.create({
+    model: 'gpt-4o',
+    messages: [{ role: 'user', content: text }],
+  });
+  const answer = guard.restore(res.choices[0]?.message.content ?? '', session).text;
+
+  // `restore` checks nothing, so the output checks run here, on the restored answer.
+  const checked = await guard.evaluate({ text: answer, phase: 'output' });
+  if (checked.outcome === 'blocked') throw new Error('answer refused');
+  return answer;
+}
+```
+
+`result` is the `GuardResult` that `evaluate` gives for the same input, apart from `ms` and `memo`, so its `labels` can go to
+[policy evaluation](/docs/standalone/policy). `text` is absent when a check blocked.
+
+`messages` are copied before the scan, so what is returned is what was checked, even if your own
+messages change while a detector is pending. When two findings overlap, the span they cover together
+becomes one token, so no part of either is sent.
+
+## Sessions
+
+A session holds the values behind its tokens, in memory only. Logging it shows a count, never a
+value. Pass it back to `redact` on later turns, so a value keeps its token and every turn restores.
+
+- **One guard.** A session works only with the guard that made it. Another guard's session, or any
+  other value, makes `redact` reject and `restore` throw, with a `TypeError`.
+- **Across updates.** A session made before `update()` still restores after it.
+- **Never serialized.** A session cannot move to another process or be rebuilt. Restore each answer
+  with the session that redacted its request. Redacting the history again makes a new session, even
+  with the same `key`, and it may give a value another token, or restore a value the first one
+  masked.
+
+## What differs from a call
+
+- **`redactFor` is never asked.** There is no target outside a call, so every value a `redact` check
+  finds is replaced.
+- **Every check runs first.** A `parallel` check has no call to run alongside, so it runs before
+  `redact` returns, and a slow one adds its time.
+- **`restore` checks nothing.** It only puts values back. To check an answer, call
+  `evaluate({ text, phase: 'output' })` on the restored text, with checks that run `on` the output,
+  as above. Unlike a call, that also flags what the user sent, such as an address they wrote, since
+  a call skips its own tokens. An email token is
+  shaped like an address, so checking the answer before `restore` flags the token instead.
+- **Spotlight marks messages only.** With `spotlight` set, `messages` are marked and get the note in
+  their system message. `text` is never marked, since it has no system message.
+- **`json` for tool call arguments.** Pass `{ json: true }` to `restore` for text inside a JSON
+  string, so a value with a quote or a newline keeps the JSON valid, and an escaped echo of a masked
+  value is masked too.
+
+## When it blocks or fails
+
+A blocked input resolves with `result` and `session` and no `text` or `messages`, and none of its
+values enter the session. A detector that fails follows its `onError`, as in a call.
+
+Bad input, such as both `text` and `messages`, rejects with a `TypeError` that names the field and
+never its value. When the guard itself fails, such as a `mask` option that throws, `redact` rejects
+with that error and logs only its kind. Nothing is returned, so nothing unredacted can be sent. A
+`mask` that throws leaves the session as it was.
+
+`restore` throws a `TypeError` for bad input or an unknown session.
+
+## `redact` versus `redactText`
+
+`redactText` masks text for logs. It is synchronous, makes no tokens and has nothing to restore.
+`redact` makes tokens a model can echo, so the answer can be restored.

@@ -3,6 +3,7 @@ import { errorName } from '../errors.utils.js';
 import { scan } from '../scan/scan.js';
 import { tokenRanges } from '../tokens/tokens.js';
 import { gateOutput } from './gate.js';
+import { restoreOnly } from './restoreOnly.utils.js';
 import { emptyReport, unique } from './streamText.utils.js';
 import { TextWindow, type StreamCounts } from './streamWindow.js';
 import { mergeDelta, toolChunk, type OpenCall } from './toolCalls.utils.js';
@@ -263,7 +264,14 @@ class StreamGate {
       });
     } catch (error) {
       const refusal = this.guardFailed(error);
-      return refusal ?? toolChunk(index, call, call.args);
+      if (refusal !== undefined) return refusal;
+      // Arguments are JSON text, so a restored value is escaped to keep them valid.
+      const { tokens, marker } = input;
+      return toolChunk(
+        index,
+        call,
+        restoreOnly(call.args, tokens, marker, { json: true }).value as string,
+      );
     }
 
     this.ms += answer.ms;
@@ -323,8 +331,10 @@ class StreamGate {
     } catch (error) {
       const refusal = this.guardFailed(error);
       if (refusal !== undefined) throw refusal;
-      this.settle(false);
-      return value;
+      // Counted as `gateOutput` would have counted the whole answer.
+      const { value: restored, ...counts } = restoreOnly(value, input.tokens, input.marker);
+      this.settle(false, { ...this.lastReport, ...counts });
+      return restored;
     }
 
     this.ms += answer.ms;

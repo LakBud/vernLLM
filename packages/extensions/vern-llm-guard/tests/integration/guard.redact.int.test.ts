@@ -1,7 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { inspect } from 'node:util';
+import { describe, expect, it, vi } from 'vitest';
 
-import { patterns, type Check, type GuardResult } from '../../src/index.js';
-import { harness, lastUserText, serverError } from '../helpers.js';
+import {
+  guardMiddleware,
+  keywords,
+  patterns,
+  type Check,
+  type Detector,
+  type GuardOptions,
+  type GuardResult,
+} from '../../src/index.js';
+import { captureLogger, harness, lastUserText, serverError } from '../helpers.js';
+
+import type { WireMessage } from 'vern-llm';
 
 const email: Check = { id: 'pii', detect: patterns(['email']), action: 'redact' };
 const tokenOf = (text: string) => /x[0-9a-f]{6}@redacted\.invalid/.exec(text)?.[0];
@@ -12,7 +23,60 @@ function resultOf(events: { name: string; data: unknown }[]): GuardResult {
   return results[0]!.data as GuardResult;
 }
 
+/** Finds `part` wherever it is, as `label`, for spans that overlap on purpose. */
+const finds =
+  (part: string, label: string): Detector =>
+  (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(part);
+      return start < 0 ? [] : [{ segment: index, start, end: start + part.length, label }];
+    });
+// `jane@acm` and `acme.com` overlap: dropping the second piece would send `e.com`.
+const overlapping: Check[] = [
+  { id: 'head', detect: finds('jane@acm', 'head'), action: 'redact' },
+  { id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact' },
+];
+
 describe('redact', () => {
+  it('sends no part of overlapping findings, and gives the value back', async () => {
+    const { llm, primary } = harness(
+      { checks: overlapping },
+      {},
+      { primary: (params) => `Noted ${lastUserText(params)}` },
+    );
+
+    const answer = await llm.call({ userContent: 'mail jane@acme.com!', jsonMode: false });
+
+    expect(lastUserText(primary.calls[0]!)).toMatch(/^mail \[HEAD_[0-9a-f]{4}\]!$/);
+    expect(answer).toBe('Noted mail jane@acme.com!');
+  });
+
+  it('masks an echo of the masked part of an overlap, from a target given it raw', async () => {
+    const { llm } = harness(
+      {
+        checks: [overlapping[0]!, { ...overlapping[1]!, restore: false, redactFor: () => false }],
+      },
+      {},
+      { primary: () => 'it is acme.com' },
+    );
+
+    const answer = await llm.call({ userContent: 'mail jane@acme.com!', jsonMode: false });
+
+    expect(answer).toBe('it is [TAIL]');
+  });
+
+  it('restores a value that is also part of its own token', async () => {
+    const { llm } = harness(
+      { checks: [{ id: 'kw', detect: keywords(['KEYWORD']), action: 'redact', label: 'keyword' }] },
+      {},
+      { primary: (params) => `it said ${lastUserText(params)}` },
+    );
+
+    const answer = await llm.call({ userContent: 'say KEYWORD', jsonMode: false });
+
+    expect(answer).toBe('it said say KEYWORD');
+  });
+
   it('shows the provider a token and gives the caller the value back', async () => {
     const { llm, primary, events } = harness(
       { checks: [email] },
@@ -122,6 +186,18 @@ describe('when the output gate itself fails', () => {
     expect(answer).not.toContain('redacted.invalid');
   });
 
+  it('fails open with a raw echo of a restore: false value still masked', async () => {
+    const { llm } = harness(
+      { checks: [{ ...email, restore: false }, card], onError: 'open', mask } as never,
+      {},
+      { primary: () => 'to jane@acme.com card 4111 1111 1111 1111' },
+    );
+
+    const answer = await llm.call({ userContent: 'mail jane@acme.com', jsonMode: false });
+
+    expect(answer).toBe('to [EMAIL] card 4111 1111 1111 1111');
+  });
+
   it('fails open with a plain answer untouched when there was nothing to restore', async () => {
     const { llm } = harness(
       { checks: [card], onError: 'open', mask } as never,
@@ -161,5 +237,445 @@ describe('a redact finding without a label', () => {
 
     expect(lastUserText(primary.calls[0]!)).toMatch(/\[SECRET_[0-9a-f]+\]/);
     expect(answer).toBe('you said my hunter2 here');
+  });
+});
+
+describe('redact outside a call', () => {
+  const phone = '+1 415 555 2671';
+  const piiAndPhone: Check = { id: 'pii', detect: patterns(['email', 'phone']), action: 'redact' };
+  const standalone = (options: Partial<GuardOptions> & Pick<GuardOptions, 'checks'>) =>
+    guardMiddleware({ version: 'v1', logger: 'silent', ...options });
+  // A name with quotes in it, which breaks JSON when it is put back raw.
+  const quoted = 'Ann "Bee" Cole';
+  const names: Detector = (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(quoted);
+      return start < 0
+        ? []
+        : [{ segment: index, start, end: start + quoted.length, label: 'name' }];
+    });
+
+  it('replaces values in text with tokens, and restore gives the text back exactly', async () => {
+    const guard = standalone({ checks: [piiAndPhone] });
+    const input = `mail jane@acme.com or call ${phone}`;
+
+    const { text, session, result } = await guard.redact({ text: input });
+
+    expect(text).not.toContain('jane@acme.com');
+    expect(text).not.toContain(phone);
+    expect(tokenOf(text!)).toBeDefined();
+    expect(result.outcome).toBe('redacted');
+    expect(guard.restore(text!, session)).toEqual({ text: input, restored: 2, unrestored: 0 });
+  });
+
+  it('replaces values in messages and tool call arguments, and json keeps arguments valid', async () => {
+    const guard = standalone({
+      checks: [piiAndPhone, { id: 'names', detect: names, action: 'redact' }],
+    });
+    const messages: WireMessage[] = [
+      { role: 'user', content: `Book a table for ${quoted}` },
+      {
+        role: 'assistant',
+        tool_calls: [
+          {
+            id: 't1',
+            type: 'function',
+            function: { name: 'mail', arguments: JSON.stringify({ to: 'jane@acme.com' }) },
+          },
+        ],
+      },
+    ];
+
+    const { messages: sent, session } = await guard.redact({ messages });
+
+    const args = (sent![1] as { tool_calls: { function: { arguments: string } }[] }).tool_calls[0]!
+      .function.arguments;
+    expect(args).not.toContain('jane@acme.com');
+    expect(JSON.parse(guard.restore(args, session, { json: true }).text)).toEqual({
+      to: 'jane@acme.com',
+    });
+
+    // The model calls a tool with the name, which holds quotes.
+    const nameToken = /\[NAME_[0-9a-f]+\]/.exec(sent![0]!.content as string)![0];
+    const answer = JSON.stringify({ guest: nameToken });
+    expect(JSON.parse(guard.restore(answer, session, { json: true }).text)).toEqual({
+      guest: quoted,
+    });
+    expect(() => JSON.parse(guard.restore(answer, session).text)).toThrow(SyntaxError);
+  });
+
+  it('replaces overlapping findings as one, and masks the whole when one check masks', async () => {
+    const guard = standalone({ checks: overlapping });
+    const masking = standalone({
+      checks: [overlapping[0]!, { ...overlapping[1]!, restore: false }],
+    });
+
+    const { text, session } = await guard.redact({ text: 'mail jane@acme.com!' });
+    const masked = await masking.redact({ text: 'mail jane@acme.com!' });
+
+    expect(text).toMatch(/^mail \[HEAD_[0-9a-f]{4}\]!$/);
+    // The merged value, and each finding on its own so an echo of just one is known.
+    expect(session.tokens).toBe(3);
+    expect(guard.restore(text!, session).text).toBe('mail jane@acme.com!');
+    expect(masking.restore(masked.text!, masked.session).text).toBe('mail [TAIL]!');
+    expect(masking.restore('it is acme.com', masked.session).text).toBe('it is [TAIL]');
+  });
+
+  it('masks a restore: false value shaped like a token, which was never issued', async () => {
+    const guard = standalone({
+      checks: [
+        { id: 'note', detect: finds('[NOTE_abcd]', 'note'), action: 'redact', restore: false },
+      ],
+    });
+
+    const { text, session } = await guard.redact({ text: 'ref [NOTE_abcd]' });
+
+    expect(text).not.toContain('[NOTE_abcd]');
+    expect(guard.restore('ref [NOTE_abcd]', session).text).toBe('ref [NOTE]');
+  });
+
+  it('masks an escaped newline inside JSON, and leaves a literal backslash n alone', async () => {
+    const value = '\nsecret';
+    const guard = standalone({
+      checks: [{ id: 'secret', detect: finds(value, 'secret'), action: 'redact', restore: false }],
+    });
+    const { session } = await guard.redact({ text: `x${value}` });
+
+    const escaped = guard.restore(JSON.stringify({ a: value }), session, { json: true }).text;
+    // A literal backslash, then the value: the escape before it is finished.
+    const after = guard.restore(JSON.stringify({ a: `\\${value}` }), session, { json: true }).text;
+    const literal = guard.restore(JSON.stringify({ a: '\\nsecret' }), session, { json: true }).text;
+
+    expect(JSON.parse(escaped)).toEqual({ a: '[SECRET]' });
+    expect(JSON.parse(after)).toEqual({ a: '\\[SECRET]' });
+    expect(JSON.parse(literal)).toEqual({ a: '\\nsecret' });
+  });
+
+  it('masks a raw echo of a value that a later turn masks under another label', async () => {
+    const guard = standalone({
+      checks: [{ id: 'a', detect: finds('jane@acme.com', 'first'), action: 'redact' }],
+    });
+    const first = await guard.redact({ text: 'jane@acme.com' });
+
+    guard.update({
+      version: 'v2',
+      checks: [
+        { id: 'b', detect: finds('jane@acme.com', 'second'), action: 'redact', restore: false },
+      ],
+    });
+    await guard.redact({ text: 'jane@acme.com', session: first.session });
+
+    expect(guard.restore('to jane@acme.com', first.session).text).toBe('to [SECOND]');
+    // The earlier token was issued restorable, and still restores.
+    expect(guard.restore(first.text!, first.session).text).toBe('jane@acme.com');
+  });
+
+  it('restores a value that is also part of its own token', async () => {
+    const guard = standalone({
+      checks: [{ id: 'kw', detect: keywords(['KEYWORD']), action: 'redact', label: 'keyword' }],
+    });
+
+    const { text, session } = await guard.redact({ text: 'say KEYWORD' });
+
+    expect(text).toMatch(/^say \[KEYWORD_[0-9a-f]{4}\]$/);
+    expect(guard.restore(`it said ${text}`, session).text).toBe('it said say KEYWORD');
+  });
+
+  it('masks an escaped echo of a restore: false value inside JSON, and keeps it valid', async () => {
+    const value = String.raw`a"b\c`;
+    const guard = standalone({
+      checks: [{ id: 'secret', detect: finds(value, 'secret'), action: 'redact', restore: false }],
+    });
+    const { session } = await guard.redact({ text: `keep ${value}` });
+
+    const echoed = JSON.stringify({ name: value, other: 'x' });
+    const restored = guard.restore(echoed, session, { json: true }).text;
+
+    expect(restored).not.toContain('a\\"b');
+    expect(JSON.parse(restored)).toEqual({ name: '[SECRET]', other: 'x' });
+  });
+
+  it('returns the messages it checked, even if the caller changes them during the scan', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (release = resolve));
+    const slow: Detector = async (segments, ctx) => {
+      await pending;
+      return finds('jane@acme.com', 'email')(segments, ctx);
+    };
+    const guard = standalone({ checks: [{ id: 'pii', detect: slow, action: 'redact' }] });
+    const messages: WireMessage[] = [
+      { role: 'user', content: 'hello' },
+      { role: 'user', content: 'mail jane@acme.com' },
+    ];
+
+    const redacting = guard.redact({ messages });
+    messages[0]!.content = 'secret bob@acme.com';
+    release();
+    const { messages: sent } = await redacting;
+
+    expect(sent![0]).toEqual({ role: 'user', content: 'hello' });
+    expect(sent![1]!.content).not.toContain('jane@acme.com');
+  });
+
+  it('leaves earlier tokens as they were when a mask throws', async () => {
+    const guard = standalone({
+      checks: [email],
+      // The email mask is made first, then the second mask throws.
+      mask: (label) => {
+        if (label !== 'email') throw new RangeError('no mask');
+        return `[${label}]`;
+      },
+    });
+    const { text, session } = await guard.redact({ text: 'jane@acme.com' });
+
+    guard.update({
+      version: 'v2',
+      checks: [
+        { ...email, restore: false },
+        { id: 'boom', detect: keywords(['boom']), action: 'redact', restore: false },
+      ],
+    });
+    await expect(guard.redact({ text: 'jane@acme.com boom', session })).rejects.toThrow(RangeError);
+
+    expect(session.tokens).toBe(1);
+    expect(guard.restore(text!, session).text).toBe('jane@acme.com');
+  });
+
+  it('leaves earlier tokens as they were when the mask of an overlapped finding throws', async () => {
+    const guard = standalone({
+      checks: [email],
+      // The merged piece and its first finding mask as email, then the tail mask throws.
+      mask: (label) => {
+        if (label !== 'email') throw new RangeError('no mask');
+        return `[${label}]`;
+      },
+    });
+    const { text, session } = await guard.redact({ text: 'jane@acme.com' });
+
+    guard.update({
+      version: 'v2',
+      checks: [
+        { ...email, restore: false },
+        { id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact', restore: false },
+      ],
+    });
+    await expect(guard.redact({ text: 'jane@acme.com', session })).rejects.toThrow(RangeError);
+
+    expect(guard.restore(text!, session).text).toBe('jane@acme.com');
+  });
+
+  it('does not change the messages it was given', async () => {
+    const guard = standalone({ checks: [piiAndPhone] });
+    const messages: WireMessage[] = [{ role: 'user', content: 'mail jane@acme.com' }];
+    const before = structuredClone(messages);
+
+    const { messages: sent } = await guard.redact({ messages });
+
+    expect(messages).toEqual(before);
+    expect(sent).not.toBe(messages);
+
+    // Nothing found: still a new array, so changing the array cannot change the caller's.
+    const clean: WireMessage[] = [{ role: 'user', content: 'hi' }];
+    const { messages: same } = await guard.redact({ messages: clean });
+    expect(same).toEqual(clean);
+    expect(same).not.toBe(clean);
+  });
+
+  it('gives a restore: false value back as its mask, also when the answer echoes it raw', async () => {
+    const guard = standalone({ checks: [{ ...email, restore: false }] });
+
+    const { text, session } = await guard.redact({ text: 'mail jane@acme.com' });
+
+    expect(guard.restore(`to ${tokenOf(text!)}`, session).text).toBe('to [EMAIL]');
+    expect(guard.restore('to jane@acme.com', session).text).toBe('to [EMAIL]');
+    // A raw echo before a token, and one after it.
+    expect(guard.restore(`jane@acme.com, ${tokenOf(text!)}, jane@acme.com`, session).text).toBe(
+      '[EMAIL], [EMAIL], [EMAIL]',
+    );
+  });
+
+  it('gives no text when blocked, and keeps no value of the blocked input', async () => {
+    const guard = standalone({
+      checks: [email, { id: 'secrets', detect: patterns(['secrets']), action: 'block' }],
+    });
+
+    const output = await guard.redact({ text: 'jane@acme.com AKIAIOSFODNN7EXAMPLE' });
+
+    expect(output.result.outcome).toBe('blocked');
+    expect(output.text).toBeUndefined();
+    expect(output.messages).toBeUndefined();
+    expect(output.session.tokens).toBe(0);
+  });
+
+  it('never asks redactFor, and redacts anyway', async () => {
+    const refuses = vi.fn(() => false);
+    const throws = vi.fn((): boolean => {
+      throw new Error('no target here');
+    });
+    const guard = standalone({
+      checks: [
+        { ...email, redactFor: refuses },
+        { id: 'phone', detect: patterns(['phone']), action: 'redact', redactFor: throws },
+      ],
+    });
+
+    const { text } = await guard.redact({ text: `jane@acme.com ${phone}` });
+
+    expect(refuses).not.toHaveBeenCalled();
+    expect(throws).not.toHaveBeenCalled();
+    expect(text).not.toContain('jane@acme.com');
+    expect(text).not.toContain(phone);
+  });
+
+  it('keeps one token per value across turns of one session, and restores every turn', async () => {
+    const guard = standalone({ checks: [piiAndPhone] });
+
+    const first = await guard.redact({ text: 'mail jane@acme.com' });
+    const second = await guard.redact({
+      text: `mail jane@acme.com or ${phone}`,
+      session: first.session,
+    });
+
+    expect(second.session).toBe(first.session);
+    expect(tokenOf(second.text!)).toBe(tokenOf(first.text!));
+    expect(first.session.tokens).toBe(2);
+    expect(guard.restore(first.text!, second.session).text).toBe('mail jane@acme.com');
+  });
+
+  it('gives two sessions the same token for a value, and each restores only its own', async () => {
+    const guard = standalone({ checks: [email] });
+
+    const a = await guard.redact({ text: 'jane@acme.com' });
+    const b = await guard.redact({ text: 'bob@acme.com' });
+    const same = await guard.redact({ text: 'jane@acme.com' });
+
+    expect(same.text).toBe(a.text);
+    expect(guard.restore(`${a.text} ${b.text}`, a.session)).toEqual({
+      text: `jane@acme.com ${b.text}`,
+      restored: 1,
+      unrestored: 1,
+    });
+  });
+
+  it('refuses a session from another guard or any other value, before any detector runs', async () => {
+    const detect = vi.fn<Detector>(() => []);
+    const guard = standalone({ checks: [{ id: 'pii', detect, action: 'redact' }] });
+    const { session: foreign } = await standalone({ checks: [email] }).redact({ text: 'x' });
+
+    for (const session of [foreign, { tokens: 0 }, 'session' as never]) {
+      await expect(guard.redact({ text: 'x', session })).rejects.toThrow(
+        new TypeError('guardMiddleware: session must come from redact on this guard'),
+      );
+      expect(() => guard.restore('x', session)).toThrow(TypeError);
+    }
+    expect(detect).not.toHaveBeenCalled();
+  });
+
+  it('shows only a count when a session is logged', async () => {
+    const guard = standalone({ checks: [piiAndPhone] });
+
+    const { session } = await guard.redact({ text: `jane@acme.com ${phone}` });
+
+    expect(JSON.stringify(session)).toBe('{"tokens":2}');
+    expect(inspect(session, { showHidden: true, depth: Infinity })).not.toMatch(/jane|415/);
+  });
+
+  it('rejects bad input with a TypeError naming the field, never the value', async () => {
+    const { logger, errors } = captureLogger();
+    const guard = standalone({ checks: [email], logger });
+    const cases: [unknown, string][] = [
+      [{ text: 'jane@acme.com', messages: [] }, 'redact needs text or messages'],
+      [{}, 'redact needs text or messages'],
+      [null, 'redact needs an object'],
+      [{ text: 42 }, 'redact text must be a string'],
+      [{ messages: 'jane@acme.com' }, 'redact messages must be an array'],
+      [{ messages: [null] }, 'redact messages must be an array of objects'],
+      [{ messages: ['jane@acme.com'] }, 'redact messages must be an array of objects'],
+      [
+        { messages: [{ role: 'user', content: () => 'jane' }] },
+        'redact messages must be plain data',
+      ],
+      [{ text: 'x', context: ['jane@acme.com'] }, 'redact context must be an object'],
+      [{ text: 'x', context: null }, 'redact context must be an object'],
+    ];
+
+    for (const [input, message] of cases) {
+      const error: unknown = await guard.redact(input as never).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(TypeError);
+      expect((error as Error).message).toContain(message);
+      expect((error as Error).message).not.toContain('jane');
+    }
+    // A caller's mistake is not a failure of the guard, so nothing is logged.
+    expect(errors()).toEqual([]);
+    const { session } = await guard.redact({ text: 'x' });
+    expect(() => guard.restore(42 as never, session)).toThrow('restore text must be a string');
+    expect(() => guard.restore('x', session, null as never)).toThrow(
+      'restore options must be an object',
+    );
+    expect(() => guard.restore('x', session, { json: 'yes' as never })).toThrow(
+      'restore json must be a boolean',
+    );
+  });
+
+  it('rejects when the guard itself fails, and logs only the kind of error', async () => {
+    const { logger, errors, everything } = captureLogger();
+    const guard = standalone({
+      checks: [{ ...email, restore: false }],
+      logger,
+      mask: (label) => {
+        if (label === 'email') throw new RangeError('cannot mask jane@acme.com');
+        return `[${label}]`;
+      },
+    });
+
+    await expect(guard.redact({ text: 'jane@acme.com' })).rejects.toThrow(RangeError);
+
+    expect(errors()).toEqual(['[VernLLM] guard: redact failed']);
+    expect(everything()).not.toContain('jane');
+  });
+
+  it('gives the result evaluate gives for the same input', async () => {
+    const checks: Check[] = [
+      { id: 'label', detect: keywords(['refund']) },
+      email,
+      { id: 'audit', detect: keywords(['x']), action: 'block', mode: 'audit' },
+    ];
+    const messages: WireMessage[] = [{ role: 'user', content: 'refund x to jane@acme.com' }];
+    // Fresh guards, so neither answers from the other's memo. Time spent differs run to run.
+    const timeless = (result: GuardResult) =>
+      JSON.parse(JSON.stringify(result, (key, value: unknown) => (key === 'ms' ? 0 : value)));
+
+    const { result } = await standalone({ checks }).redact({ messages });
+    const evaluated = await standalone({ checks }).evaluate({ messages });
+
+    expect(timeless(result)).toEqual(timeless(evaluated));
+    expect(result).toMatchObject({ outcome: 'redacted', labels: ['label', 'pii'] });
+    expect(result.input.audit).toEqual({ audit: 'block' });
+  });
+
+  it('runs a parallel block check before it returns', async () => {
+    const guard = standalone({
+      checks: [email, { id: 'p', detect: keywords(['secret']), action: 'block', parallel: true }],
+    });
+
+    const output = await guard.redact({ text: 'jane@acme.com secret' });
+
+    expect(output.result).toMatchObject({
+      outcome: 'blocked',
+      input: { checks: { p: { found: 1 } } },
+    });
+    expect(output.text).toBeUndefined();
+  });
+
+  it('passes context to when', async () => {
+    const guard = standalone({
+      checks: [{ ...email, when: (ctx) => ctx.context?.tenantId === 'acme' }],
+    });
+
+    const acme = await guard.redact({ text: 'jane@acme.com', context: { tenantId: 'acme' } });
+    const other = await guard.redact({ text: 'jane@acme.com', context: { tenantId: 'other' } });
+
+    expect(acme.text).not.toContain('jane@acme.com');
+    expect(other.text).toBe('jane@acme.com');
   });
 });

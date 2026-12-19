@@ -1,5 +1,7 @@
 import { createHmac } from 'node:crypto';
 
+import type { RestoreOutput } from '../../types/index.js';
+
 /** What a token stands for. */
 interface TokenEntry {
   value: string;
@@ -18,8 +20,14 @@ export interface TokenMap {
   readonly byValue: Map<string, string>;
   /** Value to token, for turning raw echoes into tokens. */
   readonly values: Map<string, string>;
-  /** Built from `values`, and dropped when it changes. */
-  echoPattern?: RegExp | undefined;
+  /** Built from `values`, raw and for JSON, and dropped when it changes. */
+  echo?: { raw?: Echo; json?: Echo } | undefined;
+}
+
+/** What raw echoes look like, and the token for each form. */
+interface Echo {
+  pattern: RegExp;
+  forms: Map<string, string>;
 }
 
 export function createTokenMap(): TokenMap {
@@ -63,6 +71,13 @@ function remember(map: TokenMap, token: string, value: string, mask: string | un
   }
 }
 
+/** Whether `at` follows an odd run of backslashes in JSON text, so it is inside an escape. */
+function inEscape(text: string, at: number): boolean {
+  let backslashes = 0;
+  while (at - backslashes > 0 && text[at - backslashes - 1] === '\\') backslashes++;
+  return backslashes % 2 === 1;
+}
+
 /**
  * The token for `value`: a keyed hash of its label and the value, so the same value has the same
  * token in a call and across turns, and no other process can tell what it stands for. An email
@@ -82,13 +97,14 @@ export function tokenFor(
   if (token === undefined) {
     token = makeToken(map, key, label, value);
     map.byValue.set(lookup, token);
-    if (!map.values.has(value)) {
-      map.values.set(value, token);
-      map.echoPattern = undefined;
-    }
   }
 
   remember(map, token, value, mask);
+  // An echo of the value becomes a token that masks it, once any of its tokens does.
+  if (!map.values.has(value) || mask !== undefined) {
+    map.values.set(value, token);
+    map.echo = undefined;
+  }
   return token;
 }
 
@@ -96,30 +112,54 @@ function escapePattern(text: string): string {
   return text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
-/**
- * Turns raw values the request held into their tokens. A target that was given the raw text may
- * echo it, and after this its answer looks like any other target's.
- */
-export function tokenizeKnown(text: string, map: TokenMap): string {
-  if (map.values.size === 0) return text;
-
-  map.echoPattern ??= new RegExp(
+/** Each value as it is, and with `json` also as it is written inside a JSON string. */
+function echoOf(map: TokenMap, json: boolean): Echo {
+  const forms = new Map<string, string>();
+  for (const [value, token] of map.values) {
+    forms.set(value, token);
+    if (json) forms.set(JSON.stringify(value).slice(1, -1), token);
+  }
+  const pattern = new RegExp(
     // Longest first, so a value that holds another is replaced whole.
-    [...map.values.keys()]
+    [...forms.keys()]
       .sort((a, b) => b.length - a.length)
       .map(escapePattern)
       .join('|'),
     'g',
   );
-  return text.replace(map.echoPattern, (match) => map.values.get(match)!);
+  return { pattern, forms };
 }
 
-export interface Restored {
-  text: string;
-  /** Tokens turned back into values. */
-  restored: number;
-  /** Token shaped text that stands for nothing in this call. It is left as it is. */
-  unrestored: number;
+/**
+ * Turns raw values the request held into their tokens. A target that was given the raw text may
+ * echo it, and after this its answer looks like any other target's. A token of this map is left
+ * whole, so a value that also appears inside it cannot break it. Text only shaped like a token is
+ * not, since it may be a value. Pass `json` when `text` is inside a JSON string, so an echo
+ * written with escapes is found too, but not one that starts inside an escape already there.
+ */
+export function tokenizeKnown(
+  text: string,
+  map: TokenMap,
+  options: { json?: boolean } = {},
+): string {
+  if (map.values.size === 0) return text;
+
+  const mode = options.json === true ? 'json' : 'raw';
+  map.echo ??= {};
+  const echo = (map.echo[mode] ??= echoOf(map, mode === 'json'));
+  const tokenize = (part: string) =>
+    part.replace(echo.pattern, (match, at: number) =>
+      mode === 'json' && inEscape(part, at) ? match : echo.forms.get(match)!,
+    );
+
+  let result = '';
+  let cursor = 0;
+  for (const match of text.matchAll(TOKEN_PATTERN)) {
+    if (!map.entries.has(match[0].toLowerCase())) continue;
+    result += tokenize(text.slice(cursor, match.index)) + match[0];
+    cursor = match.index + match[0].length;
+  }
+  return result + tokenize(text.slice(cursor));
 }
 
 /**
@@ -131,7 +171,7 @@ export function restoreTokens(
   text: string,
   map: TokenMap,
   options: { json?: boolean } = {},
-): Restored {
+): RestoreOutput {
   let restored = 0;
   let unrestored = 0;
 

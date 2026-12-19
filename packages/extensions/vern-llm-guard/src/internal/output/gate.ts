@@ -80,7 +80,11 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
 
   const extracted = outputSegments(value);
   const original = extracted.segments.map((segment) => segment.text);
-  const tokenized = original.map((text) => tokenizeKnown(unmark(text, input.marker), tokens));
+  const json = input.json === true;
+  // As JSON, an echo is written with escapes, and must become its token too.
+  const tokenized = original.map((text) =>
+    tokenizeKnown(unmark(text, input.marker), tokens, { json }),
+  );
   const segments: Segment[] = tokenized.map((text) => ({ text, source: 'output' }));
 
   const ranges = tokenized.map((text) => tokenRanges(text, tokens));
@@ -89,7 +93,7 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
     (check.action === 'redact' && extracted.fixed[segment] === true) ||
     (span.start !== undefined &&
       span.end !== undefined &&
-      (ranges[segment] ?? []).some(([start, end]) => span.start! < end && span.end! > start));
+      ranges[segment]!.some(([start, end]) => span.start! < end && span.end! > start));
 
   const scanned = await scan(compiled, segments, input.cache, { ...input.deps, skip });
   const { unscanned: _unscanned, ...phase } = scanned.report;

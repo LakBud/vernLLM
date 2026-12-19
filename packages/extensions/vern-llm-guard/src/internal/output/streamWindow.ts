@@ -57,7 +57,8 @@ export class TextWindow {
   /** Adds text, tokenizes what is known in it, and keeps positions that still mean the same. */
   append(delta: string): void {
     const before = this.buffer;
-    this.buffer = tokenizeKnown(unmark(before + delta, this.options.marker), this.options.tokens);
+    const { marker, tokens, json } = this.options;
+    this.buffer = tokenizeKnown(unmark(before + delta, marker), tokens, { json });
     const unchanged = commonPrefix(before, this.buffer);
     if (unchanged < before.length) {
       this.slowCovered = Math.min(this.slowCovered, unchanged);

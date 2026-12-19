@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { patterns, type Check, type Detector } from '../../../../src/index.js';
-import { block, deltas, failingMemo, run, setup, source } from './gateHelpers.js';
+import { tokenFor } from '../../../../src/internal/tokens/tokens.js';
+import { block, deltas, failingMemo, key, run, setup, source } from './gateHelpers.js';
 
 import type { StreamChunk } from 'vern-llm';
 
@@ -77,6 +78,18 @@ describe('gateStream when the guard itself fails', () => {
       expect(done[0]!.report.errors).toEqual([{ name: 'Error' }]);
     },
   );
+
+  it('fails open on the whole answer with its tokens restored and a masked value masked', async () => {
+    const s = withMemo('open', 1);
+    const token = tokenFor(s.tokens, key, 'email', 'jane@acme.com');
+    tokenFor(s.tokens, key, 'secret', 'hunter2', '[SECRET]');
+
+    const { drain, done } = run(s, source(deltas('hello'), `to ${token} hunter2 [X_ffff]`));
+    const { final } = await drain();
+
+    expect(final).toEqual({ value: 'to jane@acme.com [SECRET] [X_ffff]' });
+    expect(done[0]!.report).toMatchObject({ restored: 2, unrestored: 1 });
+  });
 
   it('fails closed or open for a tool call it cannot read', async () => {
     const call: StreamChunk = {
