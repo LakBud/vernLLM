@@ -5,9 +5,50 @@ import type { CompiledCheck } from '../../types/resolvedConfig.js';
 import type { ScanFinding } from '../scan/types.js';
 import type { InputSegment, Replacement } from '../segments/types.js';
 
+/** One span to replace: a finding, or overlapping findings merged into one. */
+interface Piece {
+  segment: number;
+  start: number;
+  end: number;
+  label: string;
+  /** The label of a check that never lets its value out, if one is in this piece. */
+  masked: string | undefined;
+}
+
 /**
- * Records a token for each `redact` finding that `applies` to, and returns where each goes. An
- * image has no offsets, so a redact check on one blocked the scan and never gets here.
+ * Overlapping findings merged into one piece, so no part of either is left out. An image has no
+ * offsets, so a redact check on one blocked the scan and never gets here.
+ */
+function piecesOf(findings: readonly ScanFinding[]): Piece[] {
+  const sorted = findings
+    .map(({ check, segment, span }) => {
+      const label = span.label ?? check.label;
+      return {
+        segment,
+        start: span.start!,
+        end: span.end!,
+        label,
+        masked: check.restore ? undefined : label,
+      };
+    })
+    .sort((a, b) => a.segment - b.segment || a.start - b.start);
+
+  const pieces: Piece[] = [];
+  for (const next of sorted) {
+    const last = pieces.at(-1);
+    if (last?.segment !== next.segment || next.start >= last.end) {
+      pieces.push(next);
+      continue;
+    }
+    last.end = Math.max(last.end, next.end);
+    last.masked ??= next.masked;
+  }
+  return pieces;
+}
+
+/**
+ * Records a token for each `redact` finding that `applies` to, and returns where each goes. Every
+ * mask is made before the first token is recorded, so a mask that throws leaves `tokens` as it was.
  */
 export function redactionsOf(
   findings: readonly ScanFinding[],
@@ -17,20 +58,23 @@ export function redactionsOf(
   mask: (label: string) => string,
   applies: (check: CompiledCheck) => boolean = () => true,
 ): Replacement[] {
-  const replacements: Replacement[] = [];
-  for (const { check, segment, span } of findings) {
-    if (check.action !== 'redact' || !applies(check)) continue;
+  const pieces = piecesOf(
+    findings.filter(({ check }) => check.action === 'redact' && applies(check)),
+  ).map((piece) => ({
+    ...piece,
+    mask: piece.masked === undefined ? undefined : mask(piece.masked),
+  }));
 
-    const { start, end } = { start: span.start!, end: span.end! };
-    const label = span.label ?? check.label;
-    const token = tokenFor(
+  return pieces.map(({ segment, start, end, label, mask: masked }) => ({
+    segment,
+    start,
+    end,
+    text: tokenFor(
       tokens,
       key,
       label,
       (segments[segment] as Segment).text.slice(start, end),
-      check.restore ? undefined : mask(label),
-    );
-    replacements.push({ segment, start, end, text: token });
-  }
-  return replacements;
+      masked,
+    ),
+  }));
 }

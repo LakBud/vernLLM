@@ -68,9 +68,12 @@ Pass either `messages` or `text`, never both. `messages` is for `'input'` only.
     },
     messages: {
       description: 'A request, as the guard would see it on the way in.',
-      type: 'Message[]',
+      type: 'readonly WireMessage[]',
     },
-    context: { description: "What a check's when reads as ctx.context.", type: 'unknown' },
+    context: {
+      description: "What a check's when reads as ctx.context.",
+      type: 'CallContext | undefined',
+    },
     session: {
       description: 'A session from an earlier redact on this guard, so a value keeps its token.',
       type: 'RedactSession',
@@ -94,7 +97,7 @@ It resolves to a `RedactOutput`:
     messages: {
       description:
         'The messages with tokens, marked when spotlight is on. Absent when blocked or for text.',
-      type: 'Message[]',
+      type: 'WireMessage[]',
     },
   }}
 />

@@ -79,12 +79,8 @@ export async function readOutput(
     if (!compiled.failClosed) {
       finish(false);
       // The checks could not run, but the caller must still not be handed a token.
-      try {
-        const restored = restoreOnly(result.value, state.tokens, state.marker);
-        return restored === result.value ? result : { ...result, value: restored };
-      } catch {
-        return result;
-      }
+      const restored = restoreOnly(result.value, state.tokens, state.marker);
+      return restored === result.value ? result : { ...result, value: restored };
     }
     state.output = {
       checks: {},

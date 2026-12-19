@@ -1,7 +1,13 @@
 import { isLLMError, isStreamResult, type StreamChunk } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
-import { keywords, patterns, type Check, type GuardResult } from '../../src/index.js';
+import {
+  keywords,
+  patterns,
+  type Check,
+  type Detector,
+  type GuardResult,
+} from '../../src/index.js';
 import { createStreamClient, harness, textDeltas, tokenIn } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const, stream: true as const };
@@ -214,6 +220,102 @@ describe('tool calls in a stream', () => {
         complete: true,
       },
     ]);
+  });
+});
+
+describe('an escaped echo in a stream', () => {
+  // A quote and a backslash, so the echo inside JSON is written with escapes.
+  const value = String.raw`a"b\c`;
+  const secret: Detector = (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(value);
+      return start < 0 ? [] : [{ segment: index, start, end: start + value.length }];
+    });
+  const masked: Check = { id: 'secret', detect: secret, action: 'redact', restore: false };
+  const echoed = JSON.stringify({ name: value });
+
+  it('masks it in a JSON answer, and keeps the JSON valid', async () => {
+    const { client } = createStreamClient(textDeltas(echoed, 5, 5, 5));
+    const { llm } = harness({ checks: [masked] }, { client });
+
+    const { text } = await read(llm, { ...call, userContent: `keep ${value}`, jsonMode: true });
+
+    expect(JSON.parse(text)).toEqual({ name: '[SECRET]' });
+  });
+
+  it('masks it in tool call arguments, and keeps them valid', async () => {
+    const { client } = createStreamClient(() =>
+      (async function* () {
+        yield {
+          type: 'tool_call_delta',
+          index: 0,
+          id: 't1',
+          name: 'send',
+          argumentsDelta: echoed,
+        } as const;
+      })(),
+    );
+    const { llm } = harness({ checks: [masked] }, { client });
+
+    const { seen } = await read(llm, { ...call, userContent: `keep ${value}` });
+
+    const args = seen.find((chunk) => chunk.type === 'tool_call_delta') as { argsDelta: string };
+    expect(JSON.parse(args.argsDelta)).toEqual({ name: '[SECRET]' });
+  });
+});
+
+describe('when the guard itself fails in a stream', () => {
+  it('restores tool call arguments as JSON, and keeps a masked value masked', async () => {
+    const value = String.raw`a"b\c`;
+    const secret: Detector = (segments) =>
+      segments.flatMap((segment, index) => {
+        const start = segment.text.indexOf(value);
+        return start < 0 ? [] : [{ segment: index, start, end: start + value.length }];
+      });
+    const card: Check = { id: 'card', detect: patterns(['card']), action: 'redact', on: 'output' };
+    // The card mask breaks the output gate, and the guard fails open.
+    const mask = (label: string) => {
+      if (label === 'card') throw new Error('mask broke');
+      return `[${label.toUpperCase()}]`;
+    };
+    const { client } = createStreamClient((params) => {
+      const token = /\[SECRET_[0-9a-f]+\]/.exec(JSON.stringify(params))![0];
+      const args = JSON.stringify({
+        name: token,
+        raw: 'jane@acme.com',
+        card: '4111 1111 1111 1111',
+      });
+      return (async function* () {
+        yield {
+          type: 'tool_call_delta',
+          index: 0,
+          id: 't1',
+          name: 'send',
+          argumentsDelta: args,
+        } as const;
+      })();
+    });
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'secret', detect: secret, action: 'redact' },
+          { ...pii, restore: false },
+          card,
+        ],
+        onError: 'open',
+        mask,
+      } as never,
+      { client },
+    );
+
+    const { seen } = await read(llm, { ...call, userContent: `keep ${value} jane@acme.com` });
+
+    const args = seen.find((chunk) => chunk.type === 'tool_call_delta') as { argsDelta: string };
+    expect(JSON.parse(args.argsDelta)).toEqual({
+      name: value,
+      raw: '[EMAIL]',
+      card: '4111 1111 1111 1111',
+    });
   });
 });
 

@@ -26,5 +26,5 @@ export function restore(
   const { tokens, markers } = sessions.stateOf(session);
   let unmarked = text;
   for (const marker of markers) unmarked = unmark(unmarked, marker);
-  return restoreTokens(tokenizeKnown(unmarked, tokens), tokens, { json });
+  return restoreTokens(tokenizeKnown(unmarked, tokens, { json }), tokens, { json });
 }

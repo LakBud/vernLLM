@@ -20,8 +20,14 @@ export interface TokenMap {
   readonly byValue: Map<string, string>;
   /** Value to token, for turning raw echoes into tokens. */
   readonly values: Map<string, string>;
-  /** Built from `values`, and dropped when it changes. */
-  echoPattern?: RegExp | undefined;
+  /** Built from `values`, raw and for JSON, and dropped when it changes. */
+  echo?: { raw?: Echo; json?: Echo } | undefined;
+}
+
+/** What raw echoes look like, and the token for each form. */
+interface Echo {
+  pattern: RegExp;
+  forms: Map<string, string>;
 }
 
 export function createTokenMap(): TokenMap {
@@ -86,7 +92,7 @@ export function tokenFor(
     map.byValue.set(lookup, token);
     if (!map.values.has(value)) {
       map.values.set(value, token);
-      map.echoPattern = undefined;
+      map.echo = undefined;
     }
   }
 
@@ -98,22 +104,49 @@ function escapePattern(text: string): string {
   return text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
-/**
- * Turns raw values the request held into their tokens. A target that was given the raw text may
- * echo it, and after this its answer looks like any other target's.
- */
-export function tokenizeKnown(text: string, map: TokenMap): string {
-  if (map.values.size === 0) return text;
-
-  map.echoPattern ??= new RegExp(
+/** Each value as it is, and with `json` also as it is written inside a JSON string. */
+function echoOf(map: TokenMap, json: boolean): Echo {
+  const forms = new Map<string, string>();
+  for (const [value, token] of map.values) {
+    forms.set(value, token);
+    if (json) forms.set(JSON.stringify(value).slice(1, -1), token);
+  }
+  const pattern = new RegExp(
     // Longest first, so a value that holds another is replaced whole.
-    [...map.values.keys()]
+    [...forms.keys()]
       .sort((a, b) => b.length - a.length)
       .map(escapePattern)
       .join('|'),
     'g',
   );
-  return text.replace(map.echoPattern, (match) => map.values.get(match)!);
+  return { pattern, forms };
+}
+
+/**
+ * Turns raw values the request held into their tokens. A target that was given the raw text may
+ * echo it, and after this its answer looks like any other target's. Token shaped text is left
+ * whole, so a value that also appears inside a token cannot break it. Pass `json` when `text` is
+ * inside a JSON string, so an echo written with escapes is found too.
+ */
+export function tokenizeKnown(
+  text: string,
+  map: TokenMap,
+  options: { json?: boolean } = {},
+): string {
+  if (map.values.size === 0) return text;
+
+  const mode = options.json === true ? 'json' : 'raw';
+  map.echo ??= {};
+  const echo = (map.echo[mode] ??= echoOf(map, mode === 'json'));
+  const tokenize = (part: string) => part.replace(echo.pattern, (match) => echo.forms.get(match)!);
+
+  let result = '';
+  let cursor = 0;
+  for (const match of text.matchAll(TOKEN_PATTERN)) {
+    result += tokenize(text.slice(cursor, match.index)) + match[0];
+    cursor = match.index + match[0].length;
+  }
+  return result + tokenize(text.slice(cursor));
 }
 
 /**

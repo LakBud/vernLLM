@@ -19,6 +19,19 @@ interface Fields {
   session: RedactSession | undefined;
 }
 
+/**
+ * A copy of the messages, taken before the scan: what is checked is what is returned, even if the
+ * caller changes its own messages while a detector is pending.
+ */
+function snapshot(messages: readonly WireMessage[] | undefined): WireMessage[] | undefined {
+  if (messages === undefined) return undefined;
+  try {
+    return structuredClone(messages) as WireMessage[];
+  } catch {
+    return invalid('redact messages must be plain data');
+  }
+}
+
 /** Reads and validates the input. Names the field, never its value. */
 export function checkRedactInput(input: RedactInput): Fields {
   if (typeof input !== 'object' || input === null) invalid('redact needs an object');
@@ -48,7 +61,7 @@ export function checkRedactInput(input: RedactInput): Fields {
   ) {
     invalid('redact context must be an object');
   }
-  return fields;
+  return { ...fields, messages: snapshot(fields.messages) };
 }
 
 /** The text or messages with values replaced, and messages marked for spotlight. */
@@ -61,7 +74,7 @@ function redacted(
 ): Pick<RedactOutput, 'text' | 'messages'> {
   if (fields.messages === undefined) return { text: replaceSpans(fields.text!, replacements) };
 
-  let messages = [...applyReplacements(fields.messages, extracted, replacements)];
+  let messages = applyReplacements(fields.messages, extracted, replacements) as WireMessage[];
   // After the replacements, as in a call: offsets are in the text as it was given.
   const { spotlight: sources, version } = live.compiled;
   if (sources !== undefined) {
