@@ -20,14 +20,22 @@ export interface TokenMap {
   readonly byValue: Map<string, string>;
   /** Value to token, for turning raw echoes into tokens. */
   readonly values: Map<string, string>;
-  /** Built from `values`, raw and for JSON, and dropped when it changes. */
+  /** Built from `values` and the masks, raw and for JSON, and dropped when either changes. */
   echo?: { raw?: Echo; json?: Echo } | undefined;
 }
 
-/** What raw echoes look like, and the token for each form. */
-interface Echo {
+/** One kind of value as an echo spells it, and the token for each spelling. */
+interface Forms {
   pattern: RegExp;
   forms: Map<string, string>;
+}
+
+/** What echoes look like: masked values first, so one inside a longer value is still masked. */
+interface Echo {
+  passes: Forms[];
+  /** Every spelling, for text that may still grow into one. */
+  all: string[];
+  longest: number;
 }
 
 export function createTokenMap(): TokenMap {
@@ -61,21 +69,17 @@ function makeToken(map: TokenMap, key: Uint8Array, label: string, value: string)
   return format(label, hex);
 }
 
-/** Records what a token stands for. Masking wins: one check that never lets a value out is enough. */
+/**
+ * Records what a token stands for. Masking wins: one check that never lets a value out is enough,
+ * and then every token of that value restores as a mask, including ones given out before.
+ */
 function remember(map: TokenMap, token: string, value: string, mask: string | undefined): void {
-  const entry = map.entries.get(token.toLowerCase());
-  if (entry === undefined) {
-    map.entries.set(token.toLowerCase(), { value, ...(mask !== undefined && { mask }) });
-  } else if (mask !== undefined) {
-    entry.mask = mask;
+  if (!map.entries.has(token.toLowerCase())) map.entries.set(token.toLowerCase(), { value });
+  if (mask === undefined) return;
+  for (const entry of map.entries.values()) {
+    if (entry.value === value) entry.mask ??= mask;
   }
-}
-
-/** Whether `at` follows an odd run of backslashes in JSON text, so it is inside an escape. */
-function inEscape(text: string, at: number): boolean {
-  let backslashes = 0;
-  while (at - backslashes > 0 && text[at - backslashes - 1] === '\\') backslashes++;
-  return backslashes % 2 === 1;
+  map.echo = undefined;
 }
 
 /**
@@ -100,8 +104,7 @@ export function tokenFor(
   }
 
   remember(map, token, value, mask);
-  // An echo of the value becomes a token that masks it, once any of its tokens does.
-  if (!map.values.has(value) || mask !== undefined) {
+  if (!map.values.has(value)) {
     map.values.set(value, token);
     map.echo = undefined;
   }
@@ -112,30 +115,133 @@ function escapePattern(text: string): string {
   return text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
-/** Each value as it is, and with `json` also as it is written inside a JSON string. */
-function echoOf(map: TokenMap, json: boolean): Echo {
-  const forms = new Map<string, string>();
-  for (const [value, token] of map.values) {
-    forms.set(value, token);
-    if (json) forms.set(JSON.stringify(value).slice(1, -1), token);
+/** What can still become the second half of a surrogate pair, written as an escape. */
+const LOW_HALF = /^\\(u([dD]([c-fC-F]([0-9a-fA-F]([0-9a-fA-F])?)?)?)?)?$/;
+
+/** The length of the escape at `at` in JSON text, or `undefined` while it is not finished. */
+function escapeLength(text: string, at: number): number | undefined {
+  if (at + 1 >= text.length) return undefined;
+  if (text[at + 1] !== 'u') return 2;
+  const hex = text.slice(at + 2, at + 6);
+  if (!/^[0-9a-fA-F]{4}$/.test(hex)) return at + 6 > text.length ? undefined : 2;
+  const unit = Number.parseInt(hex, 16);
+  if (unit < 0xd800 || unit > 0xdbff) return 6;
+
+  // The first half of a pair, and the second half may follow as an escape too.
+  const next = text.slice(at + 6, at + 12);
+  if (next.length === 6) return LOW_HALF.test(next) ? 12 : 6;
+  return next.length === 0 || LOW_HALF.test(next) ? undefined : 6;
+}
+
+/** An escape as `JSON.stringify` writes it, or as it is when JSON has no such escape. */
+function standard(escape: string): string {
+  try {
+    return JSON.stringify(JSON.parse(`"${escape}"`)).slice(1, -1);
+  } catch {
+    return escape;
   }
+}
+
+/**
+ * JSON text with every escape written the one way `JSON.stringify` writes it, in one pass, so an
+ * echo is found however it was escaped. An escape cut off by the end is left as it is.
+ */
+function canonical(text: string): string {
+  let result = '';
+  let at = 0;
+  while (at < text.length) {
+    const next = text.indexOf('\\', at);
+    if (next === -1) break;
+    const length = escapeLength(text, next);
+    if (length === undefined) break;
+    const escape = text.slice(next, next + length);
+    result += text.slice(at, next) + standard(escape);
+    at = next + length;
+  }
+  return result + text.slice(at);
+}
+
+/** Where an escape still being written starts at the end of JSON text, or `text.length`. */
+function openEscape(text: string): number {
+  for (let at = text.indexOf('\\'); at !== -1;) {
+    const length = escapeLength(text, at);
+    if (length === undefined) return at;
+    at = text.indexOf('\\', at + length);
+  }
+  return text.length;
+}
+
+/** Where a match may start in JSON text, in one pass: not inside an escape. */
+function matchStarts(text: string): Uint8Array {
+  const starts = new Uint8Array(text.length);
+  for (let at = 0; at < text.length;) {
+    starts[at] = 1;
+    at += text[at] === '\\' ? (escapeLength(text, at) ?? text.length - at) : 1;
+  }
+  return starts;
+}
+
+function formsOf(spellings: Map<string, string>): Forms {
   const pattern = new RegExp(
     // Longest first, so a value that holds another is replaced whole.
-    [...forms.keys()]
+    [...spellings.keys()]
       .sort((a, b) => b.length - a.length)
       .map(escapePattern)
       .join('|'),
     'g',
   );
-  return { pattern, forms };
+  return { pattern, forms: spellings };
+}
+
+/** Each value as it is, or with `json` as `JSON.stringify` writes it inside a string. */
+function echoOf(map: TokenMap, json: boolean): Echo {
+  const masked = new Map<string, string>();
+  const open = new Map<string, string>();
+  for (const [value, token] of map.values) {
+    const into = map.entries.get(token.toLowerCase())!.mask === undefined ? open : masked;
+    into.set(json ? JSON.stringify(value).slice(1, -1) : value, token);
+  }
+  const all = [...masked.keys(), ...open.keys()];
+  return {
+    passes: [masked, open].filter((forms) => forms.size > 0).map(formsOf),
+    all,
+    longest: Math.max(...all.map((form) => form.length)),
+  };
+}
+
+function echoFor(map: TokenMap, json: boolean): Echo {
+  map.echo ??= {};
+  return (map.echo[json ? 'json' : 'raw'] ??= echoOf(map, json));
+}
+
+/** One pass of `tokenizeKnown`: a token of this map is left whole, the rest is searched. */
+function tokenizePass(text: string, map: TokenMap, forms: Forms, json: boolean): string {
+  const starts = json ? matchStarts(text) : undefined;
+  let result = '';
+  let cursor = 0;
+  const tokenize = (end: number) => {
+    const part = text.slice(cursor, end);
+    const offset = cursor;
+    return part.replace(forms.pattern, (match, at: number) =>
+      starts !== undefined && starts[offset + at] === 0 ? match : forms.forms.get(match)!,
+    );
+  };
+  for (const match of text.matchAll(TOKEN_PATTERN)) {
+    if (!map.entries.has(match[0].toLowerCase())) continue;
+    result += tokenize(match.index) + match[0];
+    cursor = match.index + match[0].length;
+  }
+  return result + tokenize(text.length);
 }
 
 /**
  * Turns raw values the request held into their tokens. A target that was given the raw text may
- * echo it, and after this its answer looks like any other target's. A token of this map is left
- * whole, so a value that also appears inside it cannot break it. Text only shaped like a token is
- * not, since it may be a value. Pass `json` when `text` is inside a JSON string, so an echo
- * written with escapes is found too, but not one that starts inside an escape already there.
+ * echo it, and after this its answer looks like any other target's. Masked values go first, so
+ * one inside a longer value that restores stays masked. A token of this map is left whole, so a
+ * value that also appears inside it cannot break it. Text only shaped like a token is not, since
+ * it may be a value. Pass `json` when `text` is inside a JSON string: its escapes are written the
+ * standard way first, so an echo is found however it was escaped, but not one that starts inside
+ * an escape.
  */
 export function tokenizeKnown(
   text: string,
@@ -144,22 +250,33 @@ export function tokenizeKnown(
 ): string {
   if (map.values.size === 0) return text;
 
-  const mode = options.json === true ? 'json' : 'raw';
-  map.echo ??= {};
-  const echo = (map.echo[mode] ??= echoOf(map, mode === 'json'));
-  const tokenize = (part: string) =>
-    part.replace(echo.pattern, (match, at: number) =>
-      mode === 'json' && inEscape(part, at) ? match : echo.forms.get(match)!,
-    );
+  const json = options.json === true;
+  let result = json ? canonical(text) : text;
+  for (const forms of echoFor(map, json).passes) result = tokenizePass(result, map, forms, json);
+  return result;
+}
 
-  let result = '';
-  let cursor = 0;
-  for (const match of text.matchAll(TOKEN_PATTERN)) {
-    if (!map.entries.has(match[0].toLowerCase())) continue;
-    result += tokenize(text.slice(cursor, match.index)) + match[0];
-    cursor = match.index + match[0].length;
+/**
+ * Where text that may still become an echo starts, at or after `from`: a spelling of a value cut
+ * off by the end of `text`, or, with `json`, an escape not finished yet. `text.length` when none.
+ * Sending such text early would let `tokenizeKnown` change it after it went out.
+ */
+export function unfinishedEcho(
+  text: string,
+  map: TokenMap,
+  options: { json?: boolean },
+  from: number,
+): number {
+  if (map.values.size === 0) return text.length;
+
+  const json = options.json === true;
+  const { all, longest } = echoFor(map, json);
+  const end = json ? openEscape(text) : text.length;
+  for (let at = Math.max(from, end - longest + 1); at < end; at++) {
+    const tail = text.slice(at, end);
+    if (all.some((form) => form.length > tail.length && form.startsWith(tail))) return at;
   }
-  return result + tokenize(text.slice(cursor));
+  return Math.max(from, end);
 }
 
 /**

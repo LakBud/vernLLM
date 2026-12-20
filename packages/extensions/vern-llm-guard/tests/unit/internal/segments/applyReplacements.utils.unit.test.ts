@@ -64,13 +64,13 @@ describe('applyReplacements', () => {
     expect(result).toBe('a [N1] b [N2] c');
   });
 
-  it('drops a replacement that overlaps an earlier one', () => {
+  it('widens a replacement over one that overlaps it, so no part of either is left', () => {
     const extracted = outputSegments('abcdef');
     const result = applyReplacements('abcdef', extracted, [
       { segment: 0, start: 1, end: 4, text: 'X' },
       { segment: 0, start: 3, end: 5, text: 'Y' },
     ]);
-    expect(result).toBe('aXef');
+    expect(result).toBe('aXf');
   });
 
   it('writes into JSON values and tool call arguments', () => {

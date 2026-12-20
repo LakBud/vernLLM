@@ -223,6 +223,15 @@ describe('tool calls in a stream', () => {
   });
 });
 
+/** Finds `part` wherever it is, as `label`. */
+const finds =
+  (part: string, label: string): Detector =>
+  (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(part);
+      return start < 0 ? [] : [{ segment: index, start, end: start + part.length, label }];
+    });
+
 describe('an escaped echo in a stream', () => {
   // A quote and a backslash, so the echo inside JSON is written with escapes.
   const value = String.raw`a"b\c`;
@@ -241,6 +250,41 @@ describe('an escaped echo in a stream', () => {
     const { text } = await read(llm, { ...call, userContent: `keep ${value}`, jsonMode: true });
 
     expect(JSON.parse(text)).toEqual({ name: '[SECRET]' });
+  });
+
+  it('holds an echo longer than holdChars until it is whole, and sends valid JSON', async () => {
+    const long = 'say "hi" '.repeat(24).trim();
+    const answer = JSON.stringify({ a: long, b: 'tail text here with more words' });
+    const { client } = createStreamClient(textDeltas(answer, 256, 200));
+    const { llm } = harness(
+      {
+        checks: [{ id: 'secret', detect: finds(long, 'secret'), action: 'redact', restore: false }],
+      },
+      { client },
+    );
+
+    const { text } = await read(llm, { ...call, userContent: `keep ${long}`, jsonMode: true });
+
+    expect(JSON.parse(text)).toEqual({ a: '[SECRET]', b: 'tail text here with more words' });
+  });
+
+  it('finds an echo spelled with other escapes, cut into small chunks', async () => {
+    const answer = String.raw`{"k":"\u0061\/b and more words to fill the window up past it"}`;
+    const { client } = createStreamClient(textDeltas(answer, 3, 3, 3, 3, 3, 60));
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'secret', detect: finds('a/b', 'secret'), action: 'redact', restore: false },
+        ],
+      },
+      { client },
+    );
+
+    const { text } = await read(llm, { ...call, userContent: 'x a/b', jsonMode: true });
+
+    expect(JSON.parse(text)).toEqual({
+      k: '[SECRET] and more words to fill the window up past it',
+    });
   });
 
   it('masks it in tool call arguments, and keeps them valid', async () => {
@@ -262,6 +306,68 @@ describe('an escaped echo in a stream', () => {
     const args = seen.find((chunk) => chunk.type === 'tool_call_delta') as { argsDelta: string };
     expect(JSON.parse(args.argsDelta)).toEqual({ name: '[SECRET]' });
   });
+});
+
+describe('overlaps and split echoes in a stream', () => {
+  it('masks overlapping findings as one, in the chunks and the whole answer', async () => {
+    const { client } = createStreamClient(textDeltas('write to jane@acme.com!', 4, 4, 4, 4, 4, 3));
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'head', detect: finds('jane@acm', 'head'), action: 'redact', on: 'output' },
+          { id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact', on: 'output' },
+        ],
+      },
+      { client },
+    );
+
+    const { text, final } = await read(llm);
+
+    expect(text).toBe('write to [HEAD]!');
+    expect(final).toEqual({ value: 'write to [HEAD]!' });
+  });
+
+  it('sends an echo split across chunks whole when release is immediate', async () => {
+    const { client } = createStreamClient(
+      textDeltas('write to jane@acme.com and then more words', 12, 30),
+    );
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'e', detect: finds('jane@acme.com', 'email'), action: 'redact', restore: false },
+        ],
+        stream: { release: 'immediate' },
+      },
+      { client },
+    );
+
+    const { text, final } = await read(llm, { ...call, userContent: 'mail jane@acme.com' });
+
+    expect(text).toBe('write to [EMAIL] and then more words');
+    expect(final).toEqual({ value: text });
+  });
+
+  it.each([
+    ['an escape', 'a/b', String.raw`{"k":"\u0061\/b and then more words"}`, 3],
+    ['a lone backslash', 'a/b', String.raw`{"k":"\u0061\/b and then more words"}`, 7],
+    ['a surrogate pair', 'hi 😀', String.raw`{"k":"hi \ud83d\ude00 and then more words"}`, 15],
+  ])(
+    'sends %s split across chunks whole when release is immediate',
+    async (_, value, answer, cut) => {
+      const { client } = createStreamClient(textDeltas(answer, cut, 3, 3, 3, 60));
+      const { llm } = harness(
+        {
+          checks: [{ id: 's', detect: finds(value, 'secret'), action: 'redact', restore: false }],
+          stream: { release: 'immediate' },
+        },
+        { client },
+      );
+
+      const { text } = await read(llm, { ...call, userContent: `x ${value}`, jsonMode: true });
+
+      expect(JSON.parse(text)).toEqual({ k: '[SECRET] and then more words' });
+    },
+  );
 });
 
 describe('when the guard itself fails in a stream', () => {

@@ -351,7 +351,67 @@ describe('redact outside a call', () => {
     expect(JSON.parse(literal)).toEqual({ a: '\\nsecret' });
   });
 
-  it('masks a raw echo of a value that a later turn masks under another label', async () => {
+  it('masks an echo inside JSON however it is escaped, and leaves other escapes valid', async () => {
+    const guard = standalone({
+      checks: [{ id: 'secret', detect: finds('a/b', 'secret'), action: 'redact', restore: false }],
+    });
+    const emoji = standalone({
+      checks: [{ id: 'face', detect: finds('hi 😀', 'face'), action: 'redact', restore: false }],
+    });
+    const { session } = await guard.redact({ text: 'x a/b' });
+    const faces = await emoji.redact({ text: 'x hi 😀' });
+    const restore = (text: string) => guard.restore(text, session, { json: true }).text;
+
+    for (const spelled of [
+      String.raw`a\/b`,
+      String.raw`\u0061/b`,
+      String.raw`\u0061\u002F\u0062`,
+    ]) {
+      expect(JSON.parse(restore(`{"k":"${spelled}"}`))).toEqual({ k: '[SECRET]' });
+    }
+    expect(
+      JSON.parse(
+        emoji.restore(String.raw`{"k":"hi \ud83d\ude00"}`, faces.session, { json: true }).text,
+      ),
+    ).toEqual({ k: '[FACE]' });
+    // A value with a backslash is found only as JSON writes it: `\b` alone is another character.
+    const slash = standalone({
+      checks: [
+        { id: 'path', detect: finds(String.raw`a\b`, 'path'), action: 'redact', restore: false },
+      ],
+    });
+    const paths = await slash.redact({ text: String.raw`x a\b` });
+    expect(
+      slash.restore(String.raw`{"k":"a\b","j":"a\\b"}`, paths.session, { json: true }).text,
+    ).toBe(String.raw`{"k":"a\b","j":"[PATH]"}`);
+    // An escape JSON does not have is left as it was, and so is everything else.
+    expect(restore(String.raw`{"k":"\x and \u00e9"}`)).toBe(String.raw`{"k":"\x and é"}`);
+    // After one, and after half a surrogate pair, the value is still found.
+    expect(restore(String.raw`{"k":"\uZZZZ \u0061/b"}`)).toBe(String.raw`{"k":"\uZZZZ [SECRET]"}`);
+    expect(restore(String.raw`{"k":"\ud83da/b"}`)).toBe(String.raw`{"k":"\ud83d[SECRET]"}`);
+    expect(restore(String.raw`{"k":"\ud83d and \u0061/b"}`)).toBe(
+      String.raw`{"k":"\ud83d and [SECRET]"}`,
+    );
+  });
+
+  it('keeps a value masked by a later turn masked inside an echo of a longer value', async () => {
+    const guard = standalone({
+      checks: [{ id: 'm', detect: finds('jane@acme.com', 'email'), action: 'redact' }],
+    });
+    const first = await guard.redact({ text: 'jane@acme.com' });
+
+    guard.update({
+      version: 'v2',
+      checks: [{ id: 'd', detect: finds('acme.com', 'domain'), action: 'redact', restore: false }],
+    });
+    await guard.redact({ text: 'acme.com', session: first.session });
+
+    expect(guard.restore('to jane@acme.com', first.session).text).toBe('to jane@[DOMAIN]');
+    // A token given out before for the longer value still restores it whole.
+    expect(guard.restore(first.text!, first.session).text).toBe('jane@acme.com');
+  });
+
+  it('masks a value that a later turn masks under another label, in echoes and old tokens', async () => {
     const guard = standalone({
       checks: [{ id: 'a', detect: finds('jane@acme.com', 'first'), action: 'redact' }],
     });
@@ -366,8 +426,8 @@ describe('redact outside a call', () => {
     await guard.redact({ text: 'jane@acme.com', session: first.session });
 
     expect(guard.restore('to jane@acme.com', first.session).text).toBe('to [SECOND]');
-    // The earlier token was issued restorable, and still restores.
-    expect(guard.restore(first.text!, first.session).text).toBe('jane@acme.com');
+    // An answer may still hold the earlier token, from history: masking wins there too.
+    expect(guard.restore(first.text!, first.session).text).toBe('[SECOND]');
   });
 
   it('restores a value that is also part of its own token', async () => {

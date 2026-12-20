@@ -127,6 +127,15 @@ describe('evaluate', () => {
   });
 });
 
+/** Finds `part` wherever it is, as `label`. */
+const finds =
+  (part: string, label: string): Detector =>
+  (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(part);
+      return start < 0 ? [] : [{ segment: index, start, end: start + part.length, label }];
+    });
+
 describe('redactText', () => {
   const checks: Check[] = [
     { id: 'pii', detect: patterns(['email']), action: 'redact' },
@@ -149,6 +158,19 @@ describe('redactText', () => {
 
     expect(guard.redactText('project-x is audited')).toBe('project-x is audited');
     expect(guard.redactText('')).toBe('');
+  });
+
+  it('masks overlapping findings as one, so no part of either is left', () => {
+    const guard = guardMiddleware({
+      version: 'v1',
+      logger: 'silent',
+      checks: [
+        { id: 'head', detect: finds('jane@acm', 'head'), action: 'redact' },
+        { id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact' },
+      ],
+    });
+
+    expect(guard.redactText('mail jane@acme.com!')).toBe('mail [HEAD]!');
   });
 
   it('skips a check that answers with a promise, because it must be synchronous', () => {

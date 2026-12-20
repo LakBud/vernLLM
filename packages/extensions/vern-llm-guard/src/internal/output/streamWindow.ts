@@ -1,6 +1,12 @@
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
-import { restoreTokens, tokenizeKnown, tokenRanges, type TokenMap } from '../tokens/tokens.js';
+import {
+  restoreTokens,
+  tokenizeKnown,
+  tokenRanges,
+  unfinishedEcho,
+  type TokenMap,
+} from '../tokens/tokens.js';
 import { advance, startState, stringAt } from './json.utils.js';
 import { boundaryBefore, commonPrefix, notInPair, tailStart } from './streamText.utils.js';
 
@@ -72,8 +78,14 @@ export class TextWindow {
     const { buffer, sent } = this;
     if (final) return buffer.length;
 
-    const { holdChars, release, marker, tokens } = this.options;
-    if (release === 'immediate') return Math.min(buffer.length, tailStart(buffer, marker));
+    const { holdChars, release, marker, tokens, json } = this.options;
+    // Text that may still become an echo is held in either mode: once its token replaced it, text
+    // already sent would no longer match the buffer.
+    const open = Math.min(
+      tailStart(buffer, marker),
+      unfinishedEcho(buffer, tokens, { json }, sent),
+    );
+    if (release === 'immediate') return Math.min(buffer.length, open);
 
     let limit = buffer.length - holdChars;
     if (hasSlow) limit = Math.min(limit, this.slowCovered);
@@ -91,7 +103,6 @@ export class TextWindow {
       ...pieces.map((piece): [number, number] => [piece.start, piece.end]),
       ...tokenRanges(buffer, tokens),
     ];
-    const open = tailStart(buffer, marker);
     for (let pass = 0; pass < 2; pass++) {
       for (const [start, end] of spans) {
         if (start >= sent && start < point && end > point) point = start;
