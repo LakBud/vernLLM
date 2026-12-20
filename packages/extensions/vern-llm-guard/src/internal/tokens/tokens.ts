@@ -219,15 +219,60 @@ function echoFor(map: TokenMap, json: boolean): Echo {
 }
 
 /** One pass of `tokenizeKnown`: a token of this map is left whole, the rest is searched. */
-function tokenizePass(text: string, map: TokenMap, forms: Forms, json: boolean): string {
+/**
+ * `text` with every place a masked spelling is found replaced, even where two overlap: those are
+ * merged and replaced by the first, so no part of either is left. `accept` says where one may start.
+ */
+function coverMasked(
+  text: string,
+  masked: Forms,
+  replacement: (token: string) => string,
+  accept: (at: number) => boolean = () => true,
+): string {
+  const found: { start: number; end: number; token: string }[] = [];
+  for (const [form, token] of masked.forms) {
+    for (let at = text.indexOf(form); at !== -1; at = text.indexOf(form, at + 1)) {
+      if (accept(at)) found.push({ start: at, end: at + form.length, token });
+    }
+  }
+  found.sort((a, b) => a.start - b.start);
+
+  let result = '';
+  let cursor = 0;
+  for (let index = 0; index < found.length;) {
+    const { start, token } = found[index]!;
+    let end = found[index]!.end;
+    for (index++; index < found.length && found[index]!.start < end; index++) {
+      end = Math.max(end, found[index]!.end);
+    }
+    result += text.slice(cursor, start) + replacement(token);
+    cursor = end;
+  }
+  return result + text.slice(cursor);
+}
+
+/**
+ * One pass of `tokenizeKnown`: a token of this map is left whole, the rest is searched. Masked
+ * spellings are covered even where they overlap. Values that restore are not, since what is left
+ * of one is its own text and restores as it was.
+ */
+function tokenizePass(
+  text: string,
+  map: TokenMap,
+  forms: Forms,
+  json: boolean,
+  masked: boolean,
+): string {
   const starts = json ? matchStarts(text) : undefined;
   let result = '';
   let cursor = 0;
   const tokenize = (end: number) => {
     const part = text.slice(cursor, end);
     const offset = cursor;
+    const accept = (at: number) => starts === undefined || starts[offset + at] === 1;
+    if (masked) return coverMasked(part, forms, (token) => token, accept);
     return part.replace(forms.pattern, (match, at: number) =>
-      starts !== undefined && starts[offset + at] === 0 ? match : forms.forms.get(match)!,
+      accept(at) ? forms.forms.get(match)! : match,
     );
   };
   for (const match of text.matchAll(TOKEN_PATTERN)) {
@@ -256,7 +301,10 @@ export function tokenizeKnown(
 
   const json = options.json === true;
   let result = json ? canonical(text) : text;
-  for (const forms of echoFor(map, json).passes) result = tokenizePass(result, map, forms, json);
+  const echo = echoFor(map, json);
+  for (const forms of echo.passes) {
+    result = tokenizePass(result, map, forms, json, forms === echo.masked);
+  }
   return result;
 }
 
@@ -287,10 +335,7 @@ export function unfinishedEcho(
 function maskedInside(value: string, map: TokenMap): string {
   const masked = echoFor(map, false).masked;
   if (masked === undefined) return value;
-  return value.replace(
-    masked.pattern,
-    (form) => map.entries.get(masked.forms.get(form)!.toLowerCase())!.mask!,
-  );
+  return coverMasked(value, masked, (token) => map.entries.get(token.toLowerCase())!.mask!);
 }
 
 /**

@@ -51,6 +51,35 @@ describe('redact', () => {
     expect(answer).toBe('Noted mail jane@acme.com!');
   });
 
+  it('masks an echo of overlapping masked values, from a target given them raw', async () => {
+    const { llm } = harness(
+      {
+        checks: [
+          {
+            id: 'a',
+            detect: finds('abc', 'head'),
+            action: 'redact',
+            restore: false,
+            redactFor: () => false,
+          },
+          {
+            id: 'b',
+            detect: finds('cdef', 'tail'),
+            action: 'redact',
+            restore: false,
+            redactFor: () => false,
+          },
+        ],
+      },
+      {},
+      { primary: () => 'it said xabcdefx' },
+    );
+
+    const answer = await llm.call({ userContent: 'say abcdef', jsonMode: false });
+
+    expect(answer).toMatch(/^it said x\[(HEAD|TAIL)\]x$/);
+  });
+
   it('masks an echo of the masked part of an overlap, from a target given it raw', async () => {
     const { llm } = harness(
       {
@@ -349,6 +378,18 @@ describe('redact outside a call', () => {
     expect(JSON.parse(escaped)).toEqual({ a: '[SECRET]' });
     expect(JSON.parse(after)).toEqual({ a: '\\[SECRET]' });
     expect(JSON.parse(literal)).toEqual({ a: '\\nsecret' });
+
+    // A value that restores is not found inside an escape either, so none is counted as restored.
+    const open = standalone({
+      checks: [{ id: 'secret', detect: finds(value, 'secret'), action: 'redact' }],
+    });
+    const kept = await open.redact({ text: `x${value}` });
+    const echoed = JSON.stringify({ a: '\\nsecret' });
+    expect(open.restore(echoed, kept.session, { json: true })).toEqual({
+      text: echoed,
+      restored: 0,
+      unrestored: 0,
+    });
   });
 
   it('masks an echo inside JSON however it is escaped, and leaves other escapes valid', async () => {
@@ -409,6 +450,34 @@ describe('redact outside a call', () => {
     expect(guard.restore('to jane@acme.com', first.session).text).toBe('to jane@[DOMAIN]');
     // A token given out before for the longer value, as from history, is masked inside too.
     expect(guard.restore(first.text!, first.session).text).toBe('jane@[DOMAIN]');
+  });
+
+  it('masks overlapping values later turns mask, inside an earlier token and in echoes', async () => {
+    const guard = standalone({
+      checks: [{ id: 'all', detect: finds('abcdef', 'all'), action: 'redact' }],
+    });
+    const first = await guard.redact({ text: 'x abcdef' });
+
+    guard.update({
+      version: 'v2',
+      checks: [
+        { id: 'a', detect: finds('abc', 'head'), action: 'redact', restore: false },
+        { id: 'b', detect: finds('cdef', 'tail'), action: 'redact', restore: false },
+        { id: 'c', detect: finds('de', 'inner'), action: 'redact', restore: false },
+      ],
+    });
+    await guard.redact({ text: 'abc', session: first.session });
+    await guard.redact({ text: 'cdef', session: first.session });
+    await guard.redact({ text: 'de', session: first.session });
+
+    // `abc` and `cdef` overlap on `c`, and `de` sits inside `cdef`: no part of any is left out.
+    expect(guard.restore(first.text!, first.session).text).toBe('x [HEAD]');
+    expect(guard.restore('x abcdef', first.session).text).toBe('x [HEAD]');
+    expect(
+      JSON.parse(
+        guard.restore(JSON.stringify({ k: 'abcdef' }), first.session, { json: true }).text,
+      ),
+    ).toEqual({ k: '[HEAD]' });
   });
 
   it('masks a value that a later turn masks under another label, in echoes and old tokens', async () => {
