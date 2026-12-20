@@ -8,7 +8,7 @@ import {
   type Detector,
   type GuardResult,
 } from '../../src/index.js';
-import { createStreamClient, harness, textDeltas, tokenIn } from '../helpers.js';
+import { createStreamClient, harness, lastUserText, textDeltas, tokenIn } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const, stream: true as const };
 const pii: Check = { id: 'pii', detect: patterns(['email']), action: 'redact' };
@@ -368,6 +368,105 @@ describe('overlaps and split echoes in a stream', () => {
       expect(JSON.parse(text)).toEqual({ k: '[SECRET] and then more words' });
     },
   );
+});
+
+describe('masked values that overlap in a stream', () => {
+  const masked: Check[] = [
+    { id: 'a', detect: finds('abc', 'head'), action: 'redact', restore: false },
+    { id: 'b', detect: finds('cdef', 'tail'), action: 'redact', restore: false },
+  ];
+
+  it.each([
+    ['checked', ['say abc', 'def now']],
+    ['checked', ['say a', 'bcd', 'ef now']],
+    ['immediate', ['say abc', 'def now']],
+    ['immediate', ['say ab', 'c', 'def now']],
+    ['immediate', ['say a', 'bcd', 'ef now']],
+  ] as const)('sends no part of either with %s release, cut as %j', async (release, deltas) => {
+    const { client } = createStreamClient(
+      deltas.map((delta) => ({ type: 'text-delta', delta }) as const),
+    );
+    const { llm } = harness({ checks: masked, stream: { release } }, { client });
+
+    const { text, final } = await read(llm, { ...call, userContent: 'x abc y cdef' });
+
+    expect(text).toBe('say [HEAD] now');
+    expect(final).toEqual({ value: text });
+  });
+
+  it.each(['checked', 'immediate'] as const)(
+    'masks one held to the very end of the stream, with %s release',
+    async (release) => {
+      const { client } = createStreamClient(textDeltas('say abc', 7));
+      const { llm } = harness({ checks: masked, stream: { release } }, { client });
+
+      const { text } = await read(llm, { ...call, userContent: 'x abc y cdef' });
+
+      expect(text).toBe('say [HEAD]');
+    },
+  );
+
+  it('still sends one masked value that turns out to stand alone', async () => {
+    const { client } = createStreamClient(textDeltas('say abc alone now', 7, 60));
+    const { llm } = harness({ checks: masked, stream: { release: 'immediate' } }, { client });
+
+    const { text } = await read(llm, { ...call, userContent: 'x abc y cdef' });
+
+    expect(text).toBe('say [HEAD] alone now');
+  });
+});
+
+describe('immediate release', () => {
+  it('sends a whole token, even where a value it knows starts like the end of it', async () => {
+    const { client, calls } = createStreamClient((params) => {
+      const token = /\[PHONE_[0-9a-f]{4}\]/.exec(lastUserText(params))![0];
+      const answer = `call ${token} today`;
+      return (async function* () {
+        for (const delta of [answer.slice(0, answer.indexOf(' today')), ' today']) {
+          yield { type: 'text-delta', delta } as const;
+        }
+      })();
+    });
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'phone', detect: patterns(['phone']), action: 'redact' },
+          // A value that starts with the `]` that ends every bracket token.
+          { id: 'odd', detect: finds('] tz', 'odd'), action: 'redact' },
+        ],
+        stream: { release: 'immediate' },
+      },
+      { client },
+    );
+
+    const { seen } = await read(llm, { ...call, userContent: 'call +1 415 555 2671 ] tz' });
+
+    expect(calls).toHaveLength(1);
+    const deltas = seen
+      .filter((chunk) => chunk.type === 'text-delta')
+      .map((chunk) => (chunk as { delta: string }).delta);
+    expect(deltas.join('')).toBe('call +1 415 555 2671 today');
+    expect(deltas.join('')).not.toMatch(/PHONE_/);
+  });
+
+  it('keeps a JSON escape whole when it drops text already sent', async () => {
+    // 135 characters sent at once, so the window cuts 7 in: between the two backslashes of `\\`.
+    const head = String.raw`{"k":"\\u0061`;
+    const first = head + 'w'.repeat(135 - head.length);
+    const { client } = createStreamClient(textDeltas(`${first} more"}`, first.length, 60));
+    const { llm } = harness(
+      {
+        checks: [{ id: 's', detect: finds('zz', 'secret'), action: 'redact', restore: false }],
+        stream: { release: 'immediate' },
+      },
+      { client },
+    );
+
+    const { text } = await read(llm, { ...call, userContent: 'x zz', jsonMode: true });
+
+    expect(text).toBe(`${first} more"}`);
+    expect(JSON.parse(text)).toEqual({ k: String.raw`\u0061` + 'w'.repeat(122) + ' more' });
+  });
 });
 
 describe('when the guard itself fails in a stream', () => {

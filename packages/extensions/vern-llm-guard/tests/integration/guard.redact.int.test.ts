@@ -480,6 +480,23 @@ describe('redact outside a call', () => {
     ).toEqual({ k: '[HEAD]' });
   });
 
+  it('masks a value that holds a token the session already gave out, whole', async () => {
+    const guard = standalone({ checks: [email] });
+    const first = await guard.redact({ text: 'mail jane@acme.com' });
+    const token = tokenOf(first.text!)!;
+    const secret = `code 7 ${token} 9`;
+
+    guard.update({
+      version: 'v2',
+      checks: [{ id: 'm', detect: finds(secret, 'secret'), action: 'redact', restore: false }],
+    });
+    await guard.redact({ text: `keep ${secret}`, session: first.session });
+
+    expect(guard.restore(`it is ${secret}`, first.session).text).toBe('it is [SECRET]');
+    // The token alone is still the address it stood for.
+    expect(guard.restore(`to ${token}`, first.session).text).toBe('to jane@acme.com');
+  });
+
   it('masks a value that a later turn masks under another label, in echoes and old tokens', async () => {
     const guard = standalone({
       checks: [{ id: 'a', detect: finds('jane@acme.com', 'first'), action: 'redact' }],
@@ -508,6 +525,24 @@ describe('redact outside a call', () => {
 
     expect(text).toMatch(/^say \[KEYWORD_[0-9a-f]{4}\]$/);
     expect(guard.restore(`it said ${text}`, session).text).toBe('it said say KEYWORD');
+  });
+
+  it('masks a masked value that is also part of its own token, and keeps the token whole', async () => {
+    const guard = standalone({
+      checks: [
+        {
+          id: 'kw',
+          detect: keywords(['KEYWORD']),
+          action: 'redact',
+          label: 'keyword',
+          restore: false,
+        },
+      ],
+    });
+
+    const { text, session } = await guard.redact({ text: 'say KEYWORD' });
+
+    expect(guard.restore(`it said ${text}`, session).text).toBe('it said say [KEYWORD]');
   });
 
   it('masks an escaped echo of a restore: false value inside JSON, and keeps it valid', async () => {

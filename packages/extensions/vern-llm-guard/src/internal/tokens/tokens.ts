@@ -221,18 +221,18 @@ function echoFor(map: TokenMap, json: boolean): Echo {
 /** One pass of `tokenizeKnown`: a token of this map is left whole, the rest is searched. */
 /**
  * `text` with every place a masked spelling is found replaced, even where two overlap: those are
- * merged and replaced by the first, so no part of either is left. `accept` says where one may start.
+ * merged and replaced by the first, so no part of either is left. `accept` says which may be used.
  */
 function coverMasked(
   text: string,
   masked: Forms,
   replacement: (token: string) => string,
-  accept: (at: number) => boolean = () => true,
+  accept: (start: number, end: number) => boolean = () => true,
 ): string {
   const found: { start: number; end: number; token: string }[] = [];
   for (const [form, token] of masked.forms) {
     for (let at = text.indexOf(form); at !== -1; at = text.indexOf(form, at + 1)) {
-      if (accept(at)) found.push({ start: at, end: at + form.length, token });
+      if (accept(at, at + form.length)) found.push({ start: at, end: at + form.length, token });
     }
   }
   found.sort((a, b) => a.start - b.start);
@@ -252,9 +252,10 @@ function coverMasked(
 }
 
 /**
- * One pass of `tokenizeKnown`: a token of this map is left whole, the rest is searched. Masked
- * spellings are covered even where they overlap. Values that restore are not, since what is left
- * of one is its own text and restores as it was.
+ * One pass of `tokenizeKnown`. A token of this map is never cut. Masked spellings are searched in
+ * the whole text, so one that holds a token is found whole, and are covered even where they
+ * overlap. Values that restore are searched between tokens and not covered, since what is left of
+ * one is its own text and restores as it was.
  */
 function tokenizePass(
   text: string,
@@ -264,21 +265,38 @@ function tokenizePass(
   masked: boolean,
 ): string {
   const starts = json ? matchStarts(text) : undefined;
+  const issued = [...text.matchAll(TOKEN_PATTERN)]
+    .filter((match) => map.entries.has(match[0].toLowerCase()))
+    .map((match) => ({ start: match.index, end: match.index + match[0].length }));
+  const startsWell = (at: number) => starts === undefined || starts[at] === 1;
+
+  if (masked) {
+    const cutsNoToken = (start: number, end: number) =>
+      issued.every(
+        (token) =>
+          token.end <= start || token.start >= end || (start <= token.start && token.end <= end),
+      );
+    return coverMasked(
+      text,
+      forms,
+      (token) => token,
+      (start, end) => startsWell(start) && cutsNoToken(start, end),
+    );
+  }
+
   let result = '';
   let cursor = 0;
   const tokenize = (end: number) => {
-    const part = text.slice(cursor, end);
     const offset = cursor;
-    const accept = (at: number) => starts === undefined || starts[offset + at] === 1;
-    if (masked) return coverMasked(part, forms, (token) => token, accept);
-    return part.replace(forms.pattern, (match, at: number) =>
-      accept(at) ? forms.forms.get(match)! : match,
-    );
+    return text
+      .slice(cursor, end)
+      .replace(forms.pattern, (match, at: number) =>
+        startsWell(offset + at) ? forms.forms.get(match)! : match,
+      );
   };
-  for (const match of text.matchAll(TOKEN_PATTERN)) {
-    if (!map.entries.has(match[0].toLowerCase())) continue;
-    result += tokenize(match.index) + match[0];
-    cursor = match.index + match[0].length;
+  for (const token of issued) {
+    result += tokenize(token.start) + text.slice(token.start, token.end);
+    cursor = token.end;
   }
   return result + tokenize(text.length);
 }
@@ -295,23 +313,39 @@ function tokenizePass(
 export function tokenizeKnown(
   text: string,
   map: TokenMap,
-  options: { json?: boolean } = {},
+  options: { json?: boolean; holdFrom?: number } = {},
 ): string {
   if (map.values.size === 0) return text;
 
   const json = options.json === true;
-  let result = json ? canonical(text) : text;
+  const written = json ? canonical(text) : text;
+  // With `holdFrom`, text that may still grow into a longer value is left as it is until it can,
+  // so a value is not replaced while another that overlaps it may still be arriving.
+  const held =
+    options.holdFrom === undefined
+      ? written.length
+      : unfinishedEcho(written, map, { json }, options.holdFrom);
+  let result = written.slice(0, held);
   const echo = echoFor(map, json);
   for (const forms of echo.passes) {
     result = tokenizePass(result, map, forms, json, forms === echo.masked);
   }
-  return result;
+  return result + written.slice(held);
+}
+
+/** `at` in JSON text, moved back to where an escape starts if it falls inside one. */
+export function outsideEscape(text: string, at: number): number {
+  const starts = matchStarts(text);
+  let cut = at;
+  while (cut > 0 && cut < text.length && starts[cut] === 0) cut--;
+  return cut;
 }
 
 /**
  * Where text that may still become an echo starts, at or after `from`: a spelling of a value cut
- * off by the end of `text`, or, with `json`, an escape not finished yet. `text.length` when none.
- * Sending such text early would let `tokenizeKnown` change it after it went out.
+ * off by the end of `text`, or, with `json`, an escape not finished yet, and any whole spelling
+ * that runs across that point. `text.length` when none. Sending such text early would let
+ * `tokenizeKnown` change it after it went out.
  */
 export function unfinishedEcho(
   text: string,
@@ -324,11 +358,35 @@ export function unfinishedEcho(
   const json = options.json === true;
   const { all, longest } = echoFor(map, json);
   const end = json ? openEscape(text) : text.length;
+  let hold = Math.max(from, end);
   for (let at = Math.max(from, end - longest + 1); at < end; at++) {
     const tail = text.slice(at, end);
-    if (all.some((form) => form.length > tail.length && form.startsWith(tail))) return at;
+    if (all.some((form) => form.length > tail.length && form.startsWith(tail))) {
+      hold = at;
+      break;
+    }
   }
-  return Math.max(from, end);
+  return heldFrom(text, all, hold);
+}
+
+/** `hold`, moved back to the start of any whole spelling that runs across it, until none does. */
+function heldFrom(text: string, all: readonly string[], hold: number): number {
+  for (let moved = true; moved;) {
+    moved = false;
+    for (const form of all) {
+      const from = Math.max(0, hold - form.length + 1);
+      for (
+        let at = text.indexOf(form, from);
+        at !== -1 && at < hold;
+        at = text.indexOf(form, at + 1)
+      ) {
+        hold = at;
+        moved = true;
+        break;
+      }
+    }
+  }
+  return hold;
 }
 
 /** A value with every masked value inside it masked, so masking wins inside a longer value too. */

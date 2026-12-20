@@ -301,6 +301,8 @@ class StreamGate {
     }
 
     for (const open of [...this.calls.keys()]) yield unwrap(await this.flushCall(open));
+    // The end: text held raw because it might have grown into a longer value is tokenized now.
+    this.window.append('', true);
     const rest = unwrap(await this.step(true));
     if (rest !== '') yield { type: 'text-delta', delta: rest };
   }
