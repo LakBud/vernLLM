@@ -33,6 +33,8 @@ interface Forms {
 /** What echoes look like: masked values first, so one inside a longer value is still masked. */
 interface Echo {
   passes: Forms[];
+  /** The masked values alone, to mask one inside a longer value that restores. */
+  masked: Forms | undefined;
   /** Every spelling, for text that may still grow into one. */
   all: string[];
   longest: number;
@@ -202,8 +204,10 @@ function echoOf(map: TokenMap, json: boolean): Echo {
     into.set(json ? JSON.stringify(value).slice(1, -1) : value, token);
   }
   const all = [...masked.keys(), ...open.keys()];
+  const passes = [masked, open].filter((forms) => forms.size > 0).map(formsOf);
   return {
-    passes: [masked, open].filter((forms) => forms.size > 0).map(formsOf),
+    passes,
+    masked: masked.size > 0 ? passes[0] : undefined,
     all,
     longest: Math.max(...all.map((form) => form.length)),
   };
@@ -279,9 +283,19 @@ export function unfinishedEcho(
   return Math.max(from, end);
 }
 
+/** A value with every masked value inside it masked, so masking wins inside a longer value too. */
+function maskedInside(value: string, map: TokenMap): string {
+  const masked = echoFor(map, false).masked;
+  if (masked === undefined) return value;
+  return value.replace(
+    masked.pattern,
+    (form) => map.entries.get(masked.forms.get(form)!.toLowerCase())!.mask!,
+  );
+}
+
 /**
  * Turns tokens back into the values they stood for, or the mask text for a check that never lets
- * a value out. Matching ignores case. Pass `json` when `text` is inside a JSON string, so a value
+ * a value out, with any masked value inside a value masked too. Matching ignores case. Pass `json` when `text` is inside a JSON string, so a value
  * with a quote or a newline stays valid.
  */
 export function restoreTokens(
@@ -299,7 +313,7 @@ export function restoreTokens(
       return match;
     }
     restored++;
-    const replacement = entry.mask ?? entry.value;
+    const replacement = entry.mask ?? maskedInside(entry.value, map);
     return options.json ? JSON.stringify(replacement).slice(1, -1) : replacement;
   });
 

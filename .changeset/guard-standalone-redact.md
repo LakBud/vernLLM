@@ -16,7 +16,7 @@ Fixed for calls too:
 
 - **Overlapping findings are replaced as one.** Before, a finding that overlapped an earlier one was dropped, and any part of it past the earlier one was left raw: in the request, in a masked answer, in a stream and in `redactText`.
 - **A value that also appears inside a token no longer breaks it.** Before, turning raw echoes back into tokens could rewrite part of a token, so it was not restored.
-- **Masking wins for a value, whatever its label.** Once a check masks a value, every token for it restores as the mask, and an echo of it is masked even inside a longer value. Before, an echo or another token could give it back.
+- **Masking wins for a value, whatever its label.** Once a check masks a value, every token for it restores as the mask, and inside a longer value it is masked too, in an echo or in that value's token. Before, an echo or another token could give it back.
 - **A streamed JSON answer or tool call masks an escaped echo too, however it is escaped.** Before, a `restore: false` value with a quote or a backslash, or spelled with other escapes, came back raw.
 - **A stream holds text that may still become a value it knows, in either release mode.** Before, the start of a value split across chunks could be sent raw, and once its token replaced it the stream could send broken text or stop early.
 - **When the output gate itself fails and the guard fails open, the answer is restored the same way.** Before, a raw echo of a `restore: false` value came back unmasked, a streamed tool call kept its tokens, the whole answer of a stream kept its tokens too, and its report counted no restored tokens.

@@ -61,8 +61,8 @@ value. Pass it back to `redact` on later turns, so a value keeps its token and e
   other value, makes `redact` reject and `restore` throw, with a `TypeError`.
 - **Across updates.** A session made before `update()` still restores after it.
 - **Masking wins.** Once any turn masks a value, every token for that value restores as the mask,
-  including ones given out before, and so does an echo of it, even inside a longer value. A token
-  given out before for a longer value that holds it still restores that value in full.
+  including ones given out before, and so does an echo of it. Inside a longer value it is masked
+  too, in an echo or in a token given out before for that longer value.
 - **Never serialized.** A session cannot move to another process or be rebuilt. Restore each answer
   with the session that redacted its request. Redacting the history again makes a new session, even
   with the same `key`, and it may give a value another token, or restore a value the first one

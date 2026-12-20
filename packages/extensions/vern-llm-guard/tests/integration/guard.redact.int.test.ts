@@ -394,7 +394,7 @@ describe('redact outside a call', () => {
     );
   });
 
-  it('keeps a value masked by a later turn masked inside an echo of a longer value', async () => {
+  it('keeps a value masked by a later turn masked inside a longer value, as echo or token', async () => {
     const guard = standalone({
       checks: [{ id: 'm', detect: finds('jane@acme.com', 'email'), action: 'redact' }],
     });
@@ -407,8 +407,8 @@ describe('redact outside a call', () => {
     await guard.redact({ text: 'acme.com', session: first.session });
 
     expect(guard.restore('to jane@acme.com', first.session).text).toBe('to jane@[DOMAIN]');
-    // A token given out before for the longer value still restores it whole.
-    expect(guard.restore(first.text!, first.session).text).toBe('jane@acme.com');
+    // A token given out before for the longer value, as from history, is masked inside too.
+    expect(guard.restore(first.text!, first.session).text).toBe('jane@[DOMAIN]');
   });
 
   it('masks a value that a later turn masks under another label, in echoes and old tokens', async () => {
