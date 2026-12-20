@@ -1,7 +1,7 @@
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
+import { outsideEscape } from '../tokens/jsonEscapes.utils.js';
 import {
-  outsideEscape,
   restoreTokens,
   tokenizeKnown,
   tokenRanges,

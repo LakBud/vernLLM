@@ -105,8 +105,6 @@ class StreamGate {
     return { chunks: { [Symbol.asyncIterator]: () => this.chunks() }, finalResult };
   }
 
-  // The one result, and how a stream ends
-
   private settle(blocked: boolean, report?: OutputReport): void {
     if (this.settled) return;
     this.settled = true;
@@ -141,8 +139,6 @@ class StreamGate {
     this.off = true;
     return undefined;
   }
-
-  // Scanning the text
 
   /** Which checks to run now: all of them, or only those that answer without waiting. */
   private checksToRun(final: boolean): { all: boolean; only: Set<string> | undefined } {
@@ -214,8 +210,6 @@ class StreamGate {
     return pieces;
   }
 
-  // Text
-
   /** One step: scan, and send what is safe. */
   private async step(final: boolean): Promise<string | Error> {
     const { window } = this;
@@ -242,8 +236,6 @@ class StreamGate {
     const out = unwrap(await this.step(false));
     if (out !== '') yield { type: 'text-delta', delta: out };
   }
-
-  // Tool calls
 
   /** Checks and restores one call's arguments, which are held until complete. */
   private async flushCall(index: number): Promise<StreamChunk | Error> {
@@ -290,8 +282,6 @@ class StreamGate {
     mergeDelta(this.calls, chunk);
     if (chunk.complete === true) yield unwrap(await this.flushCall(chunk.index));
   }
-
-  // The stream
 
   private async *chunks(): AsyncGenerator<StreamChunk> {
     for await (const chunk of this.input.source.chunks) {
