@@ -10,7 +10,7 @@
 
 <h1 align="center">vern-llm-redis</h1>
 
-<p align="center">Redis backed circuit breaker, rate limiter, retry budget, cache, and usage budget adapters for <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a>. Use these when you run more than one process and need shared state instead of each process tracking its own.</p>
+<p align="center">Redis backed circuit breaker, rate limiter, retry budget, cache, and usage budget adapters for LLM calls made through <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> or any SDK. Use these when you run more than one process and need shared state instead of each process tracking its own.</p>
 
 <p align="center"><sub>Redis® is a registered trademark of Redis Ltd. This is an unofficial community integration, not affiliated with or endorsed by Redis Ltd.</sub></p>
 
@@ -67,6 +67,20 @@ Shared state is one more thing that can fail, so each adapter states what it doe
 | Cache           | Fails open: a cache that errors is treated as a miss                                                      |
 | Usage store     | Follows `vern-llm-usage`'s `onStoreError` option: send the call unmetered, or reject it                   |
 | Rate limit      | No fail open path. A rejected Redis call fails the LLM call, so a limit is never silently skipped         |
+
+## Without VernLLM
+
+The adapters implement the same interfaces as core's `CircuitBreaker`, `RateLimiter`, `RetryBudget`, and `InMemoryCacheAdapter`, so a call that uses those classes around its own SDK shares its state across replicas by swapping the constructor:
+
+```ts
+const breaker = redisCircuitBreaker(client); // instead of new CircuitBreaker()
+const limiter = redisRateLimit(client, { requestsPerMinute: 60 });
+
+await breaker.prepare?.(model); // refreshes the local view from Redis
+breaker.assertClosed(model);
+```
+
+`redisUsageStore` shares budgets for `vern-llm-usage`'s `reserve()` and `settle()` the same way, so a fleet of processes calling any SDK holds and spends against one budget. See [Redis Adapters](https://vernllm.dev/docs/standalone/redis).
 
 ## Usage
 

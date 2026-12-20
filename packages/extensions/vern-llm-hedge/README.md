@@ -94,6 +94,10 @@ Each call reports one `hedge.decision` with an outcome such as `won`, `lost`, `n
 
 For streams the race is on the first chunk, and the losing stream is cancelled when the winner opens.
 
+## Without VernLLM
+
+Hedge needs a `VernLLM` instance, since it races attempts through the core's targets, breakers, and cancellation.
+
 ## Documentation
 
 See the [hedge docs](https://vernllm.dev/docs/extensions/hedge) for [delay](https://vernllm.dev/docs/extensions/hedge/features/delay), [budget](https://vernllm.dev/docs/extensions/hedge/features/budget), [streams](https://vernllm.dev/docs/extensions/hedge/features/streams), [recipes](https://vernllm.dev/docs/extensions/hedge/features/recipes), and [observability](https://vernllm.dev/docs/extensions/hedge/features/observability).

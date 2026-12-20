@@ -112,3 +112,8 @@ is allowed. Policy runs first and removes targets, so the router only ever order
 Prefer an open route list such as `targets: [['main'], '*']`, which keeps working when policy
 removes a target, and see [Router and usage](/docs/extensions/policy/features/router) for the
 details.
+
+## Without VernLLM
+
+`router.preview()` works with a plain `HealthSource` object and no `VernLLM` instance, see [Route
+Preview](/docs/standalone/router).

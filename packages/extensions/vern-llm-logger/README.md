@@ -4,7 +4,7 @@
 
 <h1 align="center">vern-llm-logger</h1>
 
-<p align="center">Structured call logs, rolling latency percentiles, and slow call and error detection for <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a>.</p>
+<p align="center">Structured call logs, rolling latency percentiles, and slow call and error detection for LLM calls made through <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> or any SDK.</p>
 
 When an LLM call is slow or fails, the useful questions are which provider, on which attempt, and whether it is getting worse. A provider dashboard can't answer them, because retries, fallbacks, and queue waits happen in your process. `vern-llm-logger` is one middleware that writes one structured record per call with the whole path in it, and keeps rolling latency percentiles so "slow" means slow for that target.
 
@@ -67,6 +67,34 @@ With `consoleSink()` the same call is one readable line: `[VernLLM] ok fallback[
 | Sampling            | Keep every failure and a share of plain successes                                                                |
 | Privacy             | Prompt text, output text, and error messages are never recorded                                                  |
 | Safety              | A failure inside the logger never changes a call                                                                 |
+
+## Without VernLLM
+
+`record()` runs a call made with any SDK through the same pipeline: rolling stats, slow call detection, error groups, sampling, and your sink. Build the middleware, never register it, and record each call when it ends:
+
+```ts
+const logger = loggerMiddleware({ sink: jsonSink() });
+
+const startedAt = performance.now();
+try {
+  const res = await openai.chat.completions.create({ model, messages });
+  logger.record({
+    provider: 'openai',
+    model,
+    durationMs: performance.now() - startedAt,
+    usage: res.usage && {
+      promptTokens: res.usage.prompt_tokens,
+      completionTokens: res.usage.completion_tokens,
+      totalTokens: res.usage.total_tokens,
+    },
+  });
+} catch (error) {
+  logger.record({ provider: 'openai', model, durationMs: performance.now() - startedAt, error });
+  throw error;
+}
+```
+
+The record is the one a VernLLM call with the same facts writes, so sinks and alerts need no change. See [Call Logging](https://vernllm.dev/docs/standalone/logger).
 
 ## Usage
 

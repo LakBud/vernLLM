@@ -1,14 +1,17 @@
 {
   "name": "vern-llm-router",
   "version": "0.1.0",
-  "description": "Per call target ordering for vern-llm, by rules and live signals",
+  "description": "Per call target ordering by rules and live signals, for LLM calls made through vern-llm or any SDK",
   "keywords": [
     "vern-llm",
     "router",
     "routing",
     "fallback",
     "load-balancing",
-    "llm"
+    "llm",
+    "openai",
+    "anthropic",
+    "ai-sdk"
   ],
   "type": "module",
   "main": "./dist/index.cjs",

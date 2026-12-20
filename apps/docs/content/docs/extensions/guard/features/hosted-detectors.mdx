@@ -361,3 +361,8 @@ provider does not become an outage of your app. The check's `timeoutMs` cancels 
 
 A hosted detector is a heuristic too. Run a new check in `mode: 'audit'`, then measure it with
 [`evaluate`](/docs/extensions/guard/features/rollout) over a labeled set before it blocks a call.
+
+## Without VernLLM
+
+Hosted detectors are plain detectors, so they also run in `guard.redact()` around calls made with
+any SDK, see [Redaction](/docs/standalone/guard).

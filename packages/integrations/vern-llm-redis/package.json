@@ -1,7 +1,7 @@
 {
   "name": "vern-llm-redis",
   "version": "0.4.0",
-  "description": "Redis-backed circuit breaker, rate limiter, retry budget, and cache adapters for vern-llm",
+  "description": "Redis-backed circuit breaker, rate limiter, retry budget, cache, and usage budget adapters for LLM calls made through vern-llm or any SDK",
   "keywords": [
     "vern-llm",
     "redis",
@@ -13,7 +13,10 @@
     "rate-limiter",
     "circuit-breaker",
     "retry-budget",
-    "typescript"
+    "typescript",
+    "openai",
+    "anthropic",
+    "ai-sdk"
   ],
   "type": "module",
   "main": "./dist/index.cjs",

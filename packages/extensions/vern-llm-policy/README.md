@@ -4,7 +4,7 @@
 
 <h1 align="center">vern-llm-policy</h1>
 
-<p align="center">Rules for which providers and models a <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> call may use, and whether it may run at all.</p>
+<p align="center">Rules for which providers and models an LLM call may use, and whether it may run at all, for calls made through <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> or any SDK.</p>
 
 Rules like "EU data stays in the EU" or "this tenant requires zero data retention" are easy to get right on the first attempt and easy to break on a fallback, when a failing primary hands the call to a provider that was never allowed to see it. `vern-llm-policy` is one middleware that removes the targets a call may not use, or denies the call when none are left. It runs before usage and the router, so a denied call spends nothing, and a removed target can never come back through retries or fallback.
 
@@ -60,6 +60,23 @@ Policy trusts the `context` you pass. Put the tenant, region, and plan there fro
 - **Errors fail closed.** A rule that throws still applies its `forbid` by default.
 - **Exceptions must expire.** Each one needs an `until` date and a reason, and is recorded on every decision it covered.
 - **Updates are all or nothing.** `policy.update()` validates the whole policy first, so a mistake throws and the old policy keeps running.
+
+## Without VernLLM
+
+`evaluate()` takes plain data and returns which targets a call may use, so any stack can ask before it picks a model. Build the middleware, never register it:
+
+```ts
+const { allowed } = policy.evaluate({
+  context: { region: 'eu' },
+  targets: [
+    { name: 'openai-us', model: 'gpt-6' },
+    { name: 'openai-eu', model: 'gpt-6' },
+  ],
+});
+// allowed is ['openai-eu'], so call that one with your own SDK
+```
+
+It makes no call and emits nothing. Leave out `labels` and rules that read labels fail closed, or pass `result.labels` from `vern-llm-guard`'s `redact()`. See [Policy Evaluation](https://vernllm.dev/docs/standalone/policy).
 
 ## Usage
 

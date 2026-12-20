@@ -115,3 +115,8 @@ vernllm.call                 INTERNAL   one per call
 ```
 
 See [Traces](/docs/integrations/otel/features/traces) for every attribute and event.
+
+## Without VernLLM
+
+`vern-llm-otel` needs a `VernLLM` instance, since it turns the VernLLM event stream into spans, and
+a call made elsewhere has no retry, fallback or breaker events to trace.

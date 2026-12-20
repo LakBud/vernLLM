@@ -80,6 +80,10 @@ With [`vern-llm-logger`](https://www.npmjs.com/package/vern-llm-logger), `logger
 
 Register one instance per `VernLLM`.
 
+## Without VernLLM
+
+`vern-llm-otel` needs a `VernLLM` instance, since it turns the VernLLM event stream into spans. A call made elsewhere has no retry, fallback, or breaker events to trace, and other stacks have their own instrumentation.
+
 ## Stability
 
 The GenAI semantic conventions are in Development status, so attribute and metric names can change in a later release. Set `genAiConventions: false` to keep only `vernllm.*` telemetry when a provider SDK already emits GenAI spans.

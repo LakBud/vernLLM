@@ -204,3 +204,8 @@ In `vern-llm-guard` the call is given for you:
   caller decides what a failure means
 - The SDK's own retries apply. Pass `maxAttempts: 1` to the client if another layer should own them,
   and keep the caller's timeout in mind, since a retried request takes longer
+
+## Without VernLLM
+
+`bedrockGuardrail` is a detector, so it also runs in a guard check for `guard.redact()` around calls
+made with any SDK, see [Redaction](/docs/standalone/guard).

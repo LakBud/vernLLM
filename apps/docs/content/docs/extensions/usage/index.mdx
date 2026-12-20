@@ -132,3 +132,8 @@ A cache hit or join costs nothing, and carries `estimatedSavedUsd` instead. See
 [`vern-llm-policy`](/docs/extensions/policy) sits outside usage. A call it denies reserves no budget
 and spends nothing, and the hold for a call it narrows is priced at the most expensive target still
 allowed. See [Router and usage](/docs/extensions/policy/features/router).
+
+## Without VernLLM
+
+`reserve()`, `settle()` and `price()` meter calls made with any SDK against the same budgets, see
+[Budgets and Cost](/docs/standalone/usage).

@@ -20,7 +20,7 @@
   <a href="./LICENSE.md"><img src="https://img.shields.io/npm/l/vern-llm.svg" alt="license" /></a>
 </p>
 
-<p align="center"><a href="https://vernllm.dev">VernLLM</a> is the LLM call framework for TypeScript: resilience, observability, and control for every call, running inside your own process instead of behind a gateway.</p>
+<p align="center"><a href="https://vernllm.dev">VernLLM</a> is the LLM call framework for TypeScript: resilience, observability, and control for every call, running inside your own process instead of behind a gateway. Use all of it, or only the parts you need around the SDK you already call.</p>
 
 LLM providers fail in ways a status code doesn't show: a 200 with an empty body, JSON cut off at `max_tokens`, a stream that dies before its first chunk, an outage that your own retries make worse. VernLLM sees the whole call, not only the HTTP request, so it can handle all of them:
 
@@ -56,6 +56,51 @@ const text = await llm.call({ userContent: 'Say hello.', jsonMode: false });
 ```
 
 JSON mode is on by default, so `call` returns parsed JSON unless you pass `jsonMode: false`. Pass `maxRetries: 0` to provider SDKs so VernLLM is the only one that retries.
+
+## Without VernLLM
+
+You don't have to move your calls to start. Most packages also work around the SDK you already call, with no `VernLLM` instance: a raw provider SDK, another framework, or a queue worker. This puts a daily budget per tenant on a plain OpenAI call:
+
+```ts
+import OpenAI from 'openai';
+import { usageMiddleware } from 'vern-llm-usage';
+
+const openai = new OpenAI();
+const usage = usageMiddleware({
+  prices: { 'gpt-6-sol': { input: 1.25, output: 10 } }, // $ per 1M tokens
+  pricesAsOf: '2026-12-01',
+  attribute: ['tenantId'],
+  budgets: [{ key: 'tenantId', limitUsd: 50, per: 'day' }],
+});
+
+const request = { model: 'gpt-6-sol', messages: [{ role: 'user' as const, content: prompt }] };
+
+// Rejects with `budget_exceeded` before OpenAI is called.
+const hold = await usage.reserve({
+  targets: [{ name: 'openai', model: request.model }],
+  context: { tenantId: 'acme' },
+  request,
+});
+
+let res: OpenAI.ChatCompletion;
+try {
+  res = await openai.chat.completions.create(request);
+} catch (error) {
+  await usage.release(hold);
+  throw error;
+}
+
+await usage.settle(
+  hold,
+  res.usage && {
+    model: request.model,
+    promptTokens: res.usage.prompt_tokens,
+    completionTokens: res.usage.completion_tokens,
+  },
+);
+```
+
+The core circuit breaker, rate limiter, retry budget, and caches work the same way, and the [package tables](#packages) list what each package offers on its own. `vern-llm` stays a peer dependency, with zero runtime dependencies of its own. When you want retries, fallback, and every part working together on one call, move that call to `VernLLM`. See [Using Parts Without VernLLM](https://vernllm.dev/docs/standalone).
 
 ## What it handles
 
@@ -249,14 +294,14 @@ Adapters translate a provider's API into one small `LLMClient` interface, so ret
 
 Extensions add a capability inside the call. Each one is a [middleware](https://vernllm.dev/docs/core/middleware) with a fixed place in the call, so the order you list them in never matters.
 
-| Package                                                    | What it adds                                                                    |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| [`vern-llm-logger`](./packages/extensions/vern-llm-logger) | One structured record per call, rolling latency percentiles, slow call alerts   |
-| [`vern-llm-usage`](./packages/extensions/vern-llm-usage)   | Estimated cost and wasted spend per call, budgets that reject early             |
-| [`vern-llm-router`](./packages/extensions/vern-llm-router) | Target order from rules, health, latency, or cost, with dry run and shadow mode |
-| [`vern-llm-policy`](./packages/extensions/vern-llm-policy) | Removes forbidden targets, fails closed, and audits every decision              |
-| [`vern-llm-guard`](./packages/extensions/vern-llm-guard)   | Labels, redacts, or blocks what goes into a call and what comes out             |
-| [`vern-llm-hedge`](./packages/extensions/vern-llm-hedge)   | Sends a slow call to the next target too and keeps the first answer             |
+| Package                                                    | What it adds                                                                    | Without VernLLM                                                                    |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| [`vern-llm-logger`](./packages/extensions/vern-llm-logger) | One structured record per call, rolling latency percentiles, slow call alerts   | [`record()`](https://vernllm.dev/docs/standalone/logger) logs a call from any SDK  |
+| [`vern-llm-usage`](./packages/extensions/vern-llm-usage)   | Estimated cost and wasted spend per call, budgets that reject early             | [`reserve()` and `settle()`](https://vernllm.dev/docs/standalone/usage) meter it   |
+| [`vern-llm-router`](./packages/extensions/vern-llm-router) | Target order from rules, health, latency, or cost, with dry run and shadow mode | [`preview()`](https://vernllm.dev/docs/standalone/router) returns the order        |
+| [`vern-llm-policy`](./packages/extensions/vern-llm-policy) | Removes forbidden targets, fails closed, and audits every decision              | [`evaluate()`](https://vernllm.dev/docs/standalone/policy) on plain data           |
+| [`vern-llm-guard`](./packages/extensions/vern-llm-guard)   | Labels, redacts, or blocks what goes into a call and what comes out             | [`redact()` and `restore()`](https://vernllm.dev/docs/standalone/guard) around it  |
+| [`vern-llm-hedge`](./packages/extensions/vern-llm-hedge)   | Sends a slow call to the next target too and keeps the first answer             | Needs VernLLM, since it races attempts through the core's targets and cancellation |
 
 ```ts
 import { guardMiddleware, patterns } from 'vern-llm-guard';
@@ -279,15 +324,15 @@ const llm = new VernLLM({
 
 Integrations connect VernLLM to what lives outside your process. Each one backs an extension point core already exposes, so your calls don't change. Add one when your app runs as more than one process, you want calls in your observability stack, or your provider needs its own SDK.
 
-| Package                                                        | What it connects                                                            |
-| -------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| [`vern-llm-redis`](./packages/integrations/vern-llm-redis)     | Shares breaker, rate limit, retry budget, and cache state across processes  |
-| [`vern-llm-otel`](./packages/integrations/vern-llm-otel)       | OpenTelemetry traces and metrics that follow the GenAI semantic conventions |
-| [`vern-llm-bedrock`](./packages/integrations/vern-llm-bedrock) | AWS Bedrock Converse models through the AWS SDK's own client                |
+| Package                                                        | What it connects                                                            | Without VernLLM                                                                        |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| [`vern-llm-redis`](./packages/integrations/vern-llm-redis)     | Shares breaker, rate limit, retry budget, and cache state across processes  | [The same adapters](https://vernllm.dev/docs/standalone/redis), and fleet wide budgets |
+| [`vern-llm-otel`](./packages/integrations/vern-llm-otel)       | OpenTelemetry traces and metrics that follow the GenAI semantic conventions | Needs VernLLM, since it turns the VernLLM event stream into spans                      |
+| [`vern-llm-bedrock`](./packages/integrations/vern-llm-bedrock) | AWS Bedrock Converse models through the AWS SDK's own client                | [`bedrockGuardrail`](https://vernllm.dev/docs/standalone/guard) as a guard detector    |
 
 ### Better together
 
-Every package stands alone, and some combinations are worth reaching for:
+Every package works without the others, and some combinations are worth reaching for:
 
 - **Privacy by routing (guard, policy):** the guard finds PII and policy removes every target that may not see it, failing closed if the guard didn't run.
 - **A budget per tenant for the whole fleet (usage, Redis):** limits are checked before a provider is contacted and shared across every process.

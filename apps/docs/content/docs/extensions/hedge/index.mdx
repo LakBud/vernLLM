@@ -93,3 +93,8 @@ Start with a low `budget.ratio` and watch `hedgeDimension` before raising it.
     Every export, option and the decision event.
   </Card>
 </Cards>
+
+## Without VernLLM
+
+Hedge needs a `VernLLM` instance, since it races attempts through the core's targets, breakers and
+cancellation.

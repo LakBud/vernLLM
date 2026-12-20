@@ -4,7 +4,7 @@
 
 <h1 align="center">vern-llm-router</h1>
 
-<p align="center">Picks the target order for each <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> call, from rules you write.</p>
+<p align="center">Picks the target order for each LLM call, from rules you write, for calls made through <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> or any SDK.</p>
 
 A fixed fallback order sends every call to the same first target, even when it is slow today, costs ten times what the call needs, or keeps returning answers you reject. `vern-llm-router` is one middleware that decides which of a call's targets are tried first, from rules you write and from what your own traffic measured.
 
@@ -56,6 +56,33 @@ The first route whose `when` matches decides the order. Free and trial calls go 
 | Health                 | A target with an open breaker or an exhausted rate limit moves to the back, and a 429 cools it for its `Retry-After` |
 | Slow start             | A target whose breaker just closed ramps back in over `slowStartMs`                                                  |
 | Soft limits            | A target over `latencyMs`, `costUsd`, or `qualityFailureRate` moves behind the others                                |
+
+## Without VernLLM
+
+`preview()` returns the order without making a call. It learns the targets from `health`, which takes any `HealthSource`, so a plain object works:
+
+```ts
+const router = routerMiddleware({
+  health: () => ({
+    getCircuitStates: () => [
+      { provider: 'main', index: 0 },
+      { provider: 'small', index: 1 },
+    ],
+  }),
+  routes: [
+    { name: 'bulk', when: { context: { tier: 'free' } }, targets: ['small'] },
+    { name: 'default', targets: [['main'], '*'] },
+  ],
+});
+
+const { order } = router.preview({
+  request: { model: 'main', messages },
+  context: { tier: 'free' },
+});
+// order is ['small'], so try the targets in that order with your own SDK
+```
+
+With no breaker `state` on the entries, only the rules apply. Return `state: 'open'` for a target you know is failing to move it to the back, and pass `stats: logger.stats`, fed by `vern-llm-logger`'s `record()`, to rank by measured latency. See [Route Preview](https://vernllm.dev/docs/standalone/router).
 
 ## Usage
 

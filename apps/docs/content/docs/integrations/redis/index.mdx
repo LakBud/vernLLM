@@ -132,3 +132,8 @@ const llm = new VernLLM({
 Every VernLLM instance sharing the same `keyPrefix` and Redis database coordinates together. Give
 unrelated services their own prefix, otherwise their circuit breaker, rate limit, or cache state
 collides with each other's.
+
+## Without VernLLM
+
+The same adapters share breaker, rate limit, retry budget and cache state for calls made by any
+stack, see [Redis Adapters](/docs/standalone/redis).

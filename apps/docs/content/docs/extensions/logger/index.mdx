@@ -156,3 +156,8 @@ A call whose primary timed out once and was answered by a fallback:
 </Tabs>
 
 See [Call Records](/docs/extensions/logger/features/call-records) for how each field is decided.
+
+## Without VernLLM
+
+`logger.record()` runs calls made with any SDK through the same stats, sampling and sinks, see [Call
+Logging](/docs/standalone/logger).

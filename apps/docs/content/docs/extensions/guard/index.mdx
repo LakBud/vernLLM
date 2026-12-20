@@ -218,3 +218,8 @@ const result = await guard.evaluate({ text: 'Mail jane@acme.com' });
 ```
 
 For a rollout on live traffic, see [Rollout](/docs/extensions/guard/features/rollout).
+
+## Without VernLLM
+
+`guard.redact()` and `guard.restore()` swap values for tokens and back around calls made with any
+SDK, see [Redaction](/docs/standalone/guard).

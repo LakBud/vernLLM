@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 </p>
 
-<p align="center">The LLM call framework for TypeScript: resilience, observability, and control for every call, running inside your own process instead of behind a gateway.</p>
+<p align="center">The LLM call framework for TypeScript: resilience, observability, and control for every call, running inside your own process instead of behind a gateway. Use all of it, or only the parts you need around the SDK you already call.</p>
 
 LLM providers fail in ways a status code doesn't show: a 200 with an empty body, JSON cut off at `max_tokens`, a stream that dies before its first chunk, an outage that your own retries make worse. vern-llm sees the whole call, not only the HTTP request, so it can handle all of them:
 
@@ -57,6 +57,28 @@ const text = await llm.call({ userContent: 'Say hello.', jsonMode: false });
 ```
 
 JSON mode is on by default, so `call` returns parsed JSON unless you pass `jsonMode: false`. Pass `maxRetries: 0` to provider SDKs so vern-llm is the only retry authority.
+
+## Without VernLLM
+
+The circuit breaker, rate limiter, retry budget, and caches are plain classes, so they also work around the SDK you already call, with no `VernLLM` instance:
+
+```ts
+import { CircuitBreaker } from 'vern-llm';
+
+const breaker = new CircuitBreaker({ threshold: 5, cooldownMs: 30_000 });
+const model = 'gpt-6-sol';
+
+breaker.assertClosed(model); // throws an LLMError while the circuit is open
+try {
+  const res = await openai.chat.completions.create({ model, messages });
+  breaker.recordSuccess(model);
+} catch (error) {
+  breaker.recordFailure(model); // only for errors that mean the provider is unhealthy
+  throw error;
+}
+```
+
+Most extensions work this way too, from logging and budgets to redaction. See [Using Parts Without VernLLM](https://vernllm.dev/docs/standalone).
 
 ## What it handles
 
@@ -234,17 +256,17 @@ Adapters live on the `vern-llm/adapters` entry, so the main entry stays provider
 
 Everything beyond core is optional and depends only on `vern-llm`.
 
-| Package                                                              | What it adds                                                                    |
-| -------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| [`vern-llm-logger`](https://www.npmjs.com/package/vern-llm-logger)   | One structured record per call, rolling latency percentiles, slow call alerts   |
-| [`vern-llm-usage`](https://www.npmjs.com/package/vern-llm-usage)     | Estimated cost and wasted spend per call, budgets that reject early             |
-| [`vern-llm-router`](https://www.npmjs.com/package/vern-llm-router)   | Target order from rules, health, latency, or cost, with dry run and shadow mode |
-| [`vern-llm-policy`](https://www.npmjs.com/package/vern-llm-policy)   | Removes forbidden targets, fails closed, and audits every decision              |
-| [`vern-llm-guard`](https://www.npmjs.com/package/vern-llm-guard)     | Labels, redacts, or blocks what goes into a call and what comes out             |
-| [`vern-llm-hedge`](https://www.npmjs.com/package/vern-llm-hedge)     | Sends a slow call to the next target too and keeps the first answer             |
-| [`vern-llm-redis`](https://www.npmjs.com/package/vern-llm-redis)     | Shares breaker, rate limit, retry budget, and cache state across processes      |
-| [`vern-llm-otel`](https://www.npmjs.com/package/vern-llm-otel)       | OpenTelemetry traces and metrics that follow the GenAI semantic conventions     |
-| [`vern-llm-bedrock`](https://www.npmjs.com/package/vern-llm-bedrock) | AWS Bedrock Converse models through the AWS SDK's own client                    |
+| Package                                                              | What it adds                                                                    | Without VernLLM                                                                        |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| [`vern-llm-logger`](https://www.npmjs.com/package/vern-llm-logger)   | One structured record per call, rolling latency percentiles, slow call alerts   | [`record()`](https://vernllm.dev/docs/standalone/logger) logs a call from any SDK      |
+| [`vern-llm-usage`](https://www.npmjs.com/package/vern-llm-usage)     | Estimated cost and wasted spend per call, budgets that reject early             | [`reserve()` and `settle()`](https://vernllm.dev/docs/standalone/usage) meter it       |
+| [`vern-llm-router`](https://www.npmjs.com/package/vern-llm-router)   | Target order from rules, health, latency, or cost, with dry run and shadow mode | [`preview()`](https://vernllm.dev/docs/standalone/router) returns the order            |
+| [`vern-llm-policy`](https://www.npmjs.com/package/vern-llm-policy)   | Removes forbidden targets, fails closed, and audits every decision              | [`evaluate()`](https://vernllm.dev/docs/standalone/policy) on plain data               |
+| [`vern-llm-guard`](https://www.npmjs.com/package/vern-llm-guard)     | Labels, redacts, or blocks what goes into a call and what comes out             | [`redact()` and `restore()`](https://vernllm.dev/docs/standalone/guard) around it      |
+| [`vern-llm-hedge`](https://www.npmjs.com/package/vern-llm-hedge)     | Sends a slow call to the next target too and keeps the first answer             | Needs VernLLM, since it races attempts through the core's targets and cancellation     |
+| [`vern-llm-redis`](https://www.npmjs.com/package/vern-llm-redis)     | Shares breaker, rate limit, retry budget, and cache state across processes      | [The same adapters](https://vernllm.dev/docs/standalone/redis), and fleet wide budgets |
+| [`vern-llm-otel`](https://www.npmjs.com/package/vern-llm-otel)       | OpenTelemetry traces and metrics that follow the GenAI semantic conventions     | Needs VernLLM, since it turns the VernLLM event stream into spans                      |
+| [`vern-llm-bedrock`](https://www.npmjs.com/package/vern-llm-bedrock) | AWS Bedrock Converse models through the AWS SDK's own client                    | [`bedrockGuardrail`](https://vernllm.dev/docs/standalone/guard) as a guard detector    |
 
 ## License
 

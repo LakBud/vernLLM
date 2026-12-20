@@ -1,14 +1,17 @@
 {
   "name": "vern-llm-policy",
   "version": "0.1.0",
-  "description": "Rules for which providers and models a vern-llm call may use, and whether it may run at all",
+  "description": "Rules for which providers and models an LLM call may use, and whether it may run at all, for calls made through vern-llm or any SDK",
   "keywords": [
     "vern-llm",
     "policy",
     "governance",
     "compliance",
     "data-residency",
-    "llm"
+    "llm",
+    "openai",
+    "anthropic",
+    "ai-sdk"
   ],
   "type": "module",
   "main": "./dist/index.cjs",

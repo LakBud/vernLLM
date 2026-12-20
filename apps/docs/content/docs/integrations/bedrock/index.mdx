@@ -393,3 +393,9 @@ Image data must be base64-encoded bytes without a `data:` URL prefix. Supported 
 `image/png`, `image/jpeg`, `image/gif`, and `image/webp`.
 
 Plain string `userContent` remains unchanged for text-only requests.
+
+## Without VernLLM
+
+`fromBedrock` is an adapter, so it needs a `VernLLM` instance. The
+[`bedrockGuardrail`](/docs/integrations/bedrock/guardrails) detector does not, see
+[Redaction](/docs/standalone/guard).

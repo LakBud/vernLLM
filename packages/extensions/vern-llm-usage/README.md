@@ -4,7 +4,7 @@
 
 <h1 align="center">vern-llm-usage</h1>
 
-<p align="center">Estimated cost, wasted spend and budgets for <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> calls.</p>
+<p align="center">Estimated cost, wasted spend and budgets for LLM calls made through <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> or any SDK.</p>
 
 Providers report tokens, not dollars, and a budget checked after the call is a report, not a limit. `vern-llm-usage` is one middleware with two jobs. It is a meter: it prices the token counts vern-llm already reports with a price table you supply. It is also a cut off switch: it holds an estimate against your budgets before each call and rejects the call, with no provider contacted, when it would go over.
 
@@ -54,6 +54,43 @@ A call over budget throws an `LLMError` with type `quota_exceeded` and code `bud
 | Provider reported cost     | When a provider reports what a call cost, such as OpenRouter's `usage.cost`, that figure wins and is tagged `'reported'` |
 
 Budget warnings and rejections are emitted as `usage.budget_warning` and `usage.budget_exceeded` events. Streams are metered when `finalResult` settles.
+
+## Without VernLLM
+
+The same `usage` meters a call made with any SDK. Reserve before the call, then settle with what it spent, or release if it failed:
+
+```ts
+import OpenAI from 'openai';
+
+const openai = new OpenAI();
+const request = { model: 'gpt-6-sol', messages: [{ role: 'user' as const, content: prompt }] };
+
+// Rejects with `budget_exceeded` before OpenAI is called.
+const hold = await usage.reserve({
+  targets: [{ name: 'openai', model: request.model }],
+  context: { tenantId: 'acme' },
+  request,
+});
+
+let res: OpenAI.ChatCompletion;
+try {
+  res = await openai.chat.completions.create(request);
+} catch (error) {
+  await usage.release(hold);
+  throw error;
+}
+
+await usage.settle(
+  hold,
+  res.usage && {
+    model: request.model,
+    promptTokens: res.usage.prompt_tokens,
+    completionTokens: res.usage.completion_tokens,
+  },
+);
+```
+
+The hold counts against the same budgets, store, and totals as a VernLLM call. Settle outside the `try`, so a failure in your own code after the call can't release a hold that already spent money. Pass `estimate` instead of `request` when your stack has no request in this shape, and use `price()` to price one usage report. See [Budgets and Cost](https://vernllm.dev/docs/standalone/usage).
 
 ## Usage
 

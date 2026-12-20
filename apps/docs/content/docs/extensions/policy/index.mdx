@@ -152,3 +152,8 @@ const decision = policy.evaluate({
 ```
 
 For a rollout on live traffic, set `mode: 'audit'` first. See [Rollout](/docs/extensions/policy/features/rollout).
+
+## Without VernLLM
+
+`policy.evaluate()` needs no `VernLLM` instance, so any stack can ask which targets a call may use,
+see [Policy Evaluation](/docs/standalone/policy).

@@ -93,6 +93,10 @@ const found = await aws([{ text: 'Mail jane@acme.com', source: 'user' }], signal
 
 A finding is labeled `pii.<type>`, `regex.<name>`, `word.<type>`, `topic.<name>`, or `content.<type>`. Matches in sensitive information, regexes, and words become spans, so a redact check can mask them. `.only('pii', 'topic')` gives a detector for some kinds that shares requests and one cache with the rest. The text you check is sent to Bedrock, and a `DRAFT` version warns once and is never cached.
 
+## Without VernLLM
+
+`fromBedrock` is an adapter, so it needs a `VernLLM` instance. `bedrockGuardrail` does not: as a check in `vern-llm-guard`, it runs in `guard.redact()` and `guard.evaluate()` around calls made with any SDK. See [Redaction](https://vernllm.dev/docs/standalone/guard).
+
 ## Documentation
 
 See the [Bedrock docs](https://vernllm.dev/docs/integrations/bedrock) for structured output, reasoning, streaming, tool calling, and [guardrails](https://vernllm.dev/docs/integrations/bedrock/guardrails).

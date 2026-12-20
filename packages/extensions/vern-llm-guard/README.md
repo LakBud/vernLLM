@@ -4,7 +4,7 @@
 
 <h1 align="center">vern-llm-guard</h1>
 
-<p align="center">Checks on what goes into a <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> call: label it for policy, redact values before the provider sees them, or block it.</p>
+<p align="center">Checks on what goes into an LLM call made through <a href="https://github.com/LakBud/vernLLM/tree/main/packages/vern-llm">vern-llm</a> or any SDK: label it for policy, redact values before the provider sees them, or block it.</p>
 
 Prompts carry whatever your users and tools put in them: emails, card numbers, API keys, and text from web pages that tries to give the model orders. `vern-llm-guard` is one middleware that looks at the text of a call, on the way in and on the way out. A check finds values with a detector, and then labels the call for policy, replaces the values with tokens before the provider sees them, or refuses the call.
 
@@ -65,6 +65,23 @@ Tokens are keyed HMACs, so the same value always gets the same token and nothing
 | Report counts, kinds and timings, never content or offsets     | Detect prompt injection reliably                        |
 
 The built in detectors are heuristics, so run a new check in `mode: 'audit'` before it can block.
+
+## Without VernLLM
+
+`redact()` runs every check on text or messages and swaps what `redact` checks find for the same keyed tokens a call would send. `restore()` puts the values back in the answer. Build the middleware, never register it, and call both around your own provider call:
+
+```ts
+const { text, session } = await guard.redact({ text: prompt });
+if (text === undefined) throw new Error('refused'); // a block check matched
+
+const res = await openai.chat.completions.create({
+  model,
+  messages: [{ role: 'user', content: text }],
+});
+const answer = guard.restore(res.choices[0]?.message.content ?? '', session).text;
+```
+
+A session holds the values in memory only. Pass it to the next `redact()` in a conversation, so one value keeps one token. `restore()` runs no output checks, so call `evaluate({ text: answer, phase: 'output' })` when you need them. See [Redaction](https://vernllm.dev/docs/standalone/guard).
 
 ## Usage
 

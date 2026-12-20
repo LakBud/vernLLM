@@ -1,14 +1,18 @@
 {
   "name": "vern-llm-usage",
   "version": "0.1.0",
-  "description": "Estimated cost, wasted spend and budgets for vern-llm calls",
+  "description": "Estimated cost, wasted spend and budgets for LLM calls made through vern-llm or any SDK",
   "keywords": [
     "vern-llm",
     "usage",
     "cost",
     "budget",
     "tokens",
-    "llm"
+    "llm",
+    "llm-cost",
+    "openai",
+    "anthropic",
+    "ai-sdk"
   ],
   "type": "module",
   "main": "./dist/index.cjs",
