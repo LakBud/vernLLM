@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   guardLabels,
+  guardMiddleware,
   guardLogFields,
   llmClassifier,
   openaiModeration,
@@ -94,6 +95,28 @@ describe('with policy', () => {
 
     expect(primary.calls).toHaveLength(1);
     logger.dispose();
+  });
+
+  it('takes the labels of redact outside a call, and picks the target that keeps nothing', async () => {
+    const guard = guardMiddleware({ version: 'v1', logger: 'silent', checks: [pii, secrets] });
+    const policy = policyMiddleware({
+      logger: 'silent',
+      targets: { primary: { zdr: false }, b: { zdr: true } },
+      labels: guardLabels,
+      rules: [{ id: 'pii-zdr', forbid: { zdr: false }, when: { labels: 'pii' } }],
+    });
+
+    const { result } = await guard.redact({ text: withEmail.userContent });
+    const decision = policy.evaluate({
+      targets: [
+        { name: 'primary', model: 'primary-model' },
+        { name: 'b', model: 'b-model' },
+      ],
+      labels: result.labels,
+    });
+
+    expect(result.labels).toEqual(['pii']);
+    expect(decision.allowed).toEqual(['b']);
   });
 });
 
@@ -195,6 +218,27 @@ describe('with openaiModeration', () => {
     );
     return { ...built, moderation };
   }
+
+  it('blocks a flagged text in redact outside a call, and gives no text', async () => {
+    const moderation = createModerationClient(scoreOf);
+    const detector = openaiModeration({
+      client: moderation.client,
+      model: 'omni-moderation-2024-09-26',
+    });
+    const guard = guardMiddleware({
+      version: 'v1',
+      logger: 'silent',
+      checks: [{ id: 'self-harm', detect: detector.only('self-harm/intent'), action: 'block' }],
+    });
+
+    const output = await guard.redact({ text: hurt.userContent });
+
+    expect(output.result).toMatchObject({
+      outcome: 'blocked',
+      input: { checks: { 'self-harm': { found: 1 } } },
+    });
+    expect(output.text).toBeUndefined();
+  });
 
   it('blocks a self harm finding before any provider is contacted', async () => {
     const { llm, primary, b, moderation } = moderated();
@@ -702,6 +746,27 @@ describe('with bedrockGuardrail', () => {
 
     expect(lastUserText(primary.calls[0]!)).not.toContain(EMAIL);
     expect(answer).toBe(`Noted: ${EMAIL}`);
+  });
+
+  it('redacts an email outside a call, and restore puts it back', async () => {
+    const guardrail = createGuardrailClient(assess);
+    const aws = bedrockGuardrail({
+      client: guardrail.client,
+      guardrailIdentifier: 'gr-abc',
+      guardrailVersion: '3',
+      logger: 'silent',
+    });
+    const guard = guardMiddleware({
+      version: 'v1',
+      logger: 'silent',
+      checks: [{ id: 'pii', detect: aws.only('pii'), action: 'redact' }],
+    });
+
+    const { text, session } = await guard.redact({ text: mail.userContent });
+    const token = /\[PII_EMAIL_[0-9a-f]+\]/.exec(text!)![0];
+
+    expect(text).not.toContain(EMAIL);
+    expect(guard.restore(`Noted: ${token}`, session).text).toBe(`Noted: ${EMAIL}`);
   });
 
   it('blocks a denied topic before any provider is contacted', async () => {

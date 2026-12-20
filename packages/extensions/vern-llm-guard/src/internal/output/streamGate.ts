@@ -3,6 +3,7 @@ import { errorName } from '../errors.utils.js';
 import { scan } from '../scan/scan.js';
 import { tokenRanges } from '../tokens/tokens.js';
 import { gateOutput } from './gate.js';
+import { restoreOnly } from './restoreOnly.utils.js';
 import { emptyReport, unique } from './streamText.utils.js';
 import { TextWindow, type StreamCounts } from './streamWindow.js';
 import { mergeDelta, toolChunk, type OpenCall } from './toolCalls.utils.js';
@@ -104,8 +105,6 @@ class StreamGate {
     return { chunks: { [Symbol.asyncIterator]: () => this.chunks() }, finalResult };
   }
 
-  // The one result, and how a stream ends
-
   private settle(blocked: boolean, report?: OutputReport): void {
     if (this.settled) return;
     this.settled = true;
@@ -140,8 +139,6 @@ class StreamGate {
     this.off = true;
     return undefined;
   }
-
-  // Scanning the text
 
   /** Which checks to run now: all of them, or only those that answer without waiting. */
   private checksToRun(final: boolean): { all: boolean; only: Set<string> | undefined } {
@@ -213,8 +210,6 @@ class StreamGate {
     return pieces;
   }
 
-  // Text
-
   /** One step: scan, and send what is safe. */
   private async step(final: boolean): Promise<string | Error> {
     const { window } = this;
@@ -242,8 +237,6 @@ class StreamGate {
     if (out !== '') yield { type: 'text-delta', delta: out };
   }
 
-  // Tool calls
-
   /** Checks and restores one call's arguments, which are held until complete. */
   private async flushCall(index: number): Promise<StreamChunk | Error> {
     const call = this.calls.get(index)!;
@@ -263,7 +256,14 @@ class StreamGate {
       });
     } catch (error) {
       const refusal = this.guardFailed(error);
-      return refusal ?? toolChunk(index, call, call.args);
+      if (refusal !== undefined) return refusal;
+      // Arguments are JSON text, so a restored value is escaped to keep them valid.
+      const { tokens, marker } = input;
+      return toolChunk(
+        index,
+        call,
+        restoreOnly(call.args, tokens, marker, { json: true }).value as string,
+      );
     }
 
     this.ms += answer.ms;
@@ -283,8 +283,6 @@ class StreamGate {
     if (chunk.complete === true) yield unwrap(await this.flushCall(chunk.index));
   }
 
-  // The stream
-
   private async *chunks(): AsyncGenerator<StreamChunk> {
     for await (const chunk of this.input.source.chunks) {
       if (chunk.type === 'text-delta') yield* this.onText(chunk.delta);
@@ -293,6 +291,8 @@ class StreamGate {
     }
 
     for (const open of [...this.calls.keys()]) yield unwrap(await this.flushCall(open));
+    // The end: text held raw because it might have grown into a longer value is tokenized now.
+    this.window.append('', true);
     const rest = unwrap(await this.step(true));
     if (rest !== '') yield { type: 'text-delta', delta: rest };
   }
@@ -323,8 +323,10 @@ class StreamGate {
     } catch (error) {
       const refusal = this.guardFailed(error);
       if (refusal !== undefined) throw refusal;
-      this.settle(false);
-      return value;
+      // Counted as `gateOutput` would have counted the whole answer.
+      const { value: restored, ...counts } = restoreOnly(value, input.tokens, input.marker);
+      this.settle(false, { ...this.lastReport, ...counts });
+      return restored;
     }
 
     this.ms += answer.ms;

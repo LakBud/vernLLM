@@ -59,6 +59,9 @@ Text goes out first. A block ends the stream but cannot take back what was sent.
 </Tabs>
 
 - With `'immediate'`, a redaction is counted as `late`
+- In either mode, text that may still become a value the request held, such as one split across
+  chunks or one that overlaps another still arriving, is held until it is whole or cannot be, so the
+  value is never sent in part, and a token is always sent whole
 - Text with no whitespace, such as Chinese, is released in `holdChars` steps instead of all at the end
 - A check that answers synchronously runs on every chunk. One that returns a promise runs once per
   `windowChars` of new text, and text is not sent past what it has read

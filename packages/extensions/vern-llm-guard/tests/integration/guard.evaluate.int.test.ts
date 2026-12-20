@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  guardMiddleware,
   keywords,
   patterns,
   type Check,
@@ -126,6 +127,15 @@ describe('evaluate', () => {
   });
 });
 
+/** Finds `part` wherever it is, as `label`. */
+const finds =
+  (part: string, label: string): Detector =>
+  (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(part);
+      return start < 0 ? [] : [{ segment: index, start, end: start + part.length, label }];
+    });
+
 describe('redactText', () => {
   const checks: Check[] = [
     { id: 'pii', detect: patterns(['email']), action: 'redact' },
@@ -148,6 +158,19 @@ describe('redactText', () => {
 
     expect(guard.redactText('project-x is audited')).toBe('project-x is audited');
     expect(guard.redactText('')).toBe('');
+  });
+
+  it('masks overlapping findings as one, so no part of either is left', () => {
+    const guard = guardMiddleware({
+      version: 'v1',
+      logger: 'silent',
+      checks: [
+        { id: 'head', detect: finds('jane@acm', 'head'), action: 'redact' },
+        { id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact' },
+      ],
+    });
+
+    expect(guard.redactText('mail jane@acme.com!')).toBe('mail [HEAD]!');
   });
 
   it('skips a check that answers with a promise, because it must be synchronous', () => {
@@ -222,5 +245,29 @@ describe('evaluate with images', () => {
     const { guard } = harness({ checks: [pii] });
 
     expect((await guard.evaluate({ messages })).input.unscanned).toBe(2);
+  });
+});
+
+describe('evaluate after restore', () => {
+  it('flags an email token in an answer, and the address the user sent once it is restored', async () => {
+    const guard = guardMiddleware({
+      version: 'v1',
+      logger: 'silent',
+      checks: [
+        { id: 'pii', detect: patterns(['email']), action: 'redact' },
+        { id: 'leak', detect: patterns(['email']), on: 'output' },
+      ],
+    });
+    const { text, session } = await guard.redact({ text: 'mail jane@acme.com' });
+    const answer = `I will write to ${/x[0-9a-f]{6}@redacted\.invalid/.exec(text!)![0]}.`;
+
+    // A token is shaped like an address on purpose, so a check on the answer finds it.
+    const onTokens = await guard.evaluate({ text: answer, phase: 'output' });
+    const restored = guard.restore(answer, session).text;
+    const onValues = await guard.evaluate({ text: restored, phase: 'output' });
+
+    expect(restored).toBe('I will write to jane@acme.com.');
+    expect(onTokens.output!.checks.leak!.found).toBe(1);
+    expect(onValues.output!.checks.leak!.found).toBe(1);
   });
 });

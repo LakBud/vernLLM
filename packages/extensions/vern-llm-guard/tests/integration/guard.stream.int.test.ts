@@ -1,8 +1,14 @@
 import { isLLMError, isStreamResult, type StreamChunk } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
-import { keywords, patterns, type Check, type GuardResult } from '../../src/index.js';
-import { createStreamClient, harness, textDeltas, tokenIn } from '../helpers.js';
+import {
+  keywords,
+  patterns,
+  type Check,
+  type Detector,
+  type GuardResult,
+} from '../../src/index.js';
+import { createStreamClient, harness, lastUserText, textDeltas, tokenIn } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const, stream: true as const };
 const pii: Check = { id: 'pii', detect: patterns(['email']), action: 'redact' };
@@ -214,6 +220,307 @@ describe('tool calls in a stream', () => {
         complete: true,
       },
     ]);
+  });
+});
+
+/** Finds `part` wherever it is, as `label`. */
+const finds =
+  (part: string, label: string): Detector =>
+  (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(part);
+      return start < 0 ? [] : [{ segment: index, start, end: start + part.length, label }];
+    });
+
+describe('an escaped echo in a stream', () => {
+  // A quote and a backslash, so the echo inside JSON is written with escapes.
+  const value = String.raw`a"b\c`;
+  const secret: Detector = (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(value);
+      return start < 0 ? [] : [{ segment: index, start, end: start + value.length }];
+    });
+  const masked: Check = { id: 'secret', detect: secret, action: 'redact', restore: false };
+  const echoed = JSON.stringify({ name: value });
+
+  it('masks it in a JSON answer, and keeps the JSON valid', async () => {
+    const { client } = createStreamClient(textDeltas(echoed, 5, 5, 5));
+    const { llm } = harness({ checks: [masked] }, { client });
+
+    const { text } = await read(llm, { ...call, userContent: `keep ${value}`, jsonMode: true });
+
+    expect(JSON.parse(text)).toEqual({ name: '[SECRET]' });
+  });
+
+  it('holds an echo longer than holdChars until it is whole, and sends valid JSON', async () => {
+    const long = 'say "hi" '.repeat(24).trim();
+    const answer = JSON.stringify({ a: long, b: 'tail text here with more words' });
+    const { client } = createStreamClient(textDeltas(answer, 256, 200));
+    const { llm } = harness(
+      {
+        checks: [{ id: 'secret', detect: finds(long, 'secret'), action: 'redact', restore: false }],
+      },
+      { client },
+    );
+
+    const { text } = await read(llm, { ...call, userContent: `keep ${long}`, jsonMode: true });
+
+    expect(JSON.parse(text)).toEqual({ a: '[SECRET]', b: 'tail text here with more words' });
+  });
+
+  it('finds an echo spelled with other escapes, cut into small chunks', async () => {
+    const answer = String.raw`{"k":"\u0061\/b and more words to fill the window up past it"}`;
+    const { client } = createStreamClient(textDeltas(answer, 3, 3, 3, 3, 3, 60));
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'secret', detect: finds('a/b', 'secret'), action: 'redact', restore: false },
+        ],
+      },
+      { client },
+    );
+
+    const { text } = await read(llm, { ...call, userContent: 'x a/b', jsonMode: true });
+
+    expect(JSON.parse(text)).toEqual({
+      k: '[SECRET] and more words to fill the window up past it',
+    });
+  });
+
+  it('masks it in tool call arguments, and keeps them valid', async () => {
+    const { client } = createStreamClient(() =>
+      (async function* () {
+        yield {
+          type: 'tool_call_delta',
+          index: 0,
+          id: 't1',
+          name: 'send',
+          argumentsDelta: echoed,
+        } as const;
+      })(),
+    );
+    const { llm } = harness({ checks: [masked] }, { client });
+
+    const { seen } = await read(llm, { ...call, userContent: `keep ${value}` });
+
+    const args = seen.find((chunk) => chunk.type === 'tool_call_delta') as { argsDelta: string };
+    expect(JSON.parse(args.argsDelta)).toEqual({ name: '[SECRET]' });
+  });
+});
+
+describe('overlaps and split echoes in a stream', () => {
+  it('masks overlapping findings as one, in the chunks and the whole answer', async () => {
+    const { client } = createStreamClient(textDeltas('write to jane@acme.com!', 4, 4, 4, 4, 4, 3));
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'head', detect: finds('jane@acm', 'head'), action: 'redact', on: 'output' },
+          { id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact', on: 'output' },
+        ],
+      },
+      { client },
+    );
+
+    const { text, final } = await read(llm);
+
+    expect(text).toBe('write to [HEAD]!');
+    expect(final).toEqual({ value: 'write to [HEAD]!' });
+  });
+
+  it('sends an echo split across chunks whole when release is immediate', async () => {
+    const { client } = createStreamClient(
+      textDeltas('write to jane@acme.com and then more words', 12, 30),
+    );
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'e', detect: finds('jane@acme.com', 'email'), action: 'redact', restore: false },
+        ],
+        stream: { release: 'immediate' },
+      },
+      { client },
+    );
+
+    const { text, final } = await read(llm, { ...call, userContent: 'mail jane@acme.com' });
+
+    expect(text).toBe('write to [EMAIL] and then more words');
+    expect(final).toEqual({ value: text });
+  });
+
+  it.each([
+    ['an escape', 'a/b', String.raw`{"k":"\u0061\/b and then more words"}`, 3],
+    ['a lone backslash', 'a/b', String.raw`{"k":"\u0061\/b and then more words"}`, 7],
+    ['a surrogate pair', 'hi 😀', String.raw`{"k":"hi \ud83d\ude00 and then more words"}`, 15],
+  ])(
+    'sends %s split across chunks whole when release is immediate',
+    async (_, value, answer, cut) => {
+      const { client } = createStreamClient(textDeltas(answer, cut, 3, 3, 3, 60));
+      const { llm } = harness(
+        {
+          checks: [{ id: 's', detect: finds(value, 'secret'), action: 'redact', restore: false }],
+          stream: { release: 'immediate' },
+        },
+        { client },
+      );
+
+      const { text } = await read(llm, { ...call, userContent: `x ${value}`, jsonMode: true });
+
+      expect(JSON.parse(text)).toEqual({ k: '[SECRET] and then more words' });
+    },
+  );
+});
+
+describe('masked values that overlap in a stream', () => {
+  const masked: Check[] = [
+    { id: 'a', detect: finds('abc', 'head'), action: 'redact', restore: false },
+    { id: 'b', detect: finds('cdef', 'tail'), action: 'redact', restore: false },
+  ];
+
+  it.each([
+    ['checked', ['say abc', 'def now']],
+    ['checked', ['say a', 'bcd', 'ef now']],
+    ['immediate', ['say abc', 'def now']],
+    ['immediate', ['say ab', 'c', 'def now']],
+    ['immediate', ['say a', 'bcd', 'ef now']],
+  ] as const)('sends no part of either with %s release, cut as %j', async (release, deltas) => {
+    const { client } = createStreamClient(
+      deltas.map((delta) => ({ type: 'text-delta', delta }) as const),
+    );
+    const { llm } = harness({ checks: masked, stream: { release } }, { client });
+
+    const { text, final } = await read(llm, { ...call, userContent: 'x abc y cdef' });
+
+    expect(text).toBe('say [HEAD] now');
+    expect(final).toEqual({ value: text });
+  });
+
+  it.each(['checked', 'immediate'] as const)(
+    'masks one held to the very end of the stream, with %s release',
+    async (release) => {
+      const { client } = createStreamClient(textDeltas('say abc', 7));
+      const { llm } = harness({ checks: masked, stream: { release } }, { client });
+
+      const { text } = await read(llm, { ...call, userContent: 'x abc y cdef' });
+
+      expect(text).toBe('say [HEAD]');
+    },
+  );
+
+  it('still sends one masked value that turns out to stand alone', async () => {
+    const { client } = createStreamClient(textDeltas('say abc alone now', 7, 60));
+    const { llm } = harness({ checks: masked, stream: { release: 'immediate' } }, { client });
+
+    const { text } = await read(llm, { ...call, userContent: 'x abc y cdef' });
+
+    expect(text).toBe('say [HEAD] alone now');
+  });
+});
+
+describe('immediate release', () => {
+  it('sends a whole token, even where a value it knows starts like the end of it', async () => {
+    const { client, calls } = createStreamClient((params) => {
+      const token = /\[PHONE_[0-9a-f]{4}\]/.exec(lastUserText(params))![0];
+      const answer = `call ${token} today`;
+      return (async function* () {
+        for (const delta of [answer.slice(0, answer.indexOf(' today')), ' today']) {
+          yield { type: 'text-delta', delta } as const;
+        }
+      })();
+    });
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'phone', detect: patterns(['phone']), action: 'redact' },
+          // A value that starts with the `]` that ends every bracket token.
+          { id: 'odd', detect: finds('] tz', 'odd'), action: 'redact' },
+        ],
+        stream: { release: 'immediate' },
+      },
+      { client },
+    );
+
+    const { seen } = await read(llm, { ...call, userContent: 'call +1 415 555 2671 ] tz' });
+
+    expect(calls).toHaveLength(1);
+    const deltas = seen
+      .filter((chunk) => chunk.type === 'text-delta')
+      .map((chunk) => (chunk as { delta: string }).delta);
+    expect(deltas.join('')).toBe('call +1 415 555 2671 today');
+    expect(deltas.join('')).not.toMatch(/PHONE_/);
+  });
+
+  it('keeps a JSON escape whole when it drops text already sent', async () => {
+    // 135 characters sent at once, so the window cuts 7 in: between the two backslashes of `\\`.
+    const head = String.raw`{"k":"\\u0061`;
+    const first = head + 'w'.repeat(135 - head.length);
+    const { client } = createStreamClient(textDeltas(`${first} more"}`, first.length, 60));
+    const { llm } = harness(
+      {
+        checks: [{ id: 's', detect: finds('zz', 'secret'), action: 'redact', restore: false }],
+        stream: { release: 'immediate' },
+      },
+      { client },
+    );
+
+    const { text } = await read(llm, { ...call, userContent: 'x zz', jsonMode: true });
+
+    expect(text).toBe(`${first} more"}`);
+    expect(JSON.parse(text)).toEqual({ k: String.raw`\u0061` + 'w'.repeat(122) + ' more' });
+  });
+});
+
+describe('when the guard itself fails in a stream', () => {
+  it('restores tool call arguments as JSON, and keeps a masked value masked', async () => {
+    const value = String.raw`a"b\c`;
+    const secret: Detector = (segments) =>
+      segments.flatMap((segment, index) => {
+        const start = segment.text.indexOf(value);
+        return start < 0 ? [] : [{ segment: index, start, end: start + value.length }];
+      });
+    const card: Check = { id: 'card', detect: patterns(['card']), action: 'redact', on: 'output' };
+    // The card mask breaks the output gate, and the guard fails open.
+    const mask = (label: string) => {
+      if (label === 'card') throw new Error('mask broke');
+      return `[${label.toUpperCase()}]`;
+    };
+    const { client } = createStreamClient((params) => {
+      const token = /\[SECRET_[0-9a-f]+\]/.exec(JSON.stringify(params))![0];
+      const args = JSON.stringify({
+        name: token,
+        raw: 'jane@acme.com',
+        card: '4111 1111 1111 1111',
+      });
+      return (async function* () {
+        yield {
+          type: 'tool_call_delta',
+          index: 0,
+          id: 't1',
+          name: 'send',
+          argumentsDelta: args,
+        } as const;
+      })();
+    });
+    const { llm } = harness(
+      {
+        checks: [
+          { id: 'secret', detect: secret, action: 'redact' },
+          { ...pii, restore: false },
+          card,
+        ],
+        onError: 'open',
+        mask,
+      } as never,
+      { client },
+    );
+
+    const { seen } = await read(llm, { ...call, userContent: `keep ${value} jane@acme.com` });
+
+    const args = seen.find((chunk) => chunk.type === 'tool_call_delta') as { argsDelta: string };
+    expect(JSON.parse(args.argsDelta)).toEqual({
+      name: value,
+      raw: '[EMAIL]',
+      card: '4111 1111 1111 1111',
+    });
   });
 });
 

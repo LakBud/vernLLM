@@ -19,7 +19,8 @@ function setAt(node: unknown, path: Path, depth: number, value: string): unknown
 /**
  * Applies replacements to a copy of `root`, the value the segments were extracted from. Only what
  * is on the way to a changed string is copied; `root` is never mutated. A replacement that overlaps
- * an earlier one in the same segment is dropped. Offsets outside the segment throw.
+ * an earlier one in the same segment widens it, as in `replaceSpans`. Offsets outside the segment
+ * throw.
  */
 export function applyReplacements<T>(
   root: T,

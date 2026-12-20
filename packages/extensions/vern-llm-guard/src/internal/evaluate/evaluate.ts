@@ -3,10 +3,17 @@ import { isImage } from '../segments/isImage.utils.js';
 import { outputSegments } from '../segments/outputSegments.utils.js';
 import { requestSegments } from '../segments/requestSegments.utils.js';
 
-import type { EvaluateInput, GuardOutcome, GuardResult, PhaseReport } from '../../types/index.js';
+import type {
+  CheckContext,
+  EvaluateInput,
+  GuardOutcome,
+  GuardResult,
+  PhaseReport,
+} from '../../types/index.js';
 import type { CompiledChecks } from '../../types/resolvedConfig.js';
 import type { Memo, ScanResult } from '../scan/types.js';
-import type { InputSegment } from '../segments/types.js';
+import type { Extracted, InputSegment } from '../segments/types.js';
+import type { WireMessage } from 'vern-llm';
 
 const fail = (message: string): never => {
   throw new TypeError(`guardMiddleware: ${message}`);
@@ -20,15 +27,18 @@ const emptyInput = (): PhaseReport => ({
   unscanned: 0,
 });
 
-/** The segments of what `evaluate` was given, read the way a call reads it. */
-function segmentsOf(
-  input: EvaluateInput,
-  phase: 'input' | 'output',
+/** The segments of an input, read the way a call reads them. */
+export function inputSegments(
+  input: { messages?: readonly WireMessage[]; text?: string },
   images: boolean,
-): { segments: InputSegment[]; unscanned: number } {
+): Extracted<InputSegment> {
   if (input.messages !== undefined) return requestSegments(input.messages, { images });
-  if (phase === 'output') return { segments: outputSegments(input.text).segments, unscanned: 0 };
-  return { segments: [{ text: input.text!, source: 'user' }], unscanned: 0 };
+  return {
+    segments: [{ text: input.text!, source: 'user' }],
+    paths: [[]],
+    fixed: [false],
+    unscanned: 0,
+  };
 }
 
 /** Checks what `evaluate` was given, and says which phase it stands for. */
@@ -53,6 +63,44 @@ function outcomeOf(scanned: ScanResult): GuardOutcome {
   return 'passed';
 }
 
+/** Every check over the segments, parallel ones included. */
+export async function scanAll(
+  compiled: CompiledChecks,
+  memo: Memo | undefined,
+  segments: readonly InputSegment[],
+  context: CheckContext['context'],
+): Promise<{ scanned: ScanResult; covered: Set<number> }> {
+  const covered = new Set<number>();
+  const scanned = await scan(compiled, segments, new Map(), {
+    memo,
+    ctx: { context, streaming: false },
+    covered,
+  });
+  return { scanned, covered };
+}
+
+const headOf = (compiled: CompiledChecks, scanned: ScanResult) => ({
+  v: 1 as const,
+  version: compiled.version,
+  outcome: outcomeOf(scanned),
+  ...(!scanned.unknown && { labels: scanned.labels }),
+});
+
+/** The result of an input scan, as `evaluate` and `redact` both report it. */
+export function inputResult(
+  compiled: CompiledChecks,
+  scanned: ScanResult,
+  extracted: Extracted<InputSegment>,
+  covered: ReadonlySet<number>,
+): GuardResult {
+  // An image that no check read is as unscanned as one that was never cut out.
+  const unread = extracted.segments.filter(isImage).length - covered.size;
+  return {
+    ...headOf(compiled, scanned),
+    input: { ...scanned.report, unscanned: extracted.unscanned + unread },
+  };
+}
+
 /**
  * The result a call would have emitted for this data, with no call made. Every check runs, the
  * ones marked `parallel` included, before anything else.
@@ -63,27 +111,18 @@ export async function evaluate(
   input: EvaluateInput,
 ): Promise<GuardResult> {
   const phase = phaseOf(input);
-  const { segments, unscanned } = segmentsOf(input, phase, compiled.images);
-
-  const covered = new Set<number>();
-  const scanned = await scan(compiled, segments, new Map(), {
-    memo,
-    ctx: { context: input.context, streaming: false },
-    covered,
-  });
-
-  const head = {
-    v: 1 as const,
-    version: compiled.version,
-    outcome: outcomeOf(scanned),
-    ...(!scanned.unknown && { labels: scanned.labels }),
-  };
   if (phase === 'input') {
-    // An image that no check read is as unscanned as one that was never cut out.
-    const unread = segments.filter(isImage).length - covered.size;
-    return { ...head, input: { ...scanned.report, unscanned: unscanned + unread } };
+    const extracted = inputSegments(input, compiled.images);
+    const { scanned, covered } = await scanAll(compiled, memo, extracted.segments, input.context);
+    return inputResult(compiled, scanned, extracted, covered);
   }
 
+  const segments = outputSegments(input.text).segments;
+  const { scanned } = await scanAll(compiled, memo, segments, input.context);
   const { unscanned: _unscanned, ...report } = scanned.report;
-  return { ...head, input: emptyInput(), output: { ...report, restored: 0, unrestored: 0 } };
+  return {
+    ...headOf(compiled, scanned),
+    input: emptyInput(),
+    output: { ...report, restored: 0, unrestored: 0 },
+  };
 }

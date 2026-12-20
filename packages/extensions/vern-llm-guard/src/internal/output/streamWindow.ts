@@ -1,6 +1,13 @@
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
-import { restoreTokens, tokenizeKnown, tokenRanges, type TokenMap } from '../tokens/tokens.js';
+import { outsideEscape } from '../tokens/jsonEscapes.utils.js';
+import {
+  restoreTokens,
+  tokenizeKnown,
+  tokenRanges,
+  unfinishedEcho,
+  type TokenMap,
+} from '../tokens/tokens.js';
 import { advance, startState, stringAt } from './json.utils.js';
 import { boundaryBefore, commonPrefix, notInPair, tailStart } from './streamText.utils.js';
 
@@ -54,10 +61,16 @@ export class TextWindow {
     private readonly counts: StreamCounts,
   ) {}
 
-  /** Adds text, tokenizes what is known in it, and keeps positions that still mean the same. */
-  append(delta: string): void {
+  /**
+   * Adds text, tokenizes what is known in it, and keeps positions that still mean the same. Text
+   * that may still grow into a longer value stays as it is until `final`, so a value that
+   * overlaps another one still arriving is not replaced before both can be seen.
+   */
+  append(delta: string, final = false): void {
     const before = this.buffer;
-    this.buffer = tokenizeKnown(unmark(before + delta, this.options.marker), this.options.tokens);
+    const { marker, tokens, json } = this.options;
+    const holdFrom = final ? undefined : this.sent;
+    this.buffer = tokenizeKnown(unmark(before + delta, marker), tokens, { json, holdFrom });
     const unchanged = commonPrefix(before, this.buffer);
     if (unchanged < before.length) {
       this.slowCovered = Math.min(this.slowCovered, unchanged);
@@ -71,8 +84,21 @@ export class TextWindow {
     const { buffer, sent } = this;
     if (final) return buffer.length;
 
-    const { holdChars, release, marker, tokens } = this.options;
-    if (release === 'immediate') return Math.min(buffer.length, tailStart(buffer, marker));
+    const { holdChars, release, marker, tokens, json } = this.options;
+    // Text that may still become an echo is held in either mode: once its token replaced it, text
+    // already sent would no longer match the buffer.
+    const open = Math.min(
+      tailStart(buffer, marker),
+      unfinishedEcho(buffer, tokens, { json }, sent),
+    );
+    if (release === 'immediate') {
+      let point = Math.min(buffer.length, open);
+      // A token the point falls inside goes whole, as in checked mode, so it is restored as one.
+      for (const [start, end] of tokenRanges(buffer, tokens)) {
+        if (start >= sent && start < point && end > point) point = start;
+      }
+      return point;
+    }
 
     let limit = buffer.length - holdChars;
     if (hasSlow) limit = Math.min(limit, this.slowCovered);
@@ -90,7 +116,6 @@ export class TextWindow {
       ...pieces.map((piece): [number, number] => [piece.start, piece.end]),
       ...tokenRanges(buffer, tokens),
     ];
-    const open = tailStart(buffer, marker);
     for (let pass = 0; pass < 2; pass++) {
       for (const [start, end] of spans) {
         if (start >= sent && start < point && end > point) point = start;
@@ -149,7 +174,9 @@ export class TextWindow {
 
   /** Drops what is sent and further back than `holdChars`, moving every position with it. */
   private trim(): void {
-    const cut = Math.max(0, this.sent - this.options.holdChars);
+    let cut = Math.max(0, this.sent - this.options.holdChars);
+    // Never inside an escape: the rest would be read as another escape, and could get shorter.
+    if (this.options.json) cut = outsideEscape(this.buffer, cut);
     if (cut === 0) return;
 
     if (this.options.json) advance(this.jsonStart, this.buffer.slice(0, cut));

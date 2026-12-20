@@ -9,7 +9,7 @@ import {
   type Detector,
   type GuardResult,
 } from '../../src/index.js';
-import { createStreamClient, harness, textDeltas } from '../helpers.js';
+import { createStreamClient, harness, lastUserText, textDeltas } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const };
 const out = (check: Partial<Check> & Pick<Check, 'id' | 'detect'>): Check => ({
@@ -23,7 +23,31 @@ function resultOf(events: { name: string; data: unknown }[]): GuardResult {
   return results[0]!.data as GuardResult;
 }
 
+/** Finds `part` wherever it is, as `label`. */
+const finds =
+  (part: string, label: string): Detector =>
+  (segments) =>
+    segments.flatMap((segment, index) => {
+      const start = segment.text.indexOf(part);
+      return start < 0 ? [] : [{ segment: index, start, end: start + part.length, label }];
+    });
+
 describe('the output gate', () => {
+  it('masks overlapping findings in an answer as one, so no part of either is left', async () => {
+    const { llm } = harness(
+      {
+        checks: [
+          out({ id: 'head', detect: finds('jane@acm', 'head'), action: 'redact' }),
+          out({ id: 'tail', detect: finds('acme.com', 'tail'), action: 'redact' }),
+        ],
+      },
+      {},
+      { primary: () => 'write to jane@acme.com!' },
+    );
+
+    expect(await llm.call(call)).toBe('write to [HEAD]!');
+  });
+
   it('blocks a plain answer that holds what a block check forbids', async () => {
     const { llm, events } = harness(
       { checks: [out({ id: 'leak', detect: keywords(['hunter2']), action: 'block' })] },
@@ -191,6 +215,30 @@ describe('a check that is given the call', () => {
     const text = views[0]!.input.map((segment) => segment.text).join(' ');
     expect(text).not.toContain('jane@acme.com');
     expect(text).toMatch(/redacted\.invalid/);
+  });
+
+  it('shows a value shaped like a token as its token too', async () => {
+    const { detect, views } = viewing();
+    const note: Detector = (segments) =>
+      segments.flatMap((segment, index) => {
+        const start = segment.text.indexOf('[NOTE_abcd]');
+        return start < 0 ? [] : [{ segment: index, start, end: start + 11 }];
+      });
+    const { llm, primary } = harness(
+      { checks: [{ id: 'note', detect: note, action: 'redact' }, out({ id: 'g', detect })] },
+      {},
+      { primary: (params) => `echo ${lastUserText(params)}` },
+    );
+
+    const answer = await llm.call({ ...call, userContent: 'ref [NOTE_abcd]' });
+
+    const sent = lastUserText(primary.calls[0]!);
+    const token = /\[NOTE_[0-9a-f]{4}\]/.exec(sent)![0];
+    expect(sent).toBe(`ref ${token}`);
+    expect(answer).toBe('echo ref [NOTE_abcd]');
+    const text = views[0]!.input.map((segment) => segment.text).join(' ');
+    expect(text).not.toContain('[NOTE_abcd]');
+    expect(text).toContain(token);
   });
 
   it('is asked again for the same answer in the next call, since it is never memoized', async () => {

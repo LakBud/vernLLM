@@ -15,11 +15,15 @@ describe('restoreOnly', () => {
       tokens,
       undefined,
     );
-    expect(out).toEqual({ type: 'content', content: { to: 'jane@acme.com' }, thinking });
+    expect(out).toEqual({
+      value: { type: 'content', content: { to: 'jane@acme.com' }, thinking },
+      restored: 1,
+      unrestored: 0,
+    });
   });
 
   it('returns the same value when there is nothing to restore', () => {
     const value = { type: 'content', content: 'plain' };
-    expect(restoreOnly(value, tokens, undefined)).toBe(value);
+    expect(restoreOnly(value, tokens, undefined).value).toBe(value);
   });
 });

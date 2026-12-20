@@ -80,16 +80,23 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
 
   const extracted = outputSegments(value);
   const original = extracted.segments.map((segment) => segment.text);
-  const tokenized = original.map((text) => tokenizeKnown(unmark(text, input.marker), tokens));
+  const json = input.json === true;
+  // As JSON, an echo is written with escapes, and must become its token too.
+  const tokenized = original.map((text) =>
+    tokenizeKnown(unmark(text, input.marker), tokens, { json }),
+  );
   const segments: Segment[] = tokenized.map((text) => ({ text, source: 'output' }));
 
   const ranges = tokenized.map((text) => tokenRanges(text, tokens));
+  // A finding on a token is what the user sent, echoed back, so it is not this answer's.
+  const overlapsToken = (segment: number, { start, end }: Span): boolean =>
+    start !== undefined &&
+    end !== undefined &&
+    ranges[segment]!.some(([from, to]) => start < to && end > from);
   const skip = (segment: number, span: Span, check: CompiledCheck): boolean =>
     // Text that must go back verbatim cannot be masked, so a redaction there has nothing to do.
     (check.action === 'redact' && extracted.fixed[segment] === true) ||
-    (span.start !== undefined &&
-      span.end !== undefined &&
-      (ranges[segment] ?? []).some(([start, end]) => span.start! < end && span.end! > start));
+    overlapsToken(segment, span);
 
   const scanned = await scan(compiled, segments, input.cache, { ...input.deps, skip });
   const { unscanned: _unscanned, ...phase } = scanned.report;
