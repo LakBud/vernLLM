@@ -281,6 +281,20 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
         ],
         toolCalls: [weather, time],
       },
+      {
+        shape: 'calls without an index interleaved, told apart by their ids',
+        chunks: [
+          toolChunk(call('call_a', 'get_weather', '{"city":')),
+          toolChunk(call('call_b', 'get_time', '{"tz":"UTC"}')),
+          toolChunk(call('call_a', undefined, '"Oslo"}')),
+        ],
+        deltas: [
+          [0, 'call_a'],
+          [1, 'call_b'],
+          [0, 'call_a'],
+        ],
+        toolCalls: [weather, time],
+      },
     ])('keeps parallel calls apart with $shape', async ({ chunks, deltas, toolCalls }) => {
       const streamed = await streamToolCalls(chunks);
 
@@ -350,6 +364,18 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
           [0, 'get_weather#0'],
         ],
         id: 'get_weather#0',
+      },
+      {
+        shape: 'a first delta without an index, then index 0 with the same id',
+        chunks: [
+          toolChunk(call('call_a', 'get_weather', '{"city":')),
+          toolChunk(call('call_a', undefined, '"Oslo"}', 0)),
+        ],
+        deltas: [
+          [0, 'call_a'],
+          [0, 'call_a'],
+        ],
+        id: 'call_a',
       },
     ])('keeps one call together across $shape', async ({ chunks, deltas, id }) => {
       const streamed = await streamToolCalls(chunks);

@@ -8,28 +8,35 @@ type StreamToolCall = NonNullable<
   NonNullable<NonNullable<OpenAIStreamChunk['choices']>[number]['delta']>['tool_calls']
 >[number];
 
-/** The tool calls seen so far in one stream, keyed by the index sent onward. */
+/** One streamed tool call, with what its deltas have carried so far. */
+interface StreamCall {
+  /** The index sent onward for this call. */
+  index: number;
+  id?: string;
+  name?: string;
+}
+
+/** The tool calls seen so far in one stream. */
 export interface ToolCallIndexState {
-  /** What each call's deltas have carried so far. */
-  calls: Map<number, { id?: string; name?: string }>;
+  /** Each call, keyed by the index sent onward. */
+  calls: Map<number, StreamCall>;
   /** The index sent onward for each `index` the provider sent. */
   provided: Map<number, number>;
-  /** The index of the call the last delta went to. */
-  open?: number;
+  /** The index of the call each provider id belongs to. */
+  ids: Map<string, number>;
+  /** The call the last delta went to. */
+  open?: StreamCall;
   /** The lowest index no call has used yet. */
   next: number;
 }
 
 export function createToolCallIndexState(): ToolCallIndexState {
-  return { calls: new Map(), provided: new Map(), next: 0 };
+  return { calls: new Map(), provided: new Map(), ids: new Map(), next: 0 };
 }
 
 /**
- * The provider's `index` when it sends one, moved to a free index if a call
- * without one already took it. Without an index, a new `id`, or a `name` when
- * the open call already has one, starts the next call, and anything else, such
- * as an argument fragment or a call's late id or name, continues the open call.
- * Without this, every call missing an index would share one accumulator entry.
+ * The index a delta belongs to, recording what it carried. Without this, every
+ * call missing an index would share one accumulator entry.
  */
 function resolveToolCallIndex(
   toolCall: StreamToolCall,
@@ -37,32 +44,73 @@ function resolveToolCallIndex(
   name: string | undefined,
   state: ToolCallIndexState,
 ): number {
-  const open = state.open === undefined ? undefined : state.calls.get(state.open)!;
-  let index: number;
-  if (typeof toolCall.index === 'number') {
-    index =
-      state.provided.get(toolCall.index) ??
-      (state.calls.has(toolCall.index) ? state.next : toolCall.index);
-    state.provided.set(toolCall.index, index);
-  } else if (
-    open === undefined ||
-    // A delta that repeats the open call's own id belongs to that call.
-    ((id === undefined || id !== open.id) &&
-      ((id !== undefined && open.id !== undefined) ||
-        (name !== undefined && open.name !== undefined)))
-  ) {
-    index = state.next;
-  } else {
-    index = state.open!;
-  }
+  const index = chooseIndex(toolCall.index, id, name, state);
+  recordDelta(index, id, name, state);
+  return index;
+}
 
-  const call = state.calls.get(index) ?? {};
+/**
+ * A delta whose id an earlier call has belongs to that call, since a provider
+ * id names one call. Otherwise the provider's `index` decides when it sends
+ * one, and the open call when it does not.
+ */
+function chooseIndex(
+  provided: number | undefined,
+  id: string | undefined,
+  name: string | undefined,
+  state: ToolCallIndexState,
+): number {
+  const known = id === undefined ? undefined : state.ids.get(id);
+  if (typeof provided === 'number') return indexForProvided(provided, known, state);
+  if (known !== undefined) return known;
+  const open = state.open;
+  return open === undefined || startsAnotherCall(open, id, name) ? state.next : open.index;
+}
+
+/**
+ * The provider's `index`, moved to a free index if a call without one already
+ * took it, and kept so its later deltas go to the same call.
+ */
+function indexForProvided(
+  provided: number,
+  known: number | undefined,
+  state: ToolCallIndexState,
+): number {
+  const index =
+    state.provided.get(provided) ?? known ?? (state.calls.has(provided) ? state.next : provided);
+  state.provided.set(provided, index);
+  return index;
+}
+
+/**
+ * Without an index, a second id or a second name means another call. Anything
+ * else, such as an argument fragment or a call's late id or name, continues the
+ * open call.
+ */
+function startsAnotherCall(
+  open: StreamCall,
+  id: string | undefined,
+  name: string | undefined,
+): boolean {
+  return (
+    (id !== undefined && open.id !== undefined) || (name !== undefined && open.name !== undefined)
+  );
+}
+
+/** Merges what a delta carried into its call, and makes that call the open one. */
+function recordDelta(
+  index: number,
+  id: string | undefined,
+  name: string | undefined,
+  state: ToolCallIndexState,
+): void {
+  const call = state.calls.get(index) ?? { index };
   call.id ??= id;
   call.name ??= name;
   state.calls.set(index, call);
-  state.open = index;
+  if (id !== undefined && !state.ids.has(id)) state.ids.set(id, index);
+  state.open = call;
   state.next = Math.max(state.next, index + 1);
-  return index;
 }
 
 /**
@@ -72,12 +120,11 @@ function resolveToolCallIndex(
  * the response must be known to keep the fallback unique.
  */
 export function* finishToolCallIds(state: ToolCallIndexState): Generator<WireStreamChunk> {
-  const indexes = [...state.calls.keys()].sort((a, b) => a - b);
-  const calls = indexes.map((index) => state.calls.get(index)!);
+  const calls = [...state.calls.values()].sort((a, b) => a.index - b.index);
   const ids = fillToolCallIds(calls);
-  for (const [position, index] of indexes.entries()) {
-    if (calls[position]!.id === undefined) {
-      yield { type: 'tool_call_delta', index, id: ids[position]! };
+  for (const [position, call] of calls.entries()) {
+    if (call.id === undefined) {
+      yield { type: 'tool_call_delta', index: call.index, id: ids[position]! };
     }
   }
 }

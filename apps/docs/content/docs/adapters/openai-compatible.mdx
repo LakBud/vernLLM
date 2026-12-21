@@ -181,7 +181,8 @@ const llm = new VernLLM({
 Some compatible endpoints, such as Gemini's, leave `index` out of streamed tool calls. The adapter
 then tells the calls apart itself: a new `id`, or a new `name` when no id is sent, starts the next
 call, so parallel calls stay separate and each `tool_call_delta` chunk carries its call's index. A
-call that arrives without an index after another call with one keeps its own index too.
+delta with an id an earlier call already has goes to that call, with or without an index. A call
+that arrives without an index after another call with one keeps its own index too.
 
 `fromOpenAICompatible`'s second argument also accepts `reasoningEffortTokens`, an override for the
 token counts `budgetTokens` buckets into when `reasoningEffort` isn't set directly. See the
