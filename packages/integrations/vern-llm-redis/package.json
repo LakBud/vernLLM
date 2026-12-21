@@ -1,6 +1,6 @@
 {
   "name": "vern-llm-redis",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Redis-backed circuit breaker, rate limiter, retry budget, cache, and usage budget adapters for LLM calls made through vern-llm or any SDK",
   "keywords": [
     "vern-llm",

@@ -1,6 +1,6 @@
 {
   "name": "vern-llm-usage",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Estimated cost, wasted spend and budgets for LLM calls made through vern-llm or any SDK",
   "keywords": [
     "vern-llm",
