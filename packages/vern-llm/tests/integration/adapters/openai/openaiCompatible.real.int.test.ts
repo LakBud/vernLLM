@@ -345,6 +345,82 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
     });
   });
 
+  it('fills empty tool call ids from a real response and sends the same ids back on the next turn', async () => {
+    const toolCall = (id: string, name: string, args: string) => ({
+      id,
+      type: 'function',
+      function: { name, arguments: args },
+    });
+    server = await startRealSdkServer([
+      {
+        body: {
+          id: 'chatcmpl-3',
+          object: 'chat.completion',
+          model: 'gemini-test',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  toolCall('call_a', 'get_weather', '{"city":"Oslo"}'),
+                  toolCall('', 'get_time', '{"tz":"UTC"}'),
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        },
+      },
+      { body: completionBody('Sunny, and it is noon.') },
+    ]);
+    const llm = makeLLM('gemini-test');
+    const tools = ['get_weather', 'get_time'].map((name) => ({
+      name,
+      description: name,
+      parameters: { type: 'object', properties: {} },
+    }));
+
+    const first = await llm.call({ userContent: 'Weather in Oslo, and the time?', tools });
+
+    expect(first).toEqual({
+      type: 'tool_calls',
+      toolCalls: [
+        { id: 'call_a', name: 'get_weather', arguments: { city: 'Oslo' } },
+        { id: 'get_time#1', name: 'get_time', arguments: { tz: 'UTC' } },
+      ],
+    });
+
+    await llm.call({
+      jsonMode: false,
+      tools,
+      history: [
+        { role: 'user', content: 'Weather in Oslo, and the time?' },
+        { role: 'assistant', toolCalls: first.type === 'tool_calls' ? first.toolCalls : [] },
+        {
+          role: 'tool',
+          toolResults: [
+            { toolCallId: 'call_a', content: 'sunny' },
+            { toolCallId: 'get_time#1', content: '12:00' },
+          ],
+        },
+      ],
+      userContent: 'Sum it up.',
+    });
+
+    const sent = at(server.requests, 1).body as { messages: Array<Record<string, unknown>> };
+    const assistant = sent.messages.find((m) => m.role === 'assistant') as {
+      tool_calls: Array<{ id: string }>;
+    };
+
+    expect(assistant.tool_calls.map((call) => call.id)).toEqual(['call_a', 'get_time#1']);
+    expect(sent.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id)).toEqual([
+      'call_a',
+      'get_time#1',
+    ]);
+  });
+
   it('surfaces a real OpenAI SDK error (429) through VernLLM retry handling', async () => {
     // OpenAI's own rate limit body. Its `code` must not be mistaken for an exhausted quota.
     server = await startRealSdkServer([
@@ -741,6 +817,63 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
       );
     },
   );
+
+  it('keeps parallel tool calls apart in a real OpenAI SSE stream that omits index', async () => {
+    const toolCall = (id: string, name: string, args: string) => ({
+      id,
+      type: 'function',
+      function: { name, arguments: args },
+    });
+    server = await startRealSdkServer([
+      {
+        raw: sseRaw([
+          {
+            data: {
+              id: '1',
+              object: 'chat.completion.chunk',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [
+                      toolCall('call_a', 'get_weather', '{"city":"Oslo"}'),
+                      toolCall('call_b', 'get_time', '{"tz":"UTC"}'),
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+            },
+          },
+          { data: '[DONE]' },
+        ]),
+      },
+    ]);
+
+    const llm = new VernLLM({
+      client: fromOpenAICompatible(new OpenAI({ apiKey: 'test-key', baseURL: `${server.url}/v1` })),
+      model: 'gemini-test',
+    });
+    const { chunks, finalResult } = await llm.call({
+      userContent: 'weather and time?',
+      tools: ['get_weather', 'get_time'].map((name) => ({
+        name,
+        description: name,
+        parameters: { type: 'object', properties: {} },
+      })),
+      stream: true,
+    });
+    await drain(chunks);
+
+    await expect(finalResult).resolves.toEqual({
+      type: 'tool_calls',
+      toolCalls: [
+        { id: 'call_a', name: 'get_weather', arguments: { city: 'Oslo' } },
+        { id: 'call_b', name: 'get_time', arguments: { tz: 'UTC' } },
+      ],
+    });
+  });
 
   it('reports streamed cache counts on TokenUsage, filling cached_tokens from DeepSeek', async () => {
     server = await startRealSdkServer([

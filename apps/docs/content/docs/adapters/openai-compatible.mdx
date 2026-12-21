@@ -98,6 +98,11 @@ adapter passes them through unchanged. OpenAI has no `is_error` field, so a fail
 sent with its content prefixed by `Error: ` instead. See [Tool Calling](/docs/core/tool-calling)
 for the full reference.
 
+Some compatible endpoints, such as Gemini's, send a tool call with an empty `id`. The adapter gives
+it one made of the tool's name and the call's position, such as `get_weather#0`, so parallel calls
+stay distinct. Send that id back as the tool result's `toolCallId` like any other. An id the
+provider sends is never changed.
+
 ## JSON mode
 
 OpenAI rejects `json_object` unless a message mentions "json". When none does, the adapter
@@ -170,6 +175,10 @@ const llm = new VernLLM({
   still working. Raise or disable `chunkIdleTimeoutMs` per call for those routes, see [Per-chunk
   idle timeout](/docs/core/streaming#per-chunk-idle-timeout).
 </Callout>
+
+Some compatible endpoints, such as Gemini's, leave `index` out of streamed tool calls. The adapter
+then tells the calls apart itself: a new `id`, or a new `name` when no id is sent, starts the next
+call, so parallel calls stay separate and each `tool_call_delta` chunk carries its call's index.
 
 `fromOpenAICompatible`'s second argument also accepts `reasoningEffortTokens`, an override for the
 token counts `budgetTokens` buckets into when `reasoningEffort` isn't set directly. See the
