@@ -122,7 +122,7 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
     });
   });
 
-  describe('tool calls streamed without an index, as Gemini sends them', () => {
+  describe('tool calls from compatible endpoints that leave out index or id, as Gemini can', () => {
     const tools = ['get_weather', 'get_time'].map((name) => ({
       name,
       description: `Gets the ${name.slice(4)}`,
@@ -134,6 +134,10 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
 
     function toolChunk(...toolCalls: unknown[]) {
       return { choices: [{ delta: { tool_calls: toolCalls } }] };
+    }
+
+    function call(id: string, name: string | undefined, args: string, index?: number) {
+      return { ...(index === undefined ? {} : { index }), id, function: { name, arguments: args } };
     }
 
     async function streamToolCalls(chunks: unknown[]) {
@@ -149,8 +153,9 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
       });
       const collected = await drain(live);
       return {
-        indexes: collected.flatMap((chunk) =>
-          chunk.type === 'tool_call_delta' ? [chunk.index] : [],
+        // What a live renderer sees: each delta's index, and an id only once it is final.
+        deltas: collected.flatMap((chunk) =>
+          chunk.type === 'tool_call_delta' ? [[chunk.index, chunk.id]] : [],
         ),
         result: await finalResult,
       };
@@ -160,33 +165,42 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
       {
         shape: 'each call whole in its own chunk, told apart by id',
         chunks: [
-          toolChunk({
-            id: 'call_a',
-            function: { name: 'get_weather', arguments: '{"city":"Oslo"}' },
-          }),
-          toolChunk({ id: 'call_b', function: { name: 'get_time', arguments: '{"tz":"UTC"}' } }),
+          toolChunk(call('call_a', 'get_weather', '{"city":"Oslo"}')),
+          toolChunk(call('call_b', 'get_time', '{"tz":"UTC"}')),
         ],
-        indexes: [0, 1],
+        deltas: [
+          [0, 'call_a'],
+          [1, 'call_b'],
+        ],
         toolCalls: [weather, time],
       },
       {
         shape: 'both calls in one chunk, told apart by name since the second id is empty',
         chunks: [
           toolChunk(
-            { id: 'call_a', function: { name: 'get_weather', arguments: '{"city":"Oslo"}' } },
-            { id: '', function: { name: 'get_time', arguments: '{"tz":"UTC"}' } },
+            call('call_a', 'get_weather', '{"city":"Oslo"}'),
+            call('', 'get_time', '{"tz":"UTC"}'),
           ),
         ],
-        indexes: [0, 1],
+        deltas: [
+          [0, 'call_a'],
+          [1, undefined],
+          [1, 'get_time#1'],
+        ],
         toolCalls: [weather, { ...time, id: 'get_time#1' }],
       },
       {
-        shape: 'each call whole with an empty id, given a fallback id by name and position',
+        shape: 'each call whole with an empty id, given its name and position once the stream ends',
         chunks: [
-          toolChunk({ id: '', function: { name: 'get_weather', arguments: '{"city":"Oslo"}' } }),
-          toolChunk({ id: '', function: { name: 'get_time', arguments: '{"tz":"UTC"}' } }),
+          toolChunk(call('', 'get_weather', '{"city":"Oslo"}')),
+          toolChunk(call('', 'get_time', '{"tz":"UTC"}')),
         ],
-        indexes: [0, 1],
+        deltas: [
+          [0, undefined],
+          [1, undefined],
+          [0, 'get_weather#0'],
+          [1, 'get_time#1'],
+        ],
         toolCalls: [
           { ...weather, id: 'get_weather#0' },
           { ...time, id: 'get_time#1' },
@@ -195,70 +209,152 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
       {
         shape: 'two calls to the same tool, both with an empty id',
         chunks: [
-          toolChunk({ id: '', function: { name: 'get_weather', arguments: '{"city":"Oslo"}' } }),
-          toolChunk({ id: '', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } }),
+          toolChunk(call('', 'get_weather', '{"city":"Oslo"}')),
+          toolChunk(call('', 'get_weather', '{"city":"Paris"}')),
         ],
-        indexes: [0, 1],
+        deltas: [
+          [0, undefined],
+          [1, undefined],
+          [0, 'get_weather#0'],
+          [1, 'get_weather#1'],
+        ],
         toolCalls: [
           { ...weather, id: 'get_weather#0' },
           { ...weather, id: 'get_weather#1', arguments: { city: 'Paris' } },
         ],
       },
       {
+        shape: 'an empty id whose fallback another call already uses as its id',
+        chunks: [
+          toolChunk(call('get_time#1', 'get_time', '{"tz":"UTC"}')),
+          toolChunk(call('', 'get_time', '{"tz":"CET"}')),
+        ],
+        deltas: [
+          [0, 'get_time#1'],
+          [1, undefined],
+          [1, 'get_time#1_2'],
+        ],
+        toolCalls: [
+          { ...time, id: 'get_time#1' },
+          { ...time, id: 'get_time#1_2', arguments: { tz: 'CET' } },
+        ],
+      },
+      {
         shape: 'an index only on the first delta of each call',
         chunks: [
-          toolChunk({
-            index: 0,
-            id: 'call_a',
-            function: { name: 'get_weather', arguments: '{"city":' },
-          }),
+          toolChunk(call('call_a', 'get_weather', '{"city":', 0)),
           toolChunk({ function: { arguments: '"Oslo"}' } }),
-          toolChunk({
-            index: 1,
-            id: 'call_b',
-            function: { name: 'get_time', arguments: '{"tz":' },
-          }),
+          toolChunk(call('call_b', 'get_time', '{"tz":', 1)),
           toolChunk({ function: { arguments: '"UTC"}' } }),
         ],
-        indexes: [0, 0, 1, 1],
+        deltas: [
+          [0, 'call_a'],
+          [0, undefined],
+          [1, 'call_b'],
+          [1, undefined],
+        ],
         toolCalls: [weather, time],
       },
-    ])('keeps parallel calls apart with $shape', async ({ chunks, indexes, toolCalls }) => {
+      {
+        shape: 'calls interleaved by index, returning to a call without its id',
+        chunks: [
+          toolChunk(call('call_a', 'get_weather', '{"city":', 0)),
+          toolChunk(call('call_b', 'get_time', '{"tz":"UTC"}', 1)),
+          toolChunk({ index: 0, function: { name: 'get_weather', arguments: '"Oslo"}' } }),
+        ],
+        deltas: [
+          [0, 'call_a'],
+          [1, 'call_b'],
+          [0, undefined],
+        ],
+        toolCalls: [weather, time],
+      },
+      {
+        shape: 'a call without an index, then one with an index the first already took',
+        chunks: [
+          toolChunk(call('call_a', 'get_weather', '{"city":"Oslo"}')),
+          toolChunk(call('call_b', 'get_time', '{"tz":"UTC"}', 0)),
+        ],
+        deltas: [
+          [0, 'call_a'],
+          [1, 'call_b'],
+        ],
+        toolCalls: [weather, time],
+      },
+    ])('keeps parallel calls apart with $shape', async ({ chunks, deltas, toolCalls }) => {
       const streamed = await streamToolCalls(chunks);
 
-      expect(streamed.indexes).toEqual(indexes);
+      expect(streamed.deltas).toEqual(deltas);
       expect(streamed.result).toEqual({ type: 'tool_calls', toolCalls });
     });
 
     it.each([
       {
         shape: 'fragments that carry no id or name',
-        id: 'call_a',
         chunks: [
-          toolChunk({ id: 'call_a', function: { name: 'get_weather', arguments: '{"city":' } }),
+          toolChunk(call('call_a', 'get_weather', '{"city":')),
           toolChunk({ function: { arguments: '"Oslo"}' } }),
         ],
+        deltas: [
+          [0, 'call_a'],
+          [0, undefined],
+        ],
+        id: 'call_a',
       },
       {
         shape: 'fragments that repeat the id and name',
-        id: 'call_a',
         chunks: [
-          toolChunk({ id: 'call_a', function: { name: 'get_weather', arguments: '{"city":' } }),
-          toolChunk({ id: 'call_a', function: { name: 'get_weather', arguments: '"Oslo"}' } }),
+          toolChunk(call('call_a', 'get_weather', '{"city":')),
+          toolChunk(call('call_a', 'get_weather', '"Oslo"}')),
         ],
+        deltas: [
+          [0, 'call_a'],
+          [0, 'call_a'],
+        ],
+        id: 'call_a',
       },
       {
         shape: 'indexed fragments that repeat an empty id and the name',
-        id: 'get_weather#0',
         chunks: [
-          toolChunk({ index: 0, id: '', function: { name: 'get_weather', arguments: '{"city":' } }),
-          toolChunk({ index: 0, id: '', function: { name: 'get_weather', arguments: '"Oslo"}' } }),
+          toolChunk(call('', 'get_weather', '{"city":', 0)),
+          toolChunk(call('', 'get_weather', '"Oslo"}', 0)),
         ],
+        deltas: [
+          [0, undefined],
+          [0, undefined],
+          [0, 'get_weather#0'],
+        ],
+        id: 'get_weather#0',
       },
-    ])('keeps one call together across $shape', async ({ chunks, id }) => {
+      {
+        shape: 'an indexed call whose id arrives on a later delta',
+        chunks: [
+          toolChunk({ index: 0, function: { name: 'get_weather', arguments: '{"city":' } }),
+          toolChunk({ index: 0, id: 'call_a', function: { arguments: '"Oslo"}' } }),
+        ],
+        deltas: [
+          [0, undefined],
+          [0, 'call_a'],
+        ],
+        id: 'call_a',
+      },
+      {
+        shape: 'a call whose name arrives after an empty id',
+        chunks: [
+          toolChunk(call('', undefined, '{"city":')),
+          toolChunk({ function: { name: 'get_weather', arguments: '"Oslo"}' } }),
+        ],
+        deltas: [
+          [0, undefined],
+          [0, undefined],
+          [0, 'get_weather#0'],
+        ],
+        id: 'get_weather#0',
+      },
+    ])('keeps one call together across $shape', async ({ chunks, deltas, id }) => {
       const streamed = await streamToolCalls(chunks);
 
-      expect(streamed.indexes).toEqual([0, 0]);
+      expect(streamed.deltas).toEqual(deltas);
       expect(streamed.result).toEqual({ type: 'tool_calls', toolCalls: [{ ...weather, id }] });
     });
   });

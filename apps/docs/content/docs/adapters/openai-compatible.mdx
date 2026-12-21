@@ -99,9 +99,11 @@ sent with its content prefixed by `Error: ` instead. See [Tool Calling](/docs/co
 for the full reference.
 
 Some compatible endpoints, such as Gemini's, send a tool call with an empty `id`. The adapter gives
-it one made of the tool's name and the call's position, such as `get_weather#0`, so parallel calls
-stay distinct. Send that id back as the tool result's `toolCallId` like any other. An id the
-provider sends is never changed.
+it one made of the tool's name and the call's position, such as `get_weather#0`, with a suffix such
+as `get_weather#0_2` if another call in the response already uses that id. Send it back as the tool
+result's `toolCallId` like any other. An id the provider sends is never changed. In a stream, a
+`tool_call_delta` chunk carries only an id the provider sent, and a call without one gets its id on
+a last chunk once the stream ends, since the provider can still send it until then.
 
 ## JSON mode
 
@@ -178,7 +180,8 @@ const llm = new VernLLM({
 
 Some compatible endpoints, such as Gemini's, leave `index` out of streamed tool calls. The adapter
 then tells the calls apart itself: a new `id`, or a new `name` when no id is sent, starts the next
-call, so parallel calls stay separate and each `tool_call_delta` chunk carries its call's index.
+call, so parallel calls stay separate and each `tool_call_delta` chunk carries its call's index. A
+call that arrives without an index after another call with one keeps its own index too.
 
 `fromOpenAICompatible`'s second argument also accepts `reasoningEffortTokens`, an override for the
 token counts `budgetTokens` buckets into when `reasoningEffort` isn't set directly. See the

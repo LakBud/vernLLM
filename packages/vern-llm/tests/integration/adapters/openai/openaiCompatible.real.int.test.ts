@@ -421,6 +421,53 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
     ]);
   });
 
+  it('never gives an empty tool call id a fallback the response already uses', async () => {
+    const toolCall = (id: string, tz: string) => ({
+      id,
+      type: 'function',
+      function: { name: 'get_time', arguments: JSON.stringify({ tz }) },
+    });
+    server = await startRealSdkServer([
+      {
+        body: {
+          id: 'chatcmpl-4',
+          object: 'chat.completion',
+          model: 'gemini-test',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [toolCall('get_time#1', 'UTC'), toolCall('', 'CET')],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        },
+      },
+    ]);
+
+    const result = await makeLLM('gemini-test').call({
+      userContent: 'The time in UTC and CET?',
+      tools: [
+        {
+          name: 'get_time',
+          description: 'get_time',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+    });
+
+    expect(result).toEqual({
+      type: 'tool_calls',
+      toolCalls: [
+        { id: 'get_time#1', name: 'get_time', arguments: { tz: 'UTC' } },
+        { id: 'get_time#1_2', name: 'get_time', arguments: { tz: 'CET' } },
+      ],
+    });
+  });
+
   it('surfaces a real OpenAI SDK error (429) through VernLLM retry handling', async () => {
     // OpenAI's own rate limit body. Its `code` must not be mistaken for an exhausted quota.
     server = await startRealSdkServer([

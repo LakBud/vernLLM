@@ -17,7 +17,7 @@ import {
   withNoReasoning,
 } from './reasoning.js';
 import { ensureJsonKeyword, toOpenAIMessages } from './request.js';
-import { createToolCallIndexState, toWireStreamChunks } from './stream.js';
+import { createToolCallIndexState, finishToolCallIds, toWireStreamChunks } from './stream.js';
 import { withToolCallIds } from './toolCallIds.js';
 import { normalizeUsage } from './usage.js';
 
@@ -154,6 +154,7 @@ export function fromOpenAICompatible(
           for await (const chunk of stream) {
             yield* toWireStreamChunks(chunk, toolCallIndexes);
           }
+          yield* finishToolCallIds(toolCallIndexes);
         },
       },
     },
