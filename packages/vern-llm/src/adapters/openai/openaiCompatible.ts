@@ -17,7 +17,8 @@ import {
   withNoReasoning,
 } from './reasoning.js';
 import { ensureJsonKeyword, toOpenAIMessages } from './request.js';
-import { toWireStreamChunks } from './stream.js';
+import { createToolCallIndexState, finishToolCallIds, toWireStreamChunks } from './stream.js';
+import { withToolCallIds } from './toolCallIds.js';
 import { normalizeUsage } from './usage.js';
 
 import type { Logger } from '../../logger.js';
@@ -121,7 +122,10 @@ export function fromOpenAICompatible(
 
           // Normalized before the hint is attached: the hint is a non enumerable symbol property,
           // which the copy would drop.
-          const result = data?.usage ? { ...data, usage: normalizeUsage(data.usage) } : data;
+          const withIds = withToolCallIds(data);
+          const result = withIds?.usage
+            ? { ...withIds, usage: normalizeUsage(withIds.usage) }
+            : withIds;
 
           if (headers && result && typeof result === 'object') {
             attachRateLimitHint(result, parseOpenAIRateLimitHeaders(headers));
@@ -146,9 +150,11 @@ export function fromOpenAICompatible(
             if (hint) yield hint;
           }
 
+          const toolCallIndexes = createToolCallIndexState();
           for await (const chunk of stream) {
-            yield* toWireStreamChunks(chunk);
+            yield* toWireStreamChunks(chunk, toolCallIndexes);
           }
+          yield* finishToolCallIds(toolCallIndexes);
         },
       },
     },

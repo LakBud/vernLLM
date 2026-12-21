@@ -31,7 +31,11 @@ export interface OpenAIStreamChunk {
       content?: string | null;
       refusal?: string | null;
       tool_calls?: Array<{
-        index: number;
+        /**
+         * Required by OpenAI's own types, but left out by some compatible
+         * endpoints, such as Gemini's. `toWireStreamChunks` fills it in.
+         */
+        index?: number;
         id?: string;
         function?: { name?: string; arguments?: string };
       }>;
