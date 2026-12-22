@@ -1,6 +1,6 @@
 import type { OutputReport } from '../../types/index.js';
 import type { CompiledChecks } from '../../types/resolvedConfig.js';
-import type { CallCache, ScanDeps, ScanResult } from '../scan/types.js';
+import type { CallCache, ScanDeps } from '../scan/types.js';
 import type { TokenMap } from '../tokens/tokens.js';
 import type { CallMeta, StreamChunk } from 'vern-llm';
 
@@ -22,7 +22,8 @@ export interface GateResult {
   value: unknown;
   report: OutputReport;
   /** Set when the answer must be refused instead of returned. */
-  blocked?: ScanResult['blocked'];
+  /** `check` is left out when no check asked, such as for a token that cannot be restored. */
+  blocked?: { check?: string | undefined; label?: string | undefined; failed: boolean };
   /** Values in the answer that an `output` check replaced for good. */
   masked: number;
   /** Time spent in the checks, in milliseconds. */

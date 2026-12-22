@@ -18,6 +18,18 @@ export interface Extracted<S extends InputSegment = Segment> {
   fixed: boolean[];
   /** Things no detector can read, such as images no check takes or values nested too deep. */
   unscanned: number;
+  /** Segments that are the name of a property: the last step of the path is the name itself. */
+  keys?: Set<number>;
+  /** Objects of an answer that hold what cannot be read, such as private fields or bytes. */
+  opaque?: number;
+  /** Segments that can be read but not rewritten, such as an error's message. */
+  readonly?: Set<number>;
+  /** The entries of each `Map` and `Set` as they were read, since paths lead to them by number. */
+  collections?: Map<Map<unknown, unknown> | Set<unknown>, readonly unknown[]>;
+  /** The wrappers whose `thinking` goes back as it is, even where it shares an object with text. */
+  verbatim?: Set<object>;
+  /** The answer leads back into itself, so it can be read but not rewritten. */
+  cyclic?: true;
 }
 
 /** A piece of one segment's text to replace. `end` is exclusive. */

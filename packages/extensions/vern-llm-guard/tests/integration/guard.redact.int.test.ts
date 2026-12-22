@@ -843,3 +843,36 @@ describe('redact outside a call', () => {
     expect(other.text).toBe('jane@acme.com');
   });
 });
+
+describe('a card number with digits after it', () => {
+  const card: Check = { id: 'card', detect: patterns(['card']), action: 'redact' };
+  const sent = async (text: string) =>
+    (await guardMiddleware({ version: '1', checks: [card] }).redact({ text })).text!.replace(
+      /\[CARD_[0-9a-f]{4}\]/g,
+      '#',
+    );
+
+  it.each([
+    ['4111 1111 1111 1111 12/27 123', '# 12/27 123'],
+    ['4111111111111111 123', '# 123'],
+    ['4111-1111-1111-1111 12-27', '# 12-27'],
+    ['378282246310005 4111 1111 1111 1111', '# #'],
+    ['4222222222222 12345', '# 12345'],
+  ])('is still found: %s', async (text, expected) => {
+    expect(await sent(text)).toBe(expected);
+  });
+
+  it.each([
+    // No digit group ends where the card would.
+    '41111111111111110000',
+    '411111111111111112',
+    // Twelve digits pass the checksum but are too few.
+    '4111 1111 1117 99',
+    '4111 1111 1111 1112 12/27',
+    // Passes the checksum, but only as a guess, and no card starts with a 1.
+    '12 1111 1111 1111 1117',
+    '1111 1111 1111 1117 12',
+  ])('is not made up from %s', async (text) => {
+    expect(await sent(text)).toBe(text);
+  });
+});

@@ -1,6 +1,6 @@
 import { isIPv4, isIPv6 } from 'node:net';
 
-import { ibanValid, luhnValid, phoneValid } from './validators.utils.js';
+import { cardNumber, ibanValid, phoneValid } from './validators.utils.js';
 
 /** The kinds `patterns` knows how to find. */
 export type PatternKind = 'email' | 'phone' | 'card' | 'iban' | 'ip' | 'secrets';
@@ -9,6 +9,11 @@ export interface Pattern {
   regex: RegExp;
   /** Cuts false positives: the match is kept only if this returns `true`. */
   valid?: (match: string) => boolean;
+  /**
+   * For numbers written in groups: the start of a match that is the value, if any. Such a pattern
+   * is also tried from each later group, with `later` set.
+   */
+  leading?: (match: string, later: boolean) => string | undefined;
 }
 
 /**
@@ -49,7 +54,7 @@ export const PATTERNS: Record<PatternKind, readonly Pattern[]> = {
       valid: ibanValid,
     },
   ],
-  card: [{ regex: /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g, valid: luhnValid }],
+  card: [{ regex: /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g, leading: cardNumber }],
   ip: [
     {
       regex: /(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d]|\.\d)/g,

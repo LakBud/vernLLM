@@ -1,6 +1,7 @@
 import { contentBlocked } from '../contentBlocked.utils.js';
 import { errorName } from '../errors.utils.js';
 import { scan } from '../scan/scan.js';
+import { declareJson, encodeAt } from '../segments/jsonView.utils.js';
 import { tokenRanges } from '../tokens/tokens.js';
 import { gateOutput } from './gate.js';
 import { restoreOnly } from './restoreOnly.utils.js';
@@ -8,13 +9,13 @@ import { emptyReport, unique } from './streamText.utils.js';
 import { TextWindow, type StreamCounts } from './streamWindow.js';
 import { mergeDelta, toolChunk, type OpenCall } from './toolCalls.utils.js';
 
-import type { AuditEffect, CheckError, OutputReport } from '../../types/index.js';
+import type { AuditEffect, CheckError, OutputReport, Segment } from '../../types/index.js';
 import type { ScanResult, Span } from '../scan/types.js';
 import type { SpanReplacement } from '../segments/types.js';
-import type { StreamGateInput } from './types.js';
+import type { GateResult, StreamGateInput } from './types.js';
 import type { StreamChunk } from 'vern-llm';
 
-type Blocked = ScanResult['blocked'];
+type Blocked = GateResult['blocked'];
 type ToolDelta = Extract<StreamChunk, { type: 'tool_call_delta' }>;
 type Inspected = { pieces: SpanReplacement[] } | { error: Error };
 
@@ -38,7 +39,11 @@ function redactionsOf(
     .filter(({ check }) => check.action === 'redact')
     .map(({ check, span }) => ({
       id: check.id,
-      piece: { start: span.start!, end: span.end!, text: mask(span.label ?? check.label) },
+      piece: {
+        start: span.start!,
+        end: span.end!,
+        text: encodeAt(span, mask(span.label ?? check.label)),
+      },
     }));
 }
 
@@ -165,14 +170,17 @@ class StreamGate {
       span.end !== undefined &&
       ranges.some(([start, end]) => span.start! < end && span.end! > start);
 
+    const segment: Segment = { text: buffer, source: 'output' };
+    if (this.input.json) declareJson(segment, this.window.context);
+
     let result: ScanResult;
     try {
-      result = await scan(
-        this.input.compiled,
-        [{ text: buffer, source: 'output' }],
-        this.input.cache,
-        { ...this.input.deps, skip, only, memoReadOnly: true },
-      );
+      result = await scan(this.input.compiled, [segment], this.input.cache, {
+        ...this.input.deps,
+        skip,
+        only,
+        memoReadOnly: true,
+      });
     } catch (error) {
       const refusal = this.guardFailed(error);
       return refusal === undefined ? { pieces: this.window.carry } : { error: refusal };

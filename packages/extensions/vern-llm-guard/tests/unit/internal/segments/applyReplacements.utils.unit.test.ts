@@ -80,7 +80,7 @@ describe('applyReplacements', () => {
     };
     const extracted = outputSegments(value);
     const result = applyReplacements(value, extracted, [
-      { segment: 0, start: 0, end: 13, text: 'x@redacted.invalid' },
+      { segment: 1, start: 0, end: 13, text: 'x@redacted.invalid' },
     ]);
     expect(result.toolCalls[0]).toEqual({
       id: 'c',
@@ -104,5 +104,27 @@ describe('applyReplacements', () => {
     expect(() => applyReplacements('short', outputSegments('short'), [replacement])).toThrow(
       RangeError,
     );
+  });
+});
+
+describe('applyReplacements in a value with other objects', () => {
+  it('leaves getters, sets with nothing to change and bytes as they are', () => {
+    const set = new Set(['kept']);
+    const bytes = Buffer.from('kept');
+    const root = Object.defineProperties(
+      { to: 'jane', set, bytes },
+      { hidden: { get: () => 'not read', enumerable: false } },
+    );
+    const extracted = outputSegments({ to: 'jane' });
+    const value = extracted.segments.findIndex((segment) => segment.text === 'jane');
+
+    const result = applyReplacements(root, extracted, [
+      { segment: value, start: 0, end: 4, text: 'x' },
+    ]);
+
+    expect(result).toMatchObject({ to: 'x' });
+    expect(result.set).toBe(set);
+    expect(result.bytes).toBe(bytes);
+    expect(Object.getOwnPropertyDescriptor(result, 'hidden')?.get).toBeDefined();
   });
 });

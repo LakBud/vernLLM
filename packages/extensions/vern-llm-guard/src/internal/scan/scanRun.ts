@@ -1,7 +1,8 @@
 import { errorName } from '../errors.utils.js';
 import { isImage } from '../segments/isImage.utils.js';
+import { jsonViewOf, type JsonView } from '../segments/jsonView.utils.js';
 import { isThenable } from '../thenable.utils.js';
-import { segmentKey, toSpans } from './spans.utils.js';
+import { segmentKey, toSource, toSpans } from './spans.utils.js';
 import { tally } from './tally.utils.js';
 import { budgetFor, withTimeout } from './timeout.utils.js';
 
@@ -34,6 +35,7 @@ interface Pending {
 export class ScanRun {
   private readonly started = performance.now();
   private readonly keys: (string | undefined)[] = [];
+  private readonly views = new Map<number, JsonView | undefined>();
 
   private readonly reports = new Map<string, CheckReport>();
   private readonly labelOf = new Map<string, string>();
@@ -155,8 +157,19 @@ export class ScanRun {
     this.detect(pending);
   }
 
+  private viewOf(index: number): JsonView | undefined {
+    if (!this.views.has(index)) this.views.set(index, jsonViewOf(this.segments[index]!));
+    return this.views.get(index);
+  }
+
+  /** What the detector reads: a JSON segment with its escapes decoded. */
   private batchOf(pending: Pending): InputSegment[] {
-    return pending.todo.map((position) => this.segments[pending.positions[position]!]!);
+    return pending.todo.map((position) => {
+      const index = pending.positions[position]!;
+      const segment = this.segments[index]!;
+      const view = this.viewOf(index);
+      return view === undefined ? segment : { text: view.text, source: segment.source as never };
+    });
   }
 
   /** Asks the detector, and settles the check now or when its promise does. */
@@ -244,7 +257,7 @@ export class ScanRun {
     const grouped = toSpans(found, texts);
 
     pending.todo.forEach((position, index) => {
-      const spans = grouped[index]!;
+      const spans = toSource(grouped[index]!, this.viewOf(pending.positions[position]!));
       pending.spans[position] = spans;
       // What a call dependent check finds is not a function of the text, so none of it is kept.
       if (pending.check.callView) return;

@@ -2,6 +2,7 @@ import { applyReplacements } from '../segments/applyReplacements.utils.js';
 import { outputSegments } from '../segments/outputSegments.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
 import { restoreTokens, tokenizeKnown, type TokenMap } from '../tokens/tokens.js';
+import { uniqueKeys } from './uniqueKeys.utils.js';
 
 import type { Replacement } from '../segments/types.js';
 
@@ -25,7 +26,7 @@ export function restoreOnly(
     const replacements: Replacement[] = [];
 
     extracted.segments.forEach((segment, index) => {
-      if (extracted.fixed[index]) return;
+      if (extracted.fixed[index] || extracted.readonly?.has(index)) return;
       const tokenized = tokenizeKnown(unmark(segment.text, marker), tokens, { json });
       const { text, restored, unrestored } = restoreTokens(tokenized, tokens, { json });
       counts.restored += restored;
@@ -34,8 +35,11 @@ export function restoreOnly(
         replacements.push({ segment: index, start: 0, end: segment.text.length, text });
       }
     });
-    const restored =
+    // What leads back into itself can't be rewritten.
+    if (extracted.cyclic && replacements.length > 0) return { value, restored: 0, unrestored: 0 };
+    let restored =
       replacements.length === 0 ? value : applyReplacements(value, extracted, replacements);
+    if (typeof value === 'string') restored = uniqueKeys(value, restored as string);
     return { value: restored, ...counts };
   } catch {
     return { value, restored: 0, unrestored: 0 };

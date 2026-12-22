@@ -1,3 +1,4 @@
+import { decodeAt, encodeAt } from '../segments/jsonView.utils.js';
 import { tokenFor, type TokenMap } from './tokens.js';
 
 import type { Segment } from '../../types/index.js';
@@ -8,6 +9,8 @@ import type { InputSegment, Replacement } from '../segments/types.js';
 /** One span to replace: a finding, or overlapping findings merged into one. */
 interface Piece {
   segment: number;
+  depth: number | undefined;
+  bare: true | undefined;
   start: number;
   end: number;
   label: string;
@@ -22,6 +25,8 @@ function pieceOf({ check, segment, span }: ScanFinding): Piece {
     segment,
     start: span.start!,
     end: span.end!,
+    depth: span.depth,
+    bare: span.bare,
     label,
     masked: check.restore ? undefined : label,
   };
@@ -70,18 +75,14 @@ export function redactionsOf(
   const parts = found.map(withMask);
   const pieces = merged(found).map(withMask);
 
-  const record = ({ piece, mask: masked }: ReturnType<typeof withMask>) =>
-    tokenFor(
-      tokens,
-      key,
-      piece.label,
-      (segments[piece.segment] as Segment).text.slice(piece.start, piece.end),
-      masked,
-    );
+  const record = ({ piece, mask: masked }: ReturnType<typeof withMask>) => {
+    const written = (segments[piece.segment] as Segment).text.slice(piece.start, piece.end);
+    return tokenFor(tokens, key, piece.label, decodeAt(piece, written), masked, written);
+  };
   // Each finding on its own too, so an echo of only its value is still known.
   for (const part of parts) record(part);
   return pieces.map((planned) => {
     const { segment, start, end } = planned.piece;
-    return { segment, start, end, text: record(planned) };
+    return { segment, start, end, text: encodeAt(planned.piece, record(planned)) };
   });
 }

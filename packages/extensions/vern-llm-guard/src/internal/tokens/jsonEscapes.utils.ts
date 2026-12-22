@@ -7,7 +7,7 @@ export function jsonSpelling(value: string): string {
 const LOW_HALF = /^\\(u([dD]([c-fC-F]([0-9a-fA-F]([0-9a-fA-F])?)?)?)?)?$/;
 
 /** The length of the escape at `at` in JSON text, or `undefined` while it is not finished. */
-function escapeLength(text: string, at: number): number | undefined {
+export function escapeLength(text: string, at: number): number | undefined {
   if (at + 1 >= text.length) return undefined;
   if (text[at + 1] !== 'u') return 2;
   const hex = text.slice(at + 2, at + 6);
@@ -66,6 +66,23 @@ export function matchStarts(text: string): Uint8Array {
     at += text[at] === '\\' ? (escapeLength(text, at) ?? text.length - at) : 1;
   }
   return starts;
+}
+
+/**
+ * Where the JSON string that is open at `from` ends: its closing quote, or the end of `text`. A
+ * regular expression for this overflows the stack on a few million escapes.
+ */
+export function quoteEnd(text: string, from: number): number {
+  let quote = text.indexOf('"', from);
+  while (quote !== -1) {
+    // A quote after an odd number of backslashes is escaped. Only what is before it is read, since
+    // looking for the next backslash could read the rest of the document for every string.
+    let first = quote;
+    while (first > from && text[first - 1] === '\\') first--;
+    if ((quote - first) % 2 === 0) return quote;
+    quote = text.indexOf('"', quote + 1);
+  }
+  return text.length;
 }
 
 /** `at` in JSON text, moved back to where an escape starts if it falls inside one. */

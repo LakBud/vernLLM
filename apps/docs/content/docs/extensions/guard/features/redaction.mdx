@@ -71,9 +71,43 @@ Tokens become the caller's values again, unless `restore` is `false`.
 </Step>
 </Steps>
 
+Text that is JSON, such as tool call arguments and most tool results, is read with its escapes
+decoded, at any depth of JSON held in a string, so a value after `\n` is still found. A detector sees
+the decoded text, and only what it found is rewritten. A redaction of a number is written as a
+string, and one that runs across JSON syntax blocks the call. Other text is read as it is written,
+and so is JSON with text around it, such as one object per line.
+
 Tool call arguments are checked and restored too. Reasoning blocks are scanned, so a `block` check
-sees them, but they are never rewritten. In JSON mode every string the model wrote is read, and a
-mask that lands on a bare number is written as a string so the document stays valid.
+sees them, but they are never rewritten. In JSON mode every string and property name the model
+wrote is read, and a mask that lands on a bare number is written as a string so the document stays
+valid. Two names of one object that become the same get a number, such as `[EMAIL] (2)`, so neither
+entry is lost. A name that did not change keeps its own. This holds for any answer that is one JSON
+document, with or without `jsonMode`, and for JSON held in its strings. Text of a streamed JSON answer that was already sent can't be renamed that way, so
+only the value from `finalResult` is sure to keep both.
+
+### Objects from a schema
+
+A `schema` may return class instances, `Map`s and `Set`s. Their own properties and entries are
+checked and restored in a copy of the same class, so your object is not changed.
+
+- **The result is not validated again.** The guard runs after the `schema`, so a masked value or
+  property name may no longer fit it: a required property named `jane@acme.com` comes back as
+  `[EMAIL]`. Where the shape must hold, use `block`, or validate the result again.
+- A `Map` or `Set` whose entries change while a check is still running is refused with
+  `content_blocked` by a check that blocks or redacts and fails closed, or when it would have to be
+  rewritten.
+- What only a private field or a getter on the prototype holds is not seen.
+- **The copy has no private fields.** An object that has to be rewritten and uses them loses them,
+  and its methods that read them throw. Return plain data from the `schema` for such a class.
+- A `URL` is checked as its `href`, and an `Error` as its name, message, stack and properties. They
+  are never rewritten, and neither is an answer that refers back to itself. A redaction or restore
+  that would have to rewrite one refuses the answer with `content_blocked`.
+- Some values can't be read at all: bytes such as a `Buffer`, a `RegExp`, a boxed string, number or
+  boolean, a `Promise`, a `WeakMap`, a `WeakSet`, a `Date` with properties of its own, a getter of
+  the object's own, text under a symbol, and an object with no property of its own whose class has
+  methods or getters. An output check that blocks or redacts then refuses the answer, unless it
+  fails open or is in audit. With no such check the answer is returned, and a token inside such a
+  value is not restored.
 
 <Callout type="warn">
   A token the model changed or invented stands for no value of this call. It is counted as
