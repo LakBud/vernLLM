@@ -16,6 +16,8 @@ export interface StreamAccumulation {
   /** Folds one wire chunk in. Returns the push's space promise when a chunk reached the caller. */
   apply: (chunk: WireStreamChunk) => Promise<void> | undefined;
   readonly usage: TokenUsage | undefined;
+  /** Whether the provider said why it stopped, so the answer is whole. */
+  readonly finished: boolean;
   /** What `finalize` receives once the stream ends. */
   result: () => {
     text: string;
@@ -74,6 +76,9 @@ export function createStreamAccumulation(
     },
     get usage() {
       return usage;
+    },
+    get finished() {
+      return finish !== undefined;
     },
     result: () => ({
       text,

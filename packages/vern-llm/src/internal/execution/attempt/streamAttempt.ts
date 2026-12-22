@@ -1,6 +1,7 @@
 import { LLMError } from '../../../types/errors.js';
+import { raceAbort } from '../../cache/utils/sharedAbort.utils.js';
 import { finalizeResponse } from '../responseFinalizer.js';
-import { buildStreamResult } from '../streamAccumulator.js';
+import { buildStreamResult, closeIterator } from '../streamAccumulator.js';
 import { normalizeError } from '../utils/errors.utils.js';
 import { refusalError } from '../utils/response/responseShape.utils.js';
 import { toTokenUsage } from '../utils/response/usage.utils.js';
@@ -110,6 +111,7 @@ export async function executeStreamCall<T>(
         first,
         chunkIdleTimeoutMs,
         streamController,
+        params.signal,
         env.limiter,
         env.logger,
         (wireUsage, error) => {
@@ -248,6 +250,7 @@ async function readUntilContent(
   first: IteratorResult<WireStreamChunk>,
   chunkIdleTimeoutMs: number | undefined,
   streamController: AbortController,
+  signal: AbortSignal | undefined,
   limiter: RateLimiterAdapter | undefined,
   logger: Logger,
   onFailedUsage: (usage: WireUsageChunk, error: unknown) => void,
@@ -269,7 +272,7 @@ async function readUntilContent(
       }
 
       current = await withChunkIdleTimeout(
-        () => iterator.next(),
+        () => raceAbort(iterator.next(), signal),
         chunkIdleTimeoutMs,
         () => streamController.abort(),
         logger,
@@ -279,13 +282,7 @@ async function readUntilContent(
     // Read to the end first so the usage chunk after a refusal is reported. Content wins.
     if (current.done && refused) throw refusalError();
   } catch (error) {
-    // Not awaited: after an idle timeout the generator can still be stuck in
-    // its own await, and `return()` would wait for it. The abort is what
-    // tears the transport down.
-    streamController.abort();
-    void Promise.resolve()
-      .then(() => iterator.return?.())
-      .catch(() => {});
+    closeIterator(iterator, streamController);
 
     const lastUsage = [...held].reverse().find((chunk) => chunk.type === 'usage');
     if (lastUsage?.type === 'usage') onFailedUsage(lastUsage.usage, error);
