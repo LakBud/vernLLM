@@ -19,9 +19,10 @@ const cache = redisCache(client);
 
 ## Options
 
-| Option      | Default           | Notes                                                               |
-| ----------- | ----------------- | ------------------------------------------------------------------- |
-| `keyPrefix` | `'vernllm:cache'` | Prefix for every Redis key this adapter writes. A non-empty string. |
+| Option      | Default           | Notes                                                                  |
+| ----------- | ----------------- | ---------------------------------------------------------------------- |
+| `keyPrefix` | `'vernllm:cache'` | Prefix for every Redis key this adapter writes. A non-empty string.    |
+| `logger`    | the console       | Where a [skipped value](#what-gets-stored) is reported, or `'silent'`. |
 
 ```ts title="redis-cache-per-call-ttl.ts"
 const result = await llm.cachedCall({
@@ -43,6 +44,24 @@ breaks the call it was meant to speed up.
   failed write or delete is logged and swallowed. This is universal `cachedCall` behavior, not
   something specific to this adapter.
 </Callout>
+
+## What gets stored
+
+Redis holds JSON, so `redisCache` only stores a value JSON can restore as it is: plain objects,
+arrays, strings, booleans, `null` and finite numbers. Anything else anywhere inside a value, such as
+a `Date`, `Set`, `Map`, `BigInt`, class instance, `toJSON` method, `NaN`, `Infinity`, `-0`, symbol
+key, sparse array or cycle, means the value is not stored and any older entry under the key is
+deleted. The call still returns its answer, and the next one asks the provider again. Each
+`redisCache` logs the first value it skips, naming the key and the field.
+
+An object field set to `undefined` is the one exception. Schema output often has them, so the value
+is stored and the hit leaves the field out. Reading it still gives `undefined`, but `'field' in value`
+turns `false`.
+
+This usually comes from a schema transform. Keep the cached value plain and convert after reading it,
+or use `InMemoryCacheAdapter`, which keeps a `Date`, `Set` or `Map`. In a
+[`TieredCacheAdapter`](/docs/core/caching#tieredcacheadapter) with an in memory L1, such a value is
+still served by the process that made it, and never reaches Redis.
 
 ## TTL edge cases
 

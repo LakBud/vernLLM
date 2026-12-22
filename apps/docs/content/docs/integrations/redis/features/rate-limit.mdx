@@ -148,6 +148,13 @@ A Redis failure inside `acquire` fails that attempt with `network` and `connecti
 retries it like any other network error, and never counts it toward the circuit breaker, since no
 provider request was made. There is no fail open path for rate limiting.
 
+A Redis that stops answering does not hold a call. The signal, including the one behind
+`deadlineMs`, ends the wait at once. `maxQueueMs` ends it too, but a reply that is only slow is not a
+stall: each command still gets 1 second to answer, counted from when `maxQueueMs` runs out or from
+when the command was sent, whichever is later. Anything Redis grants to a call that already gave up
+is handed back. With `maxQueueMs: 0` and no signal, the call waits for as long as your Redis client
+does.
+
 Work after a call has succeeded is different: a failed release, token refund, lease renewal or AIMD
 resize is logged and swallowed, so an outage cannot crash the process for a call that finished. If
 Redis fails between two bucket takes, the buckets already taken are given back first.

@@ -104,6 +104,7 @@ const subscriber = fromNodeRedisSubscriber(rawSubscriber);
 
 ### Details worth knowing
 
+- `redisCache` skips a value JSON can't restore as it is, such as a `Date` or a `Map`, so a hit matches the miss. See [what gets stored](https://vernllm.dev/docs/integrations/redis/features/cache#what-gets-stored).
 - A custom `TrippingPolicy` or a function `cooldownBackoff` cannot run inside Redis, so they throw at construction instead of silently behaving differently.
 - A crashed holder's concurrency slot comes back after `concurrencyLeaseMs`.
 - A process joining a retry window already at its ratio starts from an empty copy. `await budget.readState()` at startup loads the live window.

@@ -1,6 +1,7 @@
 import { LLMError, type RateLimitAcquireResult } from 'vern-llm';
 
 import { toRedisError } from '../shared/errors/redisError.utils.js';
+import { createGiveUp, queueTimeout, STALL_ALLOWANCE_MS, type GiveUp } from './giveUp.utils.js';
 import { sleepOrAbort, waitForWakeOrPoll } from './sleep.utils.js';
 
 import type { Bucket } from './buckets.utils.js';
@@ -8,12 +9,6 @@ import type { WaiterRegistry } from './waiterRegistry.utils.js';
 
 /** Cap on one sleep, so a slow rate still reacts to an AIMD grow. */
 const MAX_WAKE_DELAY_MS = 5_000;
-
-function queueTimeout(): LLMError {
-  return new LLMError('Rate limit queue timed out before capacity was available', 'rate_limited', {
-    code: 'rate_limit_queue_timeout',
-  });
-}
 
 export type TakeAttempt = { ok: true } | { ok: false; bucket: Bucket; waitMs: number };
 
@@ -36,7 +31,7 @@ export interface AcquirerDeps {
     op: 'peek' | 'enter' | 'check' | 'leave',
     id: string,
   ): Promise<{ isHead: boolean; depth: number; full: boolean }>;
-  tryTakeAll(estimatedTokens: number, leaseId: string): Promise<TakeAttempt>;
+  tryTakeAll(estimatedTokens: number, leaseId: string, giveUp: GiveUp): Promise<TakeAttempt>;
   startHeartbeat(bucket: Bucket, leaseId: string): () => void;
   makeRelease(
     estimatedTokens: number,
@@ -69,14 +64,6 @@ export function createAcquirer(
       );
     }
 
-    // A release published before subscribing is lost. Wait, bounded by the poll.
-    if (!subscribed && deps.subscriptionReady) {
-      await Promise.race([
-        deps.subscriptionReady,
-        sleepOrAbort(Math.min(pollIntervalMs, maxSleepMs), signal),
-      ]);
-    }
-
     // tokensPerMinute never grows, so an estimate above it can never fit.
     if (
       deps.tokensPerMinute !== undefined &&
@@ -90,6 +77,15 @@ export function createAcquirer(
       );
     }
 
+    // A release published before subscribing is lost. Wait, bounded by the poll.
+    if (!subscribed && deps.subscriptionReady) {
+      const limit = maxQueueMs > 0 ? maxQueueMs + STALL_ALLOWANCE_MS : Infinity;
+      await Promise.race([
+        deps.subscriptionReady,
+        sleepOrAbort(Math.min(pollIntervalMs, maxSleepMs, limit), signal),
+      ]);
+    }
+
     const startedAt = Date.now();
     const leaseId = globalThis.crypto.randomUUID();
     const call = {
@@ -97,9 +93,31 @@ export function createAcquirer(
       inLine: false,
     };
 
+    // No Redis reply is waited for past the caller's signal, or long past `maxQueueMs`.
+    const deadline = maxQueueMs > 0 ? startedAt + maxQueueMs : undefined;
+    const giveUp = createGiveUp(deadline, signal);
+    const queueOp = (op: 'peek' | 'check') =>
+      giveUp.within(giveUp.timed(deps.queueOp(op, leaseId)));
+
+    /** Gives up the place in line. Best effort: a lapsed lease clears it anyway if this fails. */
+    async function leaveLine(): Promise<void> {
+      await deps
+        .queueOp('leave', leaseId)
+        .catch((error: unknown) => deps.reportRejection('queue leave', error));
+    }
+
     /** Joins the shared line, which also counts toward `maxQueueSize`. */
     async function enterLine(): Promise<void> {
-      if ((await deps.queueOp('enter', leaseId)).full) {
+      const entering = giveUp.timed(deps.queueOp('enter', leaseId));
+
+      // A place granted after this call gave up would hold up the line until it lapses. A reply
+      // that failed may still have been granted.
+      const leaveIfGivenUp = () => {
+        if (giveUp.signal.aborted) void leaveLine();
+      };
+      void entering.then(leaveIfGivenUp, leaveIfGivenUp);
+
+      if ((await giveUp.within(entering)).full) {
         throw new LLMError('Rate limit queue is full', 'rate_limited', {
           code: 'rate_limit_queue_full',
         });
@@ -109,25 +127,23 @@ export function createAcquirer(
 
     try {
       while (true) {
-        if (signal?.aborted) {
-          throw new LLMError('Rate limit wait aborted', 'aborted');
-        }
+        giveUp.signal.throwIfAborted();
 
         if (fairQueue) {
           if (!call.inLine) {
             // Join behind anyone already waiting.
-            if ((await deps.queueOp('peek', leaseId)).depth > 0) await enterLine();
+            if ((await queueOp('peek')).depth > 0) await enterLine();
           }
 
           if (call.inLine) {
-            const { isHead } = await deps.queueOp('check', leaseId);
+            const { isHead } = await queueOp('check');
 
             if (!isHead) {
               const wait = Math.min(pollIntervalMs, maxSleepMs);
               if (deps.hasSubscriber) {
-                await waitForWakeOrPoll(deps.waiterRegistry, queueKey, wait, signal);
+                await waitForWakeOrPoll(deps.waiterRegistry, queueKey, wait, giveUp.signal);
               } else {
-                await sleepOrAbort(wait, signal);
+                await sleepOrAbort(wait, giveUp.signal);
               }
 
               if (maxQueueMs > 0 && Date.now() - startedAt >= maxQueueMs) {
@@ -138,10 +154,10 @@ export function createAcquirer(
           }
         } else if (call.inLine) {
           // In line only to be counted: keep the place from lapsing.
-          await deps.queueOp('check', leaseId);
+          await queueOp('check');
         }
 
-        const attempt = await deps.tryTakeAll(estimatedTokens, leaseId);
+        const attempt = await giveUp.within(deps.tryTakeAll(estimatedTokens, leaseId, giveUp));
         if (attempt.ok) {
           const concurrency = buckets.find((b) => b.reason === 'concurrency');
           const stopHeartbeat = concurrency ? deps.startHeartbeat(concurrency, leaseId) : undefined;
@@ -178,31 +194,29 @@ export function createAcquirer(
             maxSleepMs,
             Math.max(1, remainingBudget),
           );
-          await sleepOrAbort(delay, signal);
+          await sleepOrAbort(delay, giveUp.signal);
         } else if (deps.hasSubscriber) {
           // Concurrency only frees on a release: wake on it, or the poll.
           await waitForWakeOrPoll(
             deps.waiterRegistry,
             attempt.bucket.key,
             Math.min(pollIntervalMs, maxSleepMs),
-            signal,
+            giveUp.signal,
           );
         } else {
           await sleepOrAbort(
             Math.min(pollIntervalMs, maxSleepMs, Math.max(1, remainingBudget)),
-            signal,
+            giveUp.signal,
           );
         }
       }
     } catch (error) {
-      throw toRedisError('acquire', error);
+      // Once the caller gave up, that is the answer, whatever the cut short wait threw.
+      throw giveUp.signal.reason ?? toRedisError('acquire', error);
     } finally {
-      // Best effort: a lapsed lease clears the place anyway if this fails.
-      if (call.inLine) {
-        await deps
-          .queueOp('leave', leaseId)
-          .catch((error: unknown) => deps.reportRejection('queue leave', error));
-      }
+      // Sent even after giving up, but only waited for while the caller still is.
+      if (call.inLine) await giveUp.within(giveUp.timed(leaveLine())).catch(() => {});
+      giveUp.done();
     }
   };
 }

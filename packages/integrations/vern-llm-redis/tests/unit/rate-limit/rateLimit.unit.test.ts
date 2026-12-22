@@ -837,3 +837,28 @@ describe('redisRateLimit rejection reporting', () => {
     consoleErrorSpy.mockRestore();
   });
 });
+
+describe('redisRateLimit, a command that never answers', () => {
+  const hang = () => new Promise<never>(() => {});
+
+  it.each([
+    ['its signal', 0, { type: 'aborted' }],
+    ['maxQueueMs', 100, { code: 'rate_limit_queue_timeout' }],
+    ['a signal already aborted', 100, { type: 'aborted' }],
+  ])('%s ends the wait and leaves no timer running', async (name, maxQueueMs, error) => {
+    vi.useFakeTimers();
+    const redis = fakeRedisClient();
+    redis.eval.mockImplementation(hang);
+    const limiter = redisRateLimit(redis, { requestsPerMinute: 5, maxQueueMs });
+    const controller = new AbortController();
+    if (name === 'a signal already aborted') controller.abort();
+
+    const pending = expect(limiter.acquire(1, controller.signal)).rejects.toMatchObject(error);
+    if (name === 'its signal') controller.abort();
+    await vi.advanceTimersByTimeAsync(1100);
+
+    await pending;
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+  });
+});
