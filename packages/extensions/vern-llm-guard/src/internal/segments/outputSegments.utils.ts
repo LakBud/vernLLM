@@ -20,8 +20,8 @@ function isPlain(value: unknown): value is Record<string, unknown> {
 
 /** The collector, and the objects the walk has been to and is inside of. */
 interface Walk extends Collector {
-  /** The least depth each object was read at. */
-  readonly visited: Map<object, number>;
+  /** The least depth each object was read at, apart for text that is fixed and text that is not. */
+  readonly visited: Record<'fixed' | 'open', Map<object, number>>;
   readonly ancestors: Set<object>;
 }
 
@@ -154,7 +154,10 @@ function walkEntry(
   if (wrapper && key === 'type') return;
   const structural = (wrapper && WRAPPER_KEYS.has(key)) || (fixed && THINKING_KEYS.has(key));
   if (!structural) parts.addKey('output', key, at, fixed);
-  if (wrapper && key === 'thinking') return walkNode(parts, child, at, depth + 1, true);
+  if (wrapper && key === 'thinking') {
+    (parts.extracted.verbatim ??= new Set()).add(node);
+    return walkNode(parts, child, at, depth + 1, true);
+  }
   if (node.type === 'tool_calls' && key === 'toolCalls' && Array.isArray(child)) {
     return walkCalls(parts, child, at, depth, fixed);
   }
@@ -171,10 +174,12 @@ function walkNode(parts: Walk, node: unknown, path: Path, depth: number, fixed: 
   }
   if (parts.ancestors.has(node)) parts.extracted.cyclic = true;
   // Each is read once, but where something was too deep to read, a shorter way may get further.
-  const before = parts.visited.get(node);
+  // One in a `thinking` block has to be read again where it can be rewritten.
+  const visited = parts.visited[fixed ? 'fixed' : 'open'];
+  const before = visited.get(node);
   if (before !== undefined && (extracted.unscanned === 0 || depth >= before)) return;
 
-  parts.visited.set(node, depth);
+  visited.set(node, depth);
   parts.ancestors.add(node);
   if (Array.isArray(node)) {
     node.forEach((item, index) => walkNode(parts, item, [...path, index], depth + 1, fixed));
@@ -211,7 +216,11 @@ export function hasMoved({ collections = new Map() }: Extracted): boolean {
  * A wrapper's `thinking` blocks are scanned but marked fixed, so they are never rewritten.
  */
 export function outputSegments(value: unknown): Extracted {
-  const parts: Walk = { ...collector(), visited: new Map(), ancestors: new Set() };
+  const parts: Walk = {
+    ...collector(),
+    visited: { fixed: new Map(), open: new Map() },
+    ancestors: new Set(),
+  };
   walkNode(parts, value, [], 0, false);
   // Nothing of an answer is an image.
   return parts.extracted as Extracted;

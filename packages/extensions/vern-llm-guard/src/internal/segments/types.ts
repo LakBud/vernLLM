@@ -26,6 +26,8 @@ export interface Extracted<S extends InputSegment = Segment> {
   readonly?: Set<number>;
   /** The entries of each `Map` and `Set` as they were read, since paths lead to them by number. */
   collections?: Map<Map<unknown, unknown> | Set<unknown>, readonly unknown[]>;
+  /** The wrappers whose `thinking` goes back as it is, even where it shares an object with text. */
+  verbatim?: Set<object>;
   /** The answer leads back into itself, so it can be read but not rewritten. */
   cyclic?: true;
 }

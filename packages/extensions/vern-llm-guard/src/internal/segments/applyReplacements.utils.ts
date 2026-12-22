@@ -31,6 +31,8 @@ class Rewrite {
   private readonly copies = new Map<object, unknown>();
   private readonly entries = new Map<Collection, unknown[]>();
 
+  constructor(private readonly verbatim: ReadonlySet<object> = new Set()) {}
+
   private entriesOf(node: Collection): unknown[] {
     let entries = this.entries.get(node);
     if (entries === undefined) this.entries.set(node, (entries = [...node]));
@@ -91,6 +93,7 @@ class Rewrite {
     let changed = (edit?.names.size ?? 0) > 0;
 
     for (const key of Reflect.ownKeys(properties)) {
+      if (key === 'thinking' && this.verbatim.has(node)) continue;
       const { enumerable, get } = properties[key as string]!;
       // Only a plain object is read through its getters.
       if (get !== undefined && !(plain && enumerable)) continue;
@@ -178,7 +181,7 @@ export function applyReplacements<T>(
     else bySegment.set(replacement.segment, [replacement]);
   }
 
-  const rewrite = new Rewrite();
+  const rewrite = new Rewrite(extracted.verbatim);
   for (const [index, list] of bySegment) {
     const original = (extracted.segments[index] as { text: string }).text;
     const text = replaceSpans(original, list);

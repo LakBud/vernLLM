@@ -237,3 +237,44 @@ describe('a Map or Set that a schema returns', () => {
     });
   });
 });
+
+describe('an object that is both in thinking and in content', () => {
+  type Wrapper = { thinking: { note: unknown }[]; content: { note: unknown } };
+  const shapes: [string, (shared: object) => object][] = [
+    ['thinking first', (shared) => ({ type: 'content', thinking: [shared], content: shared })],
+    ['content first', (shared) => ({ type: 'content', content: shared, thinking: [shared] })],
+  ];
+
+  it.each(shapes)('is masked in content only, with %s', async (_name, wrap) => {
+    const shared = { note: { to: mail, all: new Set([mail]) }, [mail]: 1 };
+    const value = (await call(() => wrap(shared), [redact])) as Wrapper;
+    expect(value.content).toEqual({
+      note: { to: '[EMAIL]', all: new Set(['[EMAIL]']) },
+      '[EMAIL]': 1,
+    });
+    expect(value.thinking[0]).toBe(shared);
+    expect(shared).toEqual({ note: { to: mail, all: new Set([mail]) }, [mail]: 1 });
+  });
+
+  it.each(shapes)('is restored in content only, with %s', async (_name, wrap) => {
+    let shared: { to: string } | undefined;
+    const value = (await restore((v: { to: string }) => wrap((shared = v)))) as unknown as Wrapper;
+    expect(value.content).toEqual({ to: mail });
+    expect(value.thinking[0]).toBe(shared);
+    expect(shared!.to).toContain('@redacted.invalid');
+  });
+
+  it.each(shapes)('is still blocked, with %s', async (_name, wrap) => {
+    await expect(call(() => wrap({ note: mail }))).rejects.toMatchObject(blocked);
+  });
+
+  it('is refused when it leads back to the answer', async () => {
+    const make = () => {
+      const shared: Record<string, unknown> = { note: mail };
+      const value = { type: 'content', thinking: [shared], content: shared };
+      shared.up = value;
+      return value;
+    };
+    await expect(call(make, [redact])).rejects.toMatchObject(blocked);
+  });
+});
