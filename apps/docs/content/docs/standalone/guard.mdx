@@ -89,7 +89,7 @@ value. Pass it back to `redact` on later turns, so a value keeps its token and e
 - **Spotlight marks messages only.** With `spotlight` set, `messages` are marked and get the note in
   their system message. `text` is never marked, since it has no system message.
 - **Text that is a whole JSON document** can be restored without `json`: a value found in JSON goes
-  back as that JSON spelled it.
+  back as that JSON spelled it, or escaped for where it is when it is at another depth.
 - **`json` for tool call arguments.** Pass `{ json: true }` to `restore` for text inside a JSON
   string, so a value with a quote or a newline keeps the JSON valid, and an echo of a masked value is
   masked however it is escaped. The text's escapes come back written the way `JSON.stringify` writes

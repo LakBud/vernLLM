@@ -5,6 +5,7 @@ import {
   outsideEscape,
   quoteEnd,
 } from '../tokens/jsonEscapes.utils.js';
+import { isWhole, readJson, type JsonState } from './jsonState.utils.js';
 
 import type { Span } from '../scan/types.js';
 import type { InputSegment } from './types.js';
@@ -23,11 +24,16 @@ export interface JsonView {
   locate(start: number, end: number): Span | undefined;
 }
 
-/**
- * Where a text cut from a longer JSON document starts: for each depth of JSON held in a string,
- * whether that is inside a string. Empty at the start of a document.
- */
-export type JsonContext = readonly boolean[];
+/** Where a text cut from a longer JSON document starts, at one depth of JSON held in a string. */
+interface JsonLevel {
+  /** It is inside a string. */
+  readonly inside: boolean;
+  /** For JSON held in a string: how far it was read, since what follows may show it is text. */
+  readonly state?: JsonState;
+}
+
+/** Each depth a cut text starts at, outermost first. Empty at the start of a document. */
+export type JsonContext = readonly JsonLevel[];
 
 interface Literal {
   from: number;
@@ -71,64 +77,19 @@ export function isJsonText(text: string): boolean {
   }
 }
 
-/** A token of JSON, the last of which may be cut off. */
-const TOKEN = /\s*(?:(")|([{}[\]:,])|([^\s{}[\]:,"]+))/y;
-const SCALAR = /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)$/;
-
-/** What may follow each punctuation mark. */
-type Expect = 'value' | 'item' | 'name' | 'colon' | 'more';
-
-/** Whether `text` can be the start of a JSON object or array. */
-function isJsonPrefix(text: string): boolean {
-  const open: string[] = [];
-  let expect: Expect = 'value';
-  const source = text.trimEnd();
-  TOKEN.lastIndex = 0;
-  while (TOKEN.lastIndex < source.length) {
-    // Each character that is not a space starts one of the three, so there is always a match.
-    const [, string, mark, word] = TOKEN.exec(source)!;
-    if (string !== undefined) {
-      const from = TOKEN.lastIndex;
-      TOKEN.lastIndex = quoteEnd(source, from) + 1;
-      // No JSON string has a backslash before a line break.
-      if (/\\[\n\r\u2028\u2029]/.test(source.slice(from, TOKEN.lastIndex))) return false;
-    }
-    const wantsValue = expect === 'value' || expect === 'item';
-
-    if (string !== undefined) {
-      if (expect === 'name') expect = 'colon';
-      else if (wantsValue) expect = 'more';
-      else return false;
-    } else if (word !== undefined) {
-      const cut = TOKEN.lastIndex === source.length;
-      if (!wantsValue || !(cut || SCALAR.test(word))) return false;
-      expect = 'more';
-    } else if (mark === '{' || mark === '[') {
-      if (!wantsValue) return false;
-      open.push(mark);
-      expect = mark === '{' ? 'name' : 'item';
-    } else if (mark === ':') {
-      if (expect !== 'colon') return false;
-      expect = 'value';
-    } else if (mark === ',') {
-      if (expect !== 'more') return false;
-      expect = open.at(-1) === '{' ? 'name' : 'value';
-    } else {
-      // A closing mark, of an empty object or array too.
-      if (open.pop() !== (mark === '}' ? '{' : '[')) return false;
-      expect = 'more';
-    }
-  }
-  return true;
-}
-
 /**
  * Whether the content of a string is itself JSON. Text often starts with a bracket, so a whole
  * string has to parse, and one still arriving has to look like the start of an object or array.
+ * With `state` the start of the string is gone, and it is JSON only if what is left goes on from
+ * there, so a string taken for JSON too early is read as text again.
  */
-function isNested(content: string, closed: boolean): boolean {
-  if (closed) return /^\s*[[{]/.test(content) && isJsonText(content);
-  return /^\s*(?:\{\s*"|\[\s*["[{])/.test(content) && isJsonPrefix(content);
+export function isNested(content: string, closed: boolean, state?: JsonState): boolean {
+  if (state === undefined) {
+    if (closed) return /^\s*[[{]/.test(content) && isJsonText(content);
+    if (!/^\s*(?:\{\s*"|\[\s*["[{])/.test(content)) return false;
+  }
+  const end = readJson(content, state);
+  return end !== undefined && (!closed || isWhole(end));
 }
 
 /** What the escapes of one letter stand for. */
@@ -167,7 +128,7 @@ function lastAtMost(length: number, value: number, of: (index: number) => number
  * `source` with each escape replaced by what it stands for. Where the two get out of step is kept
  * once for each escape, not for each character.
  */
-function unescaped(source: string): { text: string; offset: (index: number) => number } {
+export function unescaped(source: string): { text: string; offset: (index: number) => number } {
   const parts: string[] = [];
   const views: number[] = [0];
   const sources: number[] = [0];
@@ -217,7 +178,7 @@ class ViewBuilder {
 
   build(context: JsonContext): Built {
     const { source } = this;
-    let at = context[0] === true ? this.string(0, context) : 0;
+    let at = context[0]?.inside === true ? this.string(0, context) : 0;
     const next = /"|[^\s{}[\]:,"]+/g;
     while (at < source.length) {
       next.lastIndex = at;
@@ -262,13 +223,14 @@ class ViewBuilder {
 
   /**
    * Adds the content of a string and its closing quote, and returns where to go on. `context` is
-   * given for a string whose start is gone: whether it holds JSON was settled before the cut.
+   * given for a string whose start is gone.
    */
   private string(from: number, context?: JsonContext): number {
     const end = quoteEnd(this.source, from);
     const closed = end < this.source.length;
     const content = decoded(this.source.slice(from, end), closed);
-    const nested = context === undefined ? isNested(content.text, closed) : context.length > 1;
+    const nested =
+      context?.length === 1 ? false : isNested(content.text, closed, context?.[1]!.state);
 
     if (nested) {
       const inner = new ViewBuilder(content.text).build(context?.slice(1) ?? []);
@@ -318,33 +280,38 @@ export function cutJson(
   source: string,
   context: JsonContext,
   at: number,
-): { at: number; context: boolean[] } {
+): { at: number; context: JsonContext } {
   // Never inside an escape: the rest would be read as another escape, and could get shorter.
   const outside = outsideEscape(source, at);
-  let cut = context[0] === true;
+  let cut = context[0]?.inside === true;
   let from = cut ? 0 : source.indexOf('"') + 1;
   while (cut || (from > 0 && from <= outside)) {
     const end = quoteEnd(source, from);
     if (outside <= end) {
       // A cut string that holds plain text stays one, and need not be decoded to say so.
-      if (cut && context.length <= 1) return { at: outside, context: [true] };
+      if (cut && context.length === 1) return { at: outside, context: [{ inside: true }] };
       const closed = end < source.length;
       const content = decoded(source.slice(from, end), closed);
-      const nested = cut ? context.length > 1 : isNested(content.text, closed);
-      if (!nested) return { at: outside, context: [true] };
+      const state = cut ? context[1]!.state : undefined;
+      if (!isNested(content.text, closed, state)) {
+        return { at: outside, context: [{ inside: true }] };
+      }
 
       // The JSON inside has escapes of its own, which the cut must not split either.
       const within = unescaped(source.slice(from, outside)).text.length;
       const inner = cutJson(content.text, cut ? context.slice(1) : [], within);
+      const [level, ...deeper] = inner.context;
+      // What was read of it can be the start of JSON, so any part from its start can be too.
+      const read = readJson(content.text.slice(0, inner.at), state)!;
       return {
         at: inner.at === within ? outside : from + content.offset(inner.at),
-        context: [true, ...inner.context],
+        context: [{ inside: true }, { inside: level!.inside, state: read }, ...deeper],
       };
     }
     cut = false;
     from = source.indexOf('"', end + 1) + 1;
   }
-  return { at: outside, context: [false] };
+  return { at: outside, context: [{ inside: false }] };
 }
 
 /** `text` as it has to be written at `span` of a source, which is as it is outside JSON. */

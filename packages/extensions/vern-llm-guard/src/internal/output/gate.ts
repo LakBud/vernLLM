@@ -1,7 +1,7 @@
 import { scan } from '../scan/scan.js';
 import { applyReplacements } from '../segments/applyReplacements.utils.js';
 import { declareJson, encodeAt } from '../segments/jsonView.utils.js';
-import { outputSegments } from '../segments/outputSegments.utils.js';
+import { hasMoved, outputSegments } from '../segments/outputSegments.utils.js';
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
 import { restoreTokens, tokenizeKnown, tokenRanges } from '../tokens/tokens.js';
@@ -38,15 +38,17 @@ function unreadBy({ compiled, deps }: GateInput): CompiledCheck | undefined {
 
 /**
  * Why the replacements cannot be made: one is in something that can only be read, or the answer
- * leads back into itself. `check` is the one that asked, when a check did.
+ * leads back into itself or `moved` since it was read. `check` is the one that asked, when a check did.
  */
 function unwritable(
   extracted: Extracted,
   replacements: readonly Replacement[],
   findings: readonly ScanFinding[],
+  moved: boolean,
 ): GateResult['blocked'] {
   const stuck = replacements.find(
-    ({ segment }) => extracted.cyclic === true || extracted.readonly?.has(segment) === true,
+    ({ segment }) =>
+      moved || extracted.cyclic === true || extracted.readonly?.has(segment) === true,
   );
   if (stuck === undefined) return undefined;
   const asked = findings.find(
@@ -137,9 +139,13 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
   const { unscanned: _unscanned, ...phase } = scanned.report;
   const report: OutputReport = { ...phase, restored: 0, unrestored: 0 };
 
-  // What cannot be read cannot be passed as checked.
+  // What cannot be read, or changed while it was, cannot be passed as checked. Nothing below waits,
+  // so what has not changed by now is what is rewritten.
+  const moved = hasMoved(extracted);
   const unread =
-    scanned.blocked === undefined && extracted.opaque !== undefined ? unreadBy(input) : undefined;
+    scanned.blocked === undefined && (moved || extracted.opaque !== undefined)
+      ? unreadBy(input)
+      : undefined;
   if (unread !== undefined) report.errors.push({ check: unread.id, name: 'UnreadableValue' });
   const blocked =
     scanned.blocked ?? (unread && { check: unread.id, label: unread.label, failed: true });
@@ -151,7 +157,7 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
   const { pieces, masked } = redactions(input, scanned.findings);
   const replacements = restoreSegments(input, extracted, original, tokenized, pieces, report);
 
-  const refused = unwritable(extracted, replacements, scanned.findings);
+  const refused = unwritable(extracted, replacements, scanned.findings, moved);
   if (refused !== undefined) {
     report.errors.push({ check: refused.check, name: 'UnreadableValue' });
     return { value, report, blocked: refused, masked: 0, ms: scanned.ms };
@@ -159,7 +165,7 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
 
   let answer =
     replacements.length === 0 ? value : applyReplacements(value, extracted, replacements);
-  if (json && typeof value === 'string') answer = uniqueKeys(value, answer as string);
+  if (typeof value === 'string') answer = uniqueKeys(value, answer as string);
 
   return {
     value: answer,

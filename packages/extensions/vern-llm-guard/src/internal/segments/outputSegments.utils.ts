@@ -18,9 +18,10 @@ function isPlain(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
-/** The collector, and the objects the walk has been to and is inside of. Each is read once. */
+/** The collector, and the objects the walk has been to and is inside of. */
 interface Walk extends Collector {
-  readonly visited: Set<object>;
+  /** The least depth each object was read at. */
+  readonly visited: Map<object, number>;
   readonly ancestors: Set<object>;
 }
 
@@ -112,7 +113,9 @@ function walkInstance(parts: Walk, node: object, path: Path, depth: number, fixe
     readOnly(parts, () => walkNode(parts, node.href, [...path, 'href'], depth + 1, fixed));
   } else if (node instanceof Map || node instanceof Set) {
     // A `Map` gives a pair for each entry, so its keys are walked like its values.
-    [...node].forEach((entry, index) => walkNode(parts, entry, [...path, index], depth + 1, fixed));
+    const entries: unknown[] = [...node];
+    (parts.extracted.collections ??= new Map()).set(node, entries);
+    entries.forEach((entry, index) => walkNode(parts, entry, [...path, index], depth + 1, fixed));
   } else if (bare && hasMembers(node)) {
     return opaque(parts);
   }
@@ -167,9 +170,11 @@ function walkNode(parts: Walk, node: unknown, path: Path, depth: number, fixed: 
     return;
   }
   if (parts.ancestors.has(node)) parts.extracted.cyclic = true;
-  if (parts.visited.has(node)) return;
+  // Each is read once, but where something was too deep to read, a shorter way may get further.
+  const before = parts.visited.get(node);
+  if (before !== undefined && (extracted.unscanned === 0 || depth >= before)) return;
 
-  parts.visited.add(node);
+  parts.visited.set(node, depth);
   parts.ancestors.add(node);
   if (Array.isArray(node)) {
     node.forEach((item, index) => walkNode(parts, item, [...path, index], depth + 1, fixed));
@@ -181,6 +186,22 @@ function walkNode(parts: Walk, node: unknown, path: Path, depth: number, fixed: 
   parts.ancestors.delete(node);
 }
 
+/** Whether a `Map` or `Set` no longer has the entries that were read from it. */
+export function hasMoved({ collections = new Map() }: Extracted): boolean {
+  return [...collections].some(([node, entries]) => {
+    const now: unknown[] = [...node];
+    // A `Map` gives a new pair each time.
+    const parts = (entry: unknown) => (node instanceof Map ? (entry as unknown[]) : [entry]);
+    return (
+      now.length !== entries.length ||
+      now.some((entry, index) => {
+        const read = parts(entries[index]);
+        return parts(entry).some((part, at) => !Object.is(part, read[at]));
+      })
+    );
+  });
+}
+
 /**
  * Cuts a call's answer into segments: its text, and every string and property name inside JSON or
  * tool call arguments. Nothing is skipped because of its shape: in JSON mode the model writes the whole
@@ -190,7 +211,7 @@ function walkNode(parts: Walk, node: unknown, path: Path, depth: number, fixed: 
  * A wrapper's `thinking` blocks are scanned but marked fixed, so they are never rewritten.
  */
 export function outputSegments(value: unknown): Extracted {
-  const parts: Walk = { ...collector(), visited: new Set(), ancestors: new Set() };
+  const parts: Walk = { ...collector(), visited: new Map(), ancestors: new Set() };
   walkNode(parts, value, [], 0, false);
   // Nothing of an answer is an image.
   return parts.extracted as Extracted;

@@ -81,7 +81,8 @@ Tool call arguments are checked and restored too. Reasoning blocks are scanned, 
 sees them, but they are never rewritten. In JSON mode every string and property name the model
 wrote is read, and a mask that lands on a bare number is written as a string so the document stays
 valid. Two names of one object that become the same get a number, such as `[EMAIL] (2)`, so neither
-entry is lost. Text of a streamed JSON answer that was already sent can't be renamed that way, so
+entry is lost. A name that did not change keeps its own. This holds for any answer that is one JSON
+document, with or without `jsonMode`, and for JSON held in its strings. Text of a streamed JSON answer that was already sent can't be renamed that way, so
 only the value from `finalResult` is sure to keep both.
 
 ### Objects from a schema
@@ -89,6 +90,12 @@ only the value from `finalResult` is sure to keep both.
 A `schema` may return class instances, `Map`s and `Set`s. Their own properties and entries are
 checked and restored in a copy of the same class, so your object is not changed.
 
+- **The result is not validated again.** The guard runs after the `schema`, so a masked value or
+  property name may no longer fit it: a required property named `jane@acme.com` comes back as
+  `[EMAIL]`. Where the shape must hold, use `block`, or validate the result again.
+- A `Map` or `Set` whose entries change while a check is still running is refused with
+  `content_blocked` by a check that blocks or redacts and fails closed, or when it would have to be
+  rewritten.
 - What only a private field or a getter on the prototype holds is not seen.
 - **The copy has no private fields.** An object that has to be rewritten and uses them loses them,
   and its methods that read them throw. Return plain data from the `schema` for such a class.

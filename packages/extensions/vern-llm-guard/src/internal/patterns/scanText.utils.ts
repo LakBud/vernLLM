@@ -33,9 +33,14 @@ function* matchesOf(
 
 /**
  * What one pattern accepts in a text, as `[start, end)` pairs, in order. Accepted stretches that
- * overlap are one, so no part of either is left.
+ * overlap are one, so no part of either is left. One that overlaps what was `found` before is
+ * dropped first, so it cannot take a stretch beside it along.
  */
-function* accepted(text: string, pattern: Pattern): Generator<[number, number]> {
+function* accepted(
+  text: string,
+  pattern: Pattern,
+  found: readonly Finding[],
+): Generator<[number, number]> {
   const { valid, leading } = pattern;
   let pending: [number, number] | undefined;
   for (const { match, later } of matchesOf(text, pattern)) {
@@ -45,6 +50,7 @@ function* accepted(text: string, pattern: Pattern): Generator<[number, number]> 
 
     const start = match.index;
     const end = start + value.length;
+    if (overlaps(found, start, end)) continue;
     if (pending !== undefined && start < pending[1]) pending[1] = Math.max(pending[1], end);
     else {
       if (pending !== undefined) yield pending;
@@ -63,8 +69,7 @@ export function scanText(
   const found: Finding[] = [];
 
   for (const [label, pattern] of patterns) {
-    for (const [start, end] of accepted(text, pattern)) {
-      if (overlaps(found, start, end)) continue;
+    for (const [start, end] of accepted(text, pattern, found)) {
       found.push({ segment, label, start, end });
     }
   }

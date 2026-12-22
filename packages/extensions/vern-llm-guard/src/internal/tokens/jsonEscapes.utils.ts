@@ -74,13 +74,15 @@ export function matchStarts(text: string): Uint8Array {
  */
 export function quoteEnd(text: string, from: number): number {
   let quote = text.indexOf('"', from);
-  let escape = text.indexOf('\\', from);
-  while (escape !== -1 && (quote === -1 || escape < quote)) {
-    const after = escape + 2;
-    if (quote !== -1 && quote < after) quote = text.indexOf('"', after);
-    escape = text.indexOf('\\', after);
+  while (quote !== -1) {
+    // A quote after an odd number of backslashes is escaped. Only what is before it is read, since
+    // looking for the next backslash could read the rest of the document for every string.
+    let first = quote;
+    while (first > from && text[first - 1] === '\\') first--;
+    if ((quote - first) % 2 === 0) return quote;
+    quote = text.indexOf('"', quote + 1);
   }
-  return quote === -1 ? text.length : quote;
+  return text.length;
 }
 
 /** `at` in JSON text, moved back to where an escape starts if it falls inside one. */

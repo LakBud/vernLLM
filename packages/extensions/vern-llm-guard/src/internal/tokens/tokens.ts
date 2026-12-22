@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 
-import { isJsonText } from '../segments/jsonView.utils.js';
+import { encodeAt, jsonViewOf } from '../segments/jsonView.utils.js';
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { canonical, jsonSpelling, matchStarts, openEscape } from './jsonEscapes.utils.js';
 
@@ -327,11 +327,24 @@ function maskedInside(value: string, map: TokenMap): string {
   return coverMasked(value, masked, (token) => map.entries.get(token.toLowerCase())!.mask!);
 }
 
+/** Whether `written` stands for `value` in JSON held in `depth` strings. */
+function spells(written: string, value: string, depth: number): boolean {
+  let read = written;
+  try {
+    for (let level = 0; level < depth; level++) read = JSON.parse(`"${read}"`) as string;
+  } catch {
+    return false;
+  }
+  return read === value;
+}
+
 /**
  * Turns tokens back into the values they stood for, or the mask text for a check that never lets
- * a value out, with any masked value inside a value masked too. Matching ignores case. Pass `json`
- * when `text` is inside a JSON string, so a value with a quote or a newline stays valid. Without it,
- * a text that is a whole JSON document gets each value as the JSON it came from spelled it.
+ * a value out, with any masked value inside a value masked too. Matching ignores case. In a text
+ * that is a whole JSON document each value is written for the depth of JSON it is at, as the JSON
+ * it came from spelled it where that is right there. Pass `json` when `text` is inside a JSON
+ * string, so a value with a quote or a newline stays valid. Without it, a value that was only seen
+ * in plain text goes back as it is.
  */
 export function restoreTokens(
   text: string,
@@ -340,25 +353,45 @@ export function restoreTokens(
 ): RestoreOutput {
   let restored = 0;
   let unrestored = 0;
-  let document: boolean | undefined;
-  const asWritten = () => options.json !== true && (document ??= isJsonText(text));
-
-  const result = text.replace(TOKEN_PATTERN, (match) => {
-    const entry = map.entries.get(match.toLowerCase());
+  /** What `token` stands for, and how it was spelled, or `undefined` for one of no value. */
+  const read = (
+    token: string,
+  ): (Pick<TokenEntry, 'value' | 'written'> & { raw: boolean }) | undefined => {
+    const entry = map.entries.get(token.toLowerCase());
     if (entry === undefined) {
       unrestored++;
-      return match;
+      return undefined;
     }
     restored++;
-    const replacement =
-      entry.mask ??
-      (entry.written !== undefined && asWritten()
-        ? maskedInside(entry.written, map)
-        : maskedInside(entry.value, map));
-    return options.json ? jsonSpelling(replacement) : replacement;
-  });
+    const value = entry.mask ?? maskedInside(entry.value, map);
+    const { written } = entry;
+    const raw = options.json !== true && entry.mask === undefined && written === undefined;
+    return { value, raw, ...(written !== undefined && value === entry.value && { written }) };
+  };
 
-  return { text: result, restored, unrestored };
+  // Most text holds no token, and need not be parsed to say so.
+  const view =
+    text.search(TOKEN_PATTERN) === -1 ? undefined : jsonViewOf({ text, source: 'output' });
+  if (view === undefined) {
+    const result = text.replace(TOKEN_PATTERN, (match) => {
+      const value = read(match)?.value ?? match;
+      return options.json ? jsonSpelling(value) : value;
+    });
+    return { text: result, restored, unrestored };
+  }
+
+  const pieces: SpanReplacement[] = [];
+  for (const match of view.text.matchAll(TOKEN_PATTERN)) {
+    const found = read(match[0]);
+    if (found === undefined) continue;
+    // A token has no JSON syntax in it, so it is always inside one string.
+    const span = view.locate(match.index, match.index + match[0].length)!;
+    const { value, written, raw } = found;
+    const fits = written !== undefined && spells(written, value, span.depth!);
+    const spelled = fits ? written : encodeAt(span, value);
+    pieces.push({ start: span.start!, end: span.end!, text: raw ? value : spelled });
+  }
+  return { text: replaceSpans(text, pieces), restored, unrestored };
 }
 
 /** Where this call's tokens are in `text`, as `[start, end)` pairs. */

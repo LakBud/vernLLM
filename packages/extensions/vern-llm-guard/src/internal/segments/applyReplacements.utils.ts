@@ -121,19 +121,26 @@ class Rewrite {
     return Object.isFrozen(node) ? Object.freeze(copy) : copy;
   }
 
-  /** A `Map` or `Set` of the same class. Text that repeats is numbered, so no entry is lost. */
+  /**
+   * A `Map` or `Set` of the same class. Changed text that repeats is numbered, so no entry is lost
+   * and what did not change is still found by its own key.
+   */
   private collection(node: Collection, depth: number): object {
     const before = this.entriesOf(node);
     const after = this.of(before, depth + 1) as unknown[];
     const properties = this.properties(node, depth);
     if (after === before && properties === undefined) return node;
 
-    const free = freeNames();
-    const unique = (item: unknown) => (typeof item === 'string' ? free(item) : item);
+    const keyOf = (entry: unknown) => (node instanceof Map ? (entry as unknown[])[0] : entry);
+    const old = before.map(keyOf);
+    const kept = (item: unknown, index: number) => typeof item !== 'string' || item === old[index];
+    const now = after.map(keyOf);
+    const free = freeNames(new Set(now.filter(kept)));
+    const keys = now.map((item, index) => (kept(item, index) ? item : free(item as string)));
     const copy =
       node instanceof Map
-        ? new Map((after as [unknown, unknown][]).map(([key, value]) => [unique(key), value]))
-        : new Set(after.map(unique));
+        ? new Map(keys.map((key, index) => [key, (after[index] as unknown[])[1]]))
+        : new Set(keys);
     Object.setPrototypeOf(copy, Object.getPrototypeOf(node) as object);
     Object.defineProperties(copy, properties ?? Object.getOwnPropertyDescriptors(node));
     return Object.isFrozen(node) ? Object.freeze(copy) : copy;

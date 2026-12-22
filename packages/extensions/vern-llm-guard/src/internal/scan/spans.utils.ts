@@ -15,7 +15,7 @@ export function segmentKey(segment: InputSegment): string {
   const hash = createHash('sha256');
   // Declared JSON is read differently, so what is found in it is remembered apart.
   const json = declaredJson(segment);
-  if (json !== undefined) hash.update(`json ${json.join()}\u0000`);
+  if (json !== undefined) hash.update(`json ${JSON.stringify(json)}\u0000`);
   if (isImage(segment)) {
     hash
       .update('image\u0000')

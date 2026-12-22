@@ -2,6 +2,7 @@ import { applyReplacements } from '../segments/applyReplacements.utils.js';
 import { outputSegments } from '../segments/outputSegments.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
 import { restoreTokens, tokenizeKnown, type TokenMap } from '../tokens/tokens.js';
+import { uniqueKeys } from './uniqueKeys.utils.js';
 
 import type { Replacement } from '../segments/types.js';
 
@@ -36,8 +37,9 @@ export function restoreOnly(
     });
     // What leads back into itself can't be rewritten.
     if (extracted.cyclic && replacements.length > 0) return { value, restored: 0, unrestored: 0 };
-    const restored =
+    let restored =
       replacements.length === 0 ? value : applyReplacements(value, extracted, replacements);
+    if (typeof value === 'string') restored = uniqueKeys(value, restored as string);
     return { value: restored, ...counts };
   } catch {
     return { value, restored: 0, unrestored: 0 };

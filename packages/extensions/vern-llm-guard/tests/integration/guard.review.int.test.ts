@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { patterns, type Check, type GuardOptions } from '../../src/index.js';
+import { keywords, patterns, type Check, type GuardOptions } from '../../src/index.js';
+import { quoteEnd } from '../../src/internal/tokens/jsonEscapes.utils.js';
 import { createStreamClient, harness, textDeltas, tokenIn, type Responder } from '../helpers.js';
 
 const mail = 'jane@example.com';
@@ -299,5 +300,64 @@ describe('a number that a single pass over the text matches', () => {
       end: number;
     }[];
     expect(found.map(({ start, end }) => text.slice(start, end))).toEqual(['30569 30902 59 04']);
+  });
+});
+
+describe('a card next to an IBAN', () => {
+  const both: Check = { ...redact, detect: patterns(['card', 'iban']) };
+
+  it.each([
+    'DE89 3704 0044 0532 0130 00 4111 1111 1111 1111',
+    'DE89 3704 0044 0532 0130 00 5500 0000 0000 0004',
+  ])('is masked too: %s', (text) => {
+    for (let lead = 0; lead < 100; lead++) {
+      const spaced = text.replace(' 00 ', ` 00 ${lead} `);
+      for (const line of [text, spaced]) {
+        const masked = harness({ checks: [both] }).guard.redactText(line);
+        expect(masked).toContain('[IBAN]');
+        expect(masked).not.toMatch(/1111 1111|0000 0000/);
+      }
+    }
+  });
+});
+
+describe('a streamed string that stops being JSON after the window was trimmed', () => {
+  const marks: Check = { ...redact, detect: keywords(['MARK HERE']) };
+  const long = 'word '.repeat(60);
+
+  const nested = JSON.stringify([
+    long,
+    { a: `x\nMARK HERE ${long}`, b: [true, -1.5e3, null, {}, []] },
+  ]);
+  it.each([
+    ['text after a string', `["${long}" MARK HERE ${long}`],
+    ['text after the end', `["${long}"] MARK HERE ${long}`],
+    ['a bare word', `["${long}", tru MARK HERE ${long}`],
+    ['a wrong close', `{"a":"${long}"] MARK HERE ${long}`],
+    ['a line break in a string', `["${long}\n${long}\\n MARK HERE ${long}"]`],
+    ['an escape JSON does not have', `["${long}\\q ${long} \\u12 MARK HERE ${long}"]`],
+    ['an end that never comes', `["${long}", "MARK HERE ${long}`],
+    ['a comma too many', `["${long}", "MARK HERE ${long}",]`],
+    ['two levels', JSON.stringify([`["${long}" MARK HERE ${long}`])],
+    ['JSON to its end', nested],
+    ['JSON in JSON to its end', JSON.stringify({ a: nested, c: long })],
+  ])('is redacted the same in chunks as at the end: %s', async (_name, note) => {
+    const json = JSON.stringify({ note, after: `y\nMARK HERE ${long}` });
+    for (const size of [1, 7, 40]) {
+      const { text, final } = await stream(json, size, [marks]);
+      expect(JSON.parse(text)).toEqual(final);
+      expect(text).not.toContain('MARK HERE');
+    }
+  });
+});
+
+describe('JSON with many strings and no backslash', () => {
+  it('is read in linear time', () => {
+    const text = `"a",`.repeat(700_000);
+    const started = performance.now();
+    let wrong = 0;
+    for (let at = 0; at < text.length; at += 4) if (quoteEnd(text, at + 1) !== at + 2) wrong++;
+    expect(wrong).toBe(0);
+    expect(performance.now() - started).toBeLessThan(3000);
   });
 });

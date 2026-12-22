@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { keywords, patterns, type Check } from '../../src/index.js';
+import { keywords, patterns, type Check, type Detector } from '../../src/index.js';
 import { createStreamClient, harness, textDeltas, tokenIn, type Responder } from '../helpers.js';
 
 const mail = 'jane@example.com';
@@ -158,5 +158,82 @@ describe('class instances from a schema', () => {
     await expect(
       llm.cachedCall({ cacheKey: 'k', call: { userContent: 'q', schema: asAnswer } } as never),
     ).rejects.toMatchObject(blocked);
+  });
+});
+
+const redact = pii('redact', { on: 'output' });
+
+describe('an object reached by a deep and by a shallow way', () => {
+  it('is read as far as the shallow way allows', async () => {
+    const make = () => {
+      const shared: Record<string, unknown> = { a: { b: { c: { to: mail } } } };
+      shared.self = undefined;
+      let deep: unknown = shared;
+      for (let level = 0; level < 61; level++) deep = { deep };
+      return { deep, shared };
+    };
+    const value = (await call(make, [redact])) as {
+      shared: { a: { b: { c: { to: string } } } };
+    };
+    expect(value.shared.a.b.c.to).toBe('[EMAIL]');
+  });
+});
+
+describe('a Map or Set that a schema returns', () => {
+  it('keeps the entries that did not change under their own keys', async () => {
+    const map = await call(
+      () =>
+        new Map([
+          ['a@x.com', 1],
+          ['[EMAIL]', 2],
+        ]),
+      [redact],
+    );
+    expect([...(map as Map<string, number>)]).toEqual([
+      ['[EMAIL] (2)', 1],
+      ['[EMAIL]', 2],
+    ]);
+    const set = await call(() => new Set(['a@x.com', '[EMAIL]', 3]), [redact]);
+    expect([...(set as Set<unknown>)]).toEqual(['[EMAIL] (2)', '[EMAIL]', 3]);
+  });
+
+  const changes: [string, (map: Map<string, string>, set: Set<string>) => void][] = [
+    ['reordered', (map) => (map.delete('k'), map.set('k', mail))],
+    ['given another value', (map) => map.set('k', 'new@x.com')],
+    ['added to', (_map, set) => set.add('new@x.com')],
+    ['emptied', (_map, set) => set.clear()],
+  ];
+  it.each(changes)('is refused when it was %s while it was checked', async (_name, change) => {
+    const map = new Map([
+      ['k', mail],
+      ['z', 'fine'],
+    ]);
+    const set = new Set(['fine']);
+    const found = redact.detect as Detector;
+    const detect: Detector = async (segments, signal) => {
+      await Promise.resolve();
+      change(map, set);
+      return found(segments, signal);
+    };
+    await expect(call(() => ({ map, set }), [{ ...redact, detect }])).rejects.toMatchObject({
+      code: 'content_blocked',
+    });
+  });
+
+  it('is refused when it changed and a token has to be restored in it', async () => {
+    const map = new Map<string, string>();
+    const make = (v: { to: string }) => map.set('k', v.to);
+    const slow: Detector = async () => {
+      await Promise.resolve();
+      map.set('j', 'x');
+      return [];
+    };
+    const checks: Check[] = [
+      { ...redact, on: 'input' },
+      { id: 'l', detect: slow, on: 'output' },
+    ];
+    await expect(call(make, checks, echo, mail)).rejects.toMatchObject({
+      code: 'content_blocked',
+    });
   });
 });

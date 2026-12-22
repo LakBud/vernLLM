@@ -325,3 +325,127 @@ describe('secrets in property names', () => {
     expect(args).toBe('{"[EMAIL]" : 1, "[EMAIL] (2)":{"[EMAIL]":2}, "k":"{", "k":"[EMAIL]"}');
   });
 });
+
+const mail = 'jane@example.com';
+const all = patterns(['secrets', 'email', 'card']);
+const masked: Check = { id: 'pii', detect: all, action: 'redact', on: 'output' };
+const both: Check = { id: 'pii', detect: all, action: 'redact' };
+
+const answer = (primary: Responder) =>
+  harness({ checks: [masked] }, {}, { primary }).llm.call({ userContent: 'q' });
+
+async function toolArgs(json: string, checks = [masked]) {
+  const { client } = createStreamClient([
+    { type: 'tool_call_delta', index: 0, id: 't', name: 'send', argumentsDelta: json },
+  ]);
+  const tool = { name: 'send', description: 'd', parameters: { type: 'object' } };
+  const stream = (await harness({ checks }, { client }).llm.call({
+    userContent: 'q',
+    stream: true,
+    tools: [tool],
+  })) as unknown as { chunks: AsyncIterable<{ argsDelta?: string }> };
+  let args = '';
+  for await (const chunk of stream.chunks) args += chunk.argsDelta ?? '';
+  return args;
+}
+
+describe('names that become the same in JSON text', () => {
+  it('are told apart in an answer that is JSON without jsonMode', async () => {
+    expect(await answer(() => '{"a@x.com": 1, "b@x.com":2}')).toBe(
+      '{"[EMAIL]": 1, "[EMAIL] (2)":2}',
+    );
+  });
+
+  it('are left alone in text around JSON and in one object per line', async () => {
+    const lines = '{"a@x.com":1,"b@x.com":2}\n{"c@x.com":3}';
+    const each = lines.replaceAll(/\w@x\.com/g, '[EMAIL]');
+    expect(await answer(() => lines)).toBe(each);
+    expect(await answer(() => `see ${lines}`)).toBe(`see ${each}`);
+  });
+
+  it('are told apart at every depth, and nothing else is rewritten', async () => {
+    const deep = '{"a@x.com":4111111111111111,"b@x.com":["\\u0041"],"[EMAIL]":3}';
+    const middle = `{ "l@x.com":1,"m@x.com":${JSON.stringify(deep)}}`;
+    const json = `{"n":4111111111111111,"i":${JSON.stringify(middle)},"i":"{x"}`;
+    const args = await toolArgs(json);
+
+    const outer = JSON.parse(args.replace(',"i":"{x"', '')) as { i: string };
+    expect(outer.i).toMatch(/^\{ "\[EMAIL\]":1,/);
+    const inner = JSON.parse(outer.i) as Record<string, string>;
+    expect(Object.keys(inner)).toEqual(['[EMAIL]', '[EMAIL] (2)']);
+    expect(inner['[EMAIL] (2)']).toBe(
+      '{"[EMAIL] (2)":"[CARD]","[EMAIL] (3)":["\\u0041"],"[EMAIL]":3}',
+    );
+  });
+
+  it('are told apart in a name that is JSON itself', async () => {
+    const name = JSON.stringify('{"a@x.com":1,"b@x.com":2}');
+    const args = JSON.parse(await toolArgs(`{${name}:1}`)) as object;
+    expect(Object.keys(args)).toEqual(['{"[EMAIL]":1,"[EMAIL] (2)":2}']);
+  });
+
+  it('are compared as a reader decodes them', async () => {
+    const args = await toolArgs('{"a@x.com":1,"\\u005bEMAIL]":2,"b@x.com":3,"k":4,"\\u006b":5}');
+    expect(args).toBe('{"[EMAIL] (2)":1,"\\u005bEMAIL]":2,"[EMAIL] (3)":3,"k":4,"\\u006b":5}');
+  });
+});
+
+describe('a plain text value that adds JSON where it is restored', () => {
+  it('goes back as it was, and names are still told apart', async () => {
+    const value = 'x","y":"z';
+    const odd: Check = { ...both, id: 'odd', detect: keywords([value]) };
+    const echo: Responder = (params) => `{"a@x.com":1,"b@x.com":2,"k":"${tokenIn(params)}"}`;
+    const { llm } = harness({ checks: [masked, odd] }, {}, { primary: echo });
+    expect(await llm.call({ userContent: value })).toBe(
+      '{"[EMAIL]":1,"[EMAIL] (2)":2,"k":"x","y":"z"}',
+    );
+  });
+});
+
+describe('names that become the same when the guard fails open', () => {
+  it('are told apart too', async () => {
+    const mask = () => {
+      throw new Error('broken');
+    };
+    const checks = [both, { ...masked, id: 'out', detect: keywords(['owner']) }];
+    const echo: Responder = (params) => `{"${tokenIn(params)}":1,"${mail}":"owner"}`;
+    const { llm } = harness({ checks, mask, onError: 'open' } as never, {}, { primary: echo });
+    const params = { userContent: mail };
+    expect(await llm.call(params)).toBe(`{"${mail} (2)":1,"${mail}":"owner"}`);
+  });
+});
+
+describe('a value restored at another depth of JSON', () => {
+  const pem = '-----BEGIN PRIVATE KEY-----\na"b\n-----END PRIVATE KEY-----';
+  const at = (json: unknown) => JSON.stringify(json);
+  it.each([
+    ['deep first', at({ i: at({ k: pem }), k: pem })],
+    ['shallow first', at({ k: pem, i: at({ k: pem, j: at([pem]) }) })],
+  ])('is valid there, with and without options: %s', async (_name, json) => {
+    const { guard } = harness({ checks: [both] });
+    const { text, session } = await guard.redact({ text: json });
+    expect(text).not.toContain('BEGIN');
+    expect(guard.restore(text!, session).text).toBe(json);
+    expect(guard.restore(text!, session, { json: true }).text).toBe(json);
+  });
+});
+
+describe('a value whose own spelling is right at one depth only', () => {
+  it('is spelled anew where its own would not be valid', async () => {
+    const quote: Detector = (segments) =>
+      segments.flatMap(({ text }, segment) => {
+        const start = text.indexOf('ann"');
+        return start === -1 ? [] : [{ segment, start, end: start + 5 }];
+      });
+    const { guard } = harness({ checks: [{ ...both, id: 'name', detect: quote }] });
+    const { text, session } = await guard.redact({ text: '{"a":"\\u0061nn\\"b"}' });
+    const token = (JSON.parse(text!) as { a: string }).a;
+    const answer = JSON.stringify({ a: token, b: JSON.stringify([token]), c: '[NO_beef]' });
+
+    const restored = guard.restore(answer, session);
+    expect(restored).toMatchObject({ restored: 2, unrestored: 1 });
+    expect(restored.text).toContain('"a":"\\u0061nn\\"b"');
+    const value = JSON.parse(restored.text) as { a: string; b: string };
+    expect([value.a, JSON.parse(value.b)]).toEqual(['ann"b', ['ann"b']]);
+  });
+});
