@@ -419,4 +419,39 @@ describe('text is the default, and only a JSON option changes the return type', 
     expectTypeOf(streamed).toEqualTypeOf<StreamCallResult<string>>();
     expect([text, validated, await streamed.finalResult]).toEqual(['7', 7, '7']);
   });
+
+  it('call() with a stream flag only known at runtime', async () => {
+    const run = (llm: VernLLM, stream: boolean) => llm.call({ userContent: 'hi', stream });
+
+    expectTypeOf(run).returns.resolves.toEqualTypeOf<string | StreamCallResult<string>>();
+    expectTypeOf(
+      await textClient().call({ userContent: 'hi', stream: false }),
+    ).toEqualTypeOf<string>();
+    await expect(run(textClient(), false)).resolves.toBe('7');
+    await expect(run(streamClient(), true)).resolves.toHaveProperty('chunks');
+  });
+
+  it('cachedCall() with a stream flag only known at runtime', async () => {
+    const run = (llm: VernLLM, stream: boolean) =>
+      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi', stream } });
+
+    expectTypeOf(run).returns.resolves.toEqualTypeOf<string | StreamCallResult<string>>();
+    await expect(run(textClient(), false)).resolves.toBe('7');
+    await expect(run(streamClient(), true)).resolves.toHaveProperty('chunks');
+  });
+
+  it('never narrows conditional tools with a runtime stream flag to a plain value', () => {
+    const tools = [{ name: 't', description: 'd', parameters: { type: 'object' } }] as const;
+    const run = (llm: VernLLM, stream: boolean) =>
+      llm.call({ userContent: 'hi', stream, tools: stream ? tools : undefined });
+    const runCached = (llm: VernLLM, stream: boolean) =>
+      llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 60,
+        call: { userContent: 'hi', stream, tools: stream ? tools : undefined },
+      });
+
+    expectTypeOf(run).returns.resolves.toBeUnknown();
+    expectTypeOf(runCached).returns.resolves.toBeUnknown();
+  });
 });

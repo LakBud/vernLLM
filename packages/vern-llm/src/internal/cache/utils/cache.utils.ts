@@ -13,6 +13,11 @@ export interface InternalCacheParams<T> extends UsageHooks {
   signal?: AbortSignal;
   /** Told once, before any value is returned, when this caller ran no call of its own. */
   onOutcome?: (outcome: 'hit' | 'join') => void;
+  /**
+   * Throws when this caller's own call could never be served. Runs before usage is reserved, and
+   * never on a hit or join, which start no call.
+   */
+  assertCanRun?: () => void;
 }
 
 /**
@@ -28,4 +33,9 @@ export interface InternalCacheStreamParams<T> extends UsageHooks {
   signal?: AbortSignal;
   /** Told once, before the stream is returned, when this caller ran no call of its own. */
   onOutcome?: (outcome: 'hit' | 'join') => void;
+  /**
+   * Throws when this caller's own call could never be served. Runs before usage is reserved, and
+   * never on a hit or join, which start no call.
+   */
+  assertCanRun?: () => void;
 }

@@ -119,6 +119,7 @@ describe('target order types', () => {
       index: number;
       model: string;
       adapter: AdapterInfo;
+      responseFormat?: 'json_object' | 'json_schema';
     }>();
   });
 

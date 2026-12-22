@@ -54,6 +54,12 @@ A target is skipped only when the request is known not to fit: an explicit `fals
 `max_tokens` over a known window. The filter never empties the list, so when nothing is known to
 fit, all targets stay.
 
+`jsonSchema: false` is checked against what each target would really be sent. A call with only
+`schema` uses a JSON mode where the provider has one and a [generated JSON
+Schema](/docs/core/structured-output#the-same-result-from-every-provider) elsewhere, so it can rule
+out one target and not another. `preview()` has only the request you give it, so it applies that
+request's `response_format` to every target.
+
 ## Pinned and forced
 
 A call that passes its own `targets` keeps that order, and the decision records `pinned`. To force a

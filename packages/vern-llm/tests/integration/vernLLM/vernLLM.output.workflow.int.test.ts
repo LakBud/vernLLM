@@ -149,6 +149,35 @@ describe('the request each target gets for `schema` alone', () => {
   });
 });
 
+it('shows middleware the format each target would be sent', async () => {
+  const seen: unknown[] = [];
+  const llm = new VernLLM({
+    name: 'primary',
+    client: target('json').client,
+    model: 'a',
+    fallback: { name: 'fallback', client: target('noJson').client, model: 'b' },
+    middleware: [
+      {
+        name: 'observer',
+        wrap: (_request, next, ctx) => {
+          seen.push(ctx.targets.map(({ responseFormat }) => responseFormat));
+          return next();
+        },
+      },
+    ],
+  });
+
+  await llm.call({ userContent: 'Who?', schema });
+  await llm.call({ userContent: 'Who?', jsonSchema });
+  await llm.call({ userContent: 'Who?' });
+
+  expect(seen).toEqual([
+    ['json_object', 'json_schema'],
+    ['json_schema', 'json_schema'],
+    [undefined, undefined],
+  ]);
+});
+
 describe('a target that cannot serve the call', () => {
   const record = z.object({ scores: z.record(z.string(), z.number()) });
   const unsupported = { type: 'invalid_params', code: 'unsupported_capability' };
@@ -188,6 +217,74 @@ describe('a target that cannot serve the call', () => {
       llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'Who?', jsonMode: true } }),
     ).rejects.toMatchObject(unsupported);
     expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['plain', false],
+    ['streaming', true],
+  ])('is reported before a %s cached call reserves usage', async (_label, stream) => {
+    const { client, calls } = target('noJson', { stream });
+    const reserveUsage = vi.fn().mockRejectedValue(new Error('over quota'));
+    const llm = new VernLLM({ client, model: 'a', cache: new InMemoryCacheAdapter() });
+
+    await expect(
+      llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 60,
+        reserveUsage,
+        call: { userContent: 'Who?', jsonMode: true, stream },
+      }),
+    ).rejects.toMatchObject(unsupported);
+    expect(reserveUsage).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['plain', false],
+    ['streaming', true],
+  ])('is reported before a %s cached rerun reserves usage', async (_label, stream) => {
+    const json = target('json', { stream });
+    const noJson = target('noJson', { stream });
+    const reserveUsage = vi.fn();
+    let rerunError: unknown;
+    const llm = new VernLLM({
+      name: 'primary',
+      client: json.client,
+      model: 'a',
+      cache: new InMemoryCacheAdapter(),
+      fallback: { name: 'fallback', client: noJson.client, model: 'b' },
+      middleware: [
+        {
+          name: 'rerun',
+          reruns: true,
+          wrap: async (_request, next) => {
+            const result = await next({ targets: ['primary'] });
+            await next.again!({ targets: ['fallback'] }).catch((error) => (rerunError = error));
+            return result;
+          },
+        },
+      ],
+    });
+
+    await llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      reserveUsage,
+      call: { userContent: 'Who?', jsonMode: true, stream },
+    });
+
+    expect(rerunError).toMatchObject(unsupported);
+    expect(reserveUsage).toHaveBeenCalledOnce();
+  });
+
+  it('does not block a cache hit, which reaches no target', async () => {
+    const cache = new InMemoryCacheAdapter();
+    await cache.set('k', PARSED, 60);
+    const llm = new VernLLM({ client: target('noJson').client, model: 'a', cache });
+
+    await expect(
+      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'Who?', jsonMode: true } }),
+    ).resolves.toEqual(PARSED);
   });
 
   it('answers once `targets` leaves it out', async () => {

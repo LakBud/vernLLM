@@ -54,8 +54,38 @@ const FORMATS = new Set([
 
 const DEFS_PREFIX = '#/$defs/';
 
+// `~1` is `/` and `~0` is `~`, in that order both ways. See RFC 6901.
+const unescapePointer = (token: string) => token.replaceAll('~1', '/').replaceAll('~0', '~');
+const escapePointer = (name: string) => name.replaceAll('~', '~0').replaceAll('/', '~1');
+
+const OBJECT_ONLY = ['properties', 'required', 'additionalProperties', 'propertyNames'];
+const ARRAY_ONLY = ['items', 'prefixItems'];
+
+/** Describe the whole node, so they stay next to the `anyOf` a type array becomes. */
+const SHARED = ['title', 'description', 'default'];
+
 const isNode = (value: unknown): value is JsonNode =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * One `anyOf` branch per type, each with only the keywords that apply to it, so an object or array
+ * inside a type array gets the same checks as one on its own.
+ */
+function splitTypes({ type: _type, ...node }: JsonNode, types: unknown[]): JsonNode {
+  const pick = (keep: (key: string) => boolean) =>
+    Object.fromEntries(Object.entries(node).filter(([key]) => keep(key)));
+  const applies = (key: string, type: unknown) => {
+    if (OBJECT_ONLY.includes(key)) return type === 'object';
+    if (ARRAY_ONLY.includes(key)) return type === 'array';
+    if (key === 'format') return type === 'string';
+    return !SHARED.includes(key);
+  };
+
+  return {
+    ...pick((key) => SHARED.includes(key)),
+    anyOf: types.map((type) => ({ ...pick((key) => applies(key, type)), type })),
+  };
+}
 
 /**
  * Rewrites one JSON Schema into the subset every provider accepts. Anything it does not know is
@@ -87,6 +117,14 @@ class SchemaConformer {
       throw new Error(`${path} accepts any value`);
     }
 
+    const { type } = value;
+    if (Array.isArray(type) && (type.includes('object') || type.includes('array'))) {
+      return this.node(splitTypes(value, type), path);
+    }
+
+    const stray = [...OBJECT_ONLY, ...ARRAY_ONLY].find((key) => key in value);
+    if (type === undefined && stray) throw new Error(`${path} has \`${stray}\` without a type`);
+
     const out: JsonNode = {};
     for (const [key, entry] of Object.entries(value)) {
       if (KEPT.has(key)) out[key] = entry;
@@ -106,8 +144,8 @@ class SchemaConformer {
 
     // Claude rejects the pair in one node.
     if (out.anyOf && out.type) throw new Error(`${path} mixes \`type\` and \`anyOf\``);
-    if (value.type === 'array' && !out.items) throw new Error(`${path} is an array of any value`);
-    return value.type === 'object' ? { ...out, ...this.object(value, path) } : out;
+    if (type === 'array' && !out.items) throw new Error(`${path} is an array of any value`);
+    return type === 'object' ? { ...out, ...this.object(value, path) } : out;
   }
 
   /** Closes the object, and lists required properties first: some models skip a late optional one. */
@@ -140,15 +178,18 @@ class SchemaConformer {
   }
 
   private ref(ref: string, path: string): string {
-    const name = ref.startsWith(DEFS_PREFIX) ? ref.slice(DEFS_PREFIX.length) : undefined;
-    if (name === undefined || this.open.has(name)) throw new Error(`${path} is recursive`);
+    if (!ref.startsWith(DEFS_PREFIX)) throw new Error(`${path} is recursive`);
+
+    const name = unescapePointer(ref.slice(DEFS_PREFIX.length));
+    if (this.open.has(name)) throw new Error(`${path} is recursive`);
 
     if (!this.defs.has(name)) {
       this.open.add(name);
       this.defs.set(name, this.node(this.source[name], path));
       this.open.delete(name);
     }
-    return ref;
+    // Escaped here, since some validators write the name as it is.
+    return DEFS_PREFIX + escapePointer(name);
   }
 }
 

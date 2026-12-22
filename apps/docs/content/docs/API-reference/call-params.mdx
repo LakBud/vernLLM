@@ -212,9 +212,9 @@ overrides.
 
 <Cards>
   <Card title="jsonMode">
-    `boolean`, default `false`. `schema` and `jsonSchema` turn it on by themselves. `jsonMode: true`
-    without either returns a `JsonValue` of no known shape, and throws `unsupported_capability` when
-    a target has no JSON mode, such as Anthropic and Bedrock.
+    `boolean`, default `false`. `jsonSchema` turns it on by itself, and so does `schema` on a call
+    without `tools`. `jsonMode: true` without either returns a `JsonValue` of no known shape, and
+    throws `unsupported_capability` when a target has no JSON mode, such as Anthropic and Bedrock.
   </Card>
   <Card title="jsonSchema">
     `JsonSchemaSpec`, optional. Enables provider-native JSON Schema structured output and implies
@@ -222,7 +222,9 @@ overrides.
   </Card>
   <Card title="schema">
     Zod or Zod-compatible schema, optional. Asks for JSON, validates it client-side and infers `T`.
-    See [Structured Output](/docs/core/structured-output).
+    With `tools` it does not ask for JSON by itself: set `jsonMode: true` or `jsonSchema` too, where
+    the target supports it, or the call throws `invalid_params`. See [Structured
+    Output](/docs/core/structured-output).
   </Card>
 </Cards>
 

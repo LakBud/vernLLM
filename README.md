@@ -183,7 +183,9 @@ Errors are typed, with 12 error types and 38 codes, so your code can tell a time
 
 ### Structured output
 
-Pass any validator with `safeParse` as `schema`. A mismatch throws a typed `validation` error, and JSON cut off at `max_tokens` is retried instead of returned. The result is the same whichever provider answers: Claude and Bedrock have no plain JSON mode, so they get a JSON Schema made from your Zod 4 schema.
+Pass any validator with `safeParse` as `schema`. A mismatch throws a typed `validation` error, and JSON cut off at `max_tokens` is retried instead of returned.
+
+Claude and Bedrock have no plain JSON mode, so they need a JSON Schema. VernLLM makes one from Zod 4.2 or later, or any validator with Standard JSON Schema output. For other validators, pass `jsonSchema` next to `schema`. Otherwise a call with either one as a target, even as a fallback, throws `unsupported_capability` before anything is sent.
 
 ```ts
 import { z } from 'zod';

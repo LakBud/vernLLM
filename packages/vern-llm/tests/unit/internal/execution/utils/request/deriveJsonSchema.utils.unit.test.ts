@@ -91,6 +91,84 @@ describe('deriveJsonSchema, what it adjusts', () => {
   });
 });
 
+describe('deriveJsonSchema, type arrays', () => {
+  const branches = (schema: unknown) =>
+    (made(property(schema)) as { properties: { a: unknown } }).properties.a;
+
+  it('closes the object of a nullable object, and keeps its fields', () => {
+    expect(
+      branches({
+        type: ['object', 'null'],
+        description: 'The owner',
+        properties: { nick: { type: 'string' }, id: { type: 'string', minLength: 1 } },
+        required: ['id'],
+      }),
+    ).toEqual({
+      description: 'The owner',
+      anyOf: [
+        {
+          type: 'object',
+          properties: { id: { type: 'string' }, nick: { type: 'string' } },
+          required: ['id'],
+          additionalProperties: false,
+        },
+        { type: 'null' },
+      ],
+    });
+  });
+
+  it('gives each type of a mixed node only its own keywords', () => {
+    expect(
+      branches({
+        type: ['array', 'object', 'string'],
+        items: { type: 'number' },
+        properties: { id: { type: 'string' } },
+        format: 'email',
+      }),
+    ).toEqual({
+      anyOf: [
+        { type: 'array', items: { type: 'number' } },
+        {
+          type: 'object',
+          properties: { id: { type: 'string' } },
+          required: [],
+          additionalProperties: false,
+        },
+        { type: 'string', format: 'email' },
+      ],
+    });
+  });
+
+  it('leaves an array of plain types as it is', () => {
+    expect(branches({ type: ['string', 'null'] })).toEqual({ type: ['string', 'null'] });
+  });
+});
+
+describe('deriveJsonSchema, references', () => {
+  const withDefs = ($ref: string, $defs: Record<string, unknown>) =>
+    source(() => ({ type: 'object', properties: { a: { $ref } }, required: ['a'], $defs }));
+
+  it.each([
+    ['A/B', '#/$defs/A~1B'],
+    ['A~B', '#/$defs/A~0B'],
+    ['A~1B', '#/$defs/A~01B'],
+  ])('resolves the definition "%s" by its JSON Pointer', (name, ref) => {
+    expect(made(withDefs(ref, { [name]: { type: 'string', minLength: 1 } }))).toMatchObject({
+      properties: { a: { $ref: ref } },
+      $defs: { [name]: { type: 'string' } },
+    });
+  });
+
+  it('escapes a reference its validator wrote without escaping', () => {
+    const point = z.object({ x: z.number() }).meta({ id: 'geo/Point' });
+
+    expect(made(z.object({ at: point }))).toMatchObject({
+      properties: { at: { $ref: '#/$defs/geo~1Point' } },
+      $defs: { 'geo/Point': { type: 'object' } },
+    });
+  });
+});
+
 describe('deriveJsonSchema, what it refuses', () => {
   const tree = z.object({
     get children() {
@@ -105,6 +183,17 @@ describe('deriveJsonSchema, what it refuses', () => {
     ['a tuple', z.object({ a: z.tuple([z.string()]) }), 'a is a tuple'],
     ['any value', z.object({ a: z.object({ b: z.any() }) }), 'a.b accepts any value'],
     ['an array of anything', property({ type: 'array' }), 'a is an array of any value'],
+    ['a nullable array of anything', property({ type: ['array', 'null'] }), 'array of any value'],
+    [
+      'a nullable record',
+      property({ type: ['object', 'null'], additionalProperties: { type: 'string' } }),
+      'a is a record',
+    ],
+    [
+      'object keywords without a type',
+      property({ anyOf: [{ type: 'object' }], properties: { id: { type: 'string' } } }),
+      'a has `properties` without a type',
+    ],
     ['a recursive root', z.object({ a: tree }), 'recursive'],
     ['a reference to the root', property({ $ref: '#' }), 'a is recursive'],
     ['a root that is no object', z.array(z.string()), 'root is not an object'],

@@ -45,6 +45,7 @@ import type {
   VernLLMEvent,
   VernLLMMiddleware,
   WireCallRequest,
+  WireResponseFormat,
 } from '../../types/index.js';
 
 export type { OnRequest };
@@ -192,6 +193,13 @@ export class CallExecutor {
   previewRequest<T>(params: CallParams<T>): { model: string; request: WireCallRequest } {
     const { model, request } = this.env.requestBuilder.build(params);
     return { model, request };
+  }
+
+  /** The `response_format` type this target would be sent, or `undefined` for text. */
+  responseFormatType(params: CallParams<unknown>): WireResponseFormat['type'] | undefined {
+    const { useJson, jsonSchema } = this.env.requestBuilder.outputMode(params);
+    if (jsonSchema) return 'json_schema';
+    return useJson ? 'json_object' : undefined;
   }
 
   /** Why this target cannot serve `params`, or `undefined` when it can. */

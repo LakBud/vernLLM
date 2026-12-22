@@ -149,6 +149,7 @@ export class CacheOrchestrator {
       return this.joinInFlight(resolvedParams, existing.promise, existing.shared);
     }
 
+    params.assertCanRun?.();
     return this.registerTrigger(resolvedParams);
   }
 
@@ -157,6 +158,7 @@ export class CacheOrchestrator {
    * as a full spend and caches the answer on success, like a miss. Used for a rerun.
    */
   async runFresh<T>(params: InternalCacheParams<T> & { signal: AbortSignal }): Promise<T> {
+    params.assertCanRun?.();
     const cacheKey = await this.resolveCacheKey(params.cacheKey);
 
     return withReservedUsage(
@@ -300,6 +302,7 @@ export class CacheOrchestrator {
       return { chunks: buildReplayChunksFromPromise(finalResult, hasTools), finalResult };
     }
 
+    params.assertCanRun?.();
     return this.registerStreamTrigger(resolvedParams);
   }
 
@@ -310,6 +313,7 @@ export class CacheOrchestrator {
   async runFreshStream<T>(
     params: InternalCacheStreamParams<T> & { signal: AbortSignal },
   ): Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> }> {
+    params.assertCanRun?.();
     const cacheKey = await this.resolveCacheKey(params.cacheKey);
     const left = new AbortController();
     const signal = AbortSignal.any([params.signal, left.signal]);

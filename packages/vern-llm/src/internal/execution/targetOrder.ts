@@ -18,18 +18,25 @@ export function declaredTargets(executors: readonly CallExecutor[]): ResolvedTar
 
 /**
  * The targets as `ctx.targets` shows them. `model` is what the target would run, so the per call
- * `model` override shows on the primary only.
+ * `model` override shows on the primary only. With `params`, each target also shows the
+ * `response_format` it would be sent.
  */
 export function describeTargets(
   targets: readonly ResolvedTarget[],
   modelFor: (index: number) => string | undefined,
+  params?: CallParams<unknown>,
 ): TargetInfo[] {
-  return targets.map(({ executor, index }) => ({
-    name: executor.providerName,
-    index,
-    model: modelFor(index) ?? executor.model,
-    adapter: executor.adapter,
-  }));
+  return targets.map(({ executor, index }) => {
+    const responseFormat = params && executor.responseFormatType(params);
+
+    return {
+      name: executor.providerName,
+      index,
+      model: modelFor(index) ?? executor.model,
+      adapter: executor.adapter,
+      ...(responseFormat ? { responseFormat } : {}),
+    };
+  });
 }
 
 function noEligibleTargets(message: string): LLMError {

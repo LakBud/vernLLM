@@ -136,7 +136,7 @@ export async function runOperation(
         primaryProvider: primary.providerName,
         primaryAdapter: primary.adapter,
         primaryModel: model,
-        targets: describeTargets(current, (index) => modelForTarget(params, index)),
+        targets: describeTargets(current, (index) => modelForTarget(params, index), params),
         capabilities: { supportsJsonObjectMode: primary.jsonObjectModeSupported },
         signal: chain.params.signal,
         ...(chain.number > 0 ? { chain: chain.number } : {}),

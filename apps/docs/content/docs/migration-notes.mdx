@@ -13,11 +13,11 @@ page only covers the ones that aren't.
 an object from OpenAI and a string from Claude, so a fallback could change the type of the result.
 Now a call returns text unless it asks for JSON.
 
-| Call                                   | Before                              | Now                           |
-| -------------------------------------- | ----------------------------------- | ----------------------------- |
-| No JSON option                         | Object or string, by provider       | Always a string               |
-| `schema` alone on Anthropic or Bedrock | Throws                              | Works, through a JSON Schema  |
-| A target that can't return the JSON    | Fails when that target's turn comes | Fails before anything is sent |
+| Call                                                                                 | Before                              | Now                           |
+| ------------------------------------------------------------------------------------ | ----------------------------------- | ----------------------------- |
+| No JSON option                                                                       | Object or string, by provider       | Always a string               |
+| `schema` alone on Anthropic or Bedrock                                               | Throws                              | Works, through a JSON Schema  |
+| A target with no JSON mode, for `jsonMode: true` or a schema that can't be converted | Fails when that target's turn comes | Fails before anything is sent |
 
 What to update:
 
@@ -36,7 +36,7 @@ What to update:
   Being accepted on a minor rather than a major since `vern-llm` is still in beta.
 </Callout>
 
-See [Structured Output](/docs/core/structured-output#the-same-result-from-every-provider).
+See [Structured Output](/docs/core/structured-output#what-is-checked-up-front).
 
 ## 3.1.0: Provider refusals no longer retry or fall back
 

@@ -126,7 +126,9 @@ Every target gets its own retries, breaker, limiter, and budget, so a struggling
 
 ### Structured output
 
-Pass any validator as `schema`. A mismatch throws a typed `validation` error, and JSON cut off at `max_tokens` is retried instead of returned.
+Pass any validator with `safeParse` as `schema`. A mismatch throws a typed `validation` error, and JSON cut off at `max_tokens` is retried instead of returned.
+
+Claude and Bedrock have no plain JSON mode, so they need a JSON Schema. vern-llm makes one from Zod 4.2 or later, or any validator with Standard JSON Schema output. For other validators, pass `jsonSchema` next to `schema`. Otherwise a call with either one as a target, even as a fallback, throws `unsupported_capability` before anything is sent.
 
 ```ts
 import { z } from 'zod';
