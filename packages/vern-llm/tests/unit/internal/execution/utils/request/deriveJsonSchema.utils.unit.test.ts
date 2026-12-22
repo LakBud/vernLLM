@@ -183,6 +183,7 @@ describe('deriveJsonSchema, what it refuses', () => {
     ['a tuple', z.object({ a: z.tuple([z.string()]) }), 'a is a tuple'],
     ['any value', z.object({ a: z.object({ b: z.any() }) }), 'a.b accepts any value'],
     ['an array of anything', property({ type: 'array' }), 'a is an array of any value'],
+    ['an array of `true`', property({ type: 'array', items: true }), 'a[] accepts any value'],
     ['a nullable array of anything', property({ type: ['array', 'null'] }), 'array of any value'],
     [
       'a nullable record',

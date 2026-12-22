@@ -12,11 +12,14 @@ export type DerivedJsonSchema =
   | { jsonSchema: JsonSchemaSpec; reason?: never }
   | { jsonSchema?: never; reason: string };
 
+/** Rewrites one keyword into what is sent for it, or throws when it can't be. */
+type KeywordRule = (entry: unknown, path: string) => JsonNode;
+
 /** Copied as they are. */
-const KEPT = new Set(['type', 'enum', 'const', 'default', 'title', 'description']);
+const KEPT = ['type', 'enum', 'const', 'default', 'title', 'description'];
 
 /** Limits and notes not every provider accepts. Without them a schema only allows more. */
-const DROPPED = new Set([
+const DROPPED = [
   '$schema',
   '$id',
   'id',
@@ -37,7 +40,7 @@ const DROPPED = new Set([
   'deprecated',
   'readOnly',
   'writeOnly',
-]);
+];
 
 const FORMATS = new Set([
   'date-time',
@@ -61,8 +64,15 @@ const escapePointer = (name: string) => name.replaceAll('~', '~0').replaceAll('/
 const OBJECT_ONLY = ['properties', 'required', 'additionalProperties', 'propertyNames'];
 const ARRAY_ONLY = ['items', 'prefixItems'];
 
+/** Written by `object`, which needs them together. */
+const OBJECT_KEYS = ['properties', 'required', 'additionalProperties'];
+
 /** Describe the whole node, so they stay next to the `anyOf` a type array becomes. */
 const SHARED = ['title', 'description', 'default'];
+
+const refuse = (reason: string): never => {
+  throw new Error(reason);
+};
 
 const isNode = (value: unknown): value is JsonNode =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -97,6 +107,20 @@ class SchemaConformer {
   /** Definitions being rewritten, to spot one that leads back to itself. */
   private readonly open = new Set<string>();
 
+  /** What happens to each keyword. One that is missing here is refused. */
+  private readonly rules = new Map<string, KeywordRule>([
+    ...KEPT.map((key): [string, KeywordRule] => [key, (entry) => ({ [key]: entry })]),
+    ...[...DROPPED, ...OBJECT_KEYS].map((key): [string, KeywordRule] => [key, () => ({})]),
+    ['format', (entry) => (FORMATS.has(entry as string) ? { format: entry } : {})],
+    ['anyOf', (entry, path) => this.branches(entry, path)],
+    // `oneOf` only adds that a single branch may match, which the caller's schema still checks.
+    ['oneOf', (entry, path) => this.branches(entry, path)],
+    ['items', (entry, path) => ({ items: this.node(entry, `${path}[]`) })],
+    ['$ref', (entry, path) => ({ $ref: this.ref(entry as string, path) })],
+    ['propertyNames', (_, path) => refuse(`${path} is a record with free form keys`)],
+    ['prefixItems', (_, path) => refuse(`${path} is a tuple`)],
+  ]);
+
   constructor(private readonly root: JsonNode) {
     this.source = isNode(root.$defs) ? root.$defs : {};
   }
@@ -127,25 +151,18 @@ class SchemaConformer {
 
     const out: JsonNode = {};
     for (const [key, entry] of Object.entries(value)) {
-      if (KEPT.has(key)) out[key] = entry;
-      else if (key === 'format') {
-        if (FORMATS.has(entry as string)) out.format = entry;
-      } else if (key === 'anyOf' || key === 'oneOf') {
-        // `oneOf` only adds that a single branch may match, which the caller's schema still checks.
-        out.anyOf = (entry as unknown[]).map((branch) => this.node(branch, path));
-      } else if (key === 'items' && isNode(entry)) out.items = this.node(entry, `${path}[]`);
-      else if (key === '$ref') out.$ref = this.ref(entry as string, path);
-      else if (key === 'propertyNames') throw new Error(`${path} is a record with free form keys`);
-      else if (key === 'prefixItems') throw new Error(`${path} is a tuple`);
-      else if (!OBJECT_KEYS.has(key) && !DROPPED.has(key)) {
-        throw new Error(`${path} uses \`${key}\``);
-      }
+      const rule = this.rules.get(key) ?? (() => refuse(`${path} uses \`${key}\``));
+      Object.assign(out, rule(entry, path));
     }
 
     // Claude rejects the pair in one node.
     if (out.anyOf && out.type) throw new Error(`${path} mixes \`type\` and \`anyOf\``);
     if (type === 'array' && !out.items) throw new Error(`${path} is an array of any value`);
     return type === 'object' ? { ...out, ...this.object(value, path) } : out;
+  }
+
+  private branches(entry: unknown, path: string): JsonNode {
+    return { anyOf: (entry as unknown[]).map((branch) => this.node(branch, path)) };
   }
 
   /** Closes the object, and lists required properties first: some models skip a late optional one. */
@@ -192,9 +209,6 @@ class SchemaConformer {
     return DEFS_PREFIX + escapePointer(name);
   }
 }
-
-/** Handled by `object`, so the walk over the keys skips them. */
-const OBJECT_KEYS = new Set(['properties', 'required', 'additionalProperties', 'items']);
 
 function derive(schema: SchemaLike<unknown>): DerivedJsonSchema {
   const toInput = (schema as StandardJsonSchemaSource)['~standard']?.jsonSchema;
