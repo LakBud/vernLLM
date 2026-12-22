@@ -1,5 +1,6 @@
 import { LLMError } from '../../types/errors.js';
 
+import type { CallParams } from '../../types/call.js';
 import type { TargetInfo } from '../../types/fallback.js';
 import type { CallExecutor } from './callExecutor.js';
 
@@ -83,4 +84,27 @@ export function narrowTargets(
   }
 
   return narrowed;
+}
+
+/**
+ * Throws `unsupported_capability` when any target the call may reach cannot serve it. Checked for
+ * all of them up front, so a fallback that could never answer shows on the first call and not in
+ * the middle of an outage.
+ */
+export function assertTargetsCanServe(
+  targets: readonly ResolvedTarget[],
+  params: CallParams<unknown>,
+): void {
+  for (const { executor } of targets) {
+    const reason = executor.unsupportedReason(params);
+
+    if (reason !== undefined) {
+      throw new LLMError(
+        `Target "${executor.providerName}" can't serve this call: ${reason}, or leave the target ` +
+          'out with `targets`.',
+        'invalid_params',
+        { code: 'unsupported_capability', issues: { capability: 'json_output' } },
+      );
+    }
+  }
 }

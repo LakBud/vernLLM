@@ -32,7 +32,7 @@ const usage = usageMiddleware({
 
 const llm = new VernLLM({ client, model: 'gpt-6-sol', middleware: [usage] });
 
-await llm.call({ userContent: 'Summarize this', jsonMode: false, context: { tenantId: 'acme' } });
+await llm.call({ userContent: 'Summarize this', context: { tenantId: 'acme' } });
 
 usage.totals({ tenantId: 'acme' }); // spend today, cache hits, unpriced charges
 await usage.remaining({ tenantId: 'acme' }); // what is left of each budget

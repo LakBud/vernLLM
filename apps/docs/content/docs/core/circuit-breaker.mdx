@@ -29,9 +29,9 @@ A failed trial reopens the circuit and restarts the cooldown.
 
 <Callout type="warn">
   The circuit breaker tracks provider and transport level health rather than response correctness.
-  When `jsonMode` is enabled, which is the default, a successful call must still pass JSON parsing
-  and schema validation. Parsing or validation failures do not count as circuit breaker failures
-  because the provider returned a usable response.
+  When a call asks for JSON, its answer must still pass JSON parsing and schema validation. Parsing
+  or validation failures do not count as circuit breaker failures because the provider returned a
+  usable response.
 </Callout>
 
 Counts as a failure:

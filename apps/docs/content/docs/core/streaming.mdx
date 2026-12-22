@@ -28,7 +28,6 @@ and `finalResult`, a promise that resolves to the same value `call()` would have
 ```ts title="streaming-basic-usage.ts"
 const { chunks, finalResult } = await llm.call({
   userContent: 'Write a short poem about the ocean.',
-  jsonMode: false,
   stream: true,
 });
 
@@ -332,7 +331,6 @@ const { chunks, finalResult } = await llm.cachedCall({
   ttl: 3600,
   call: {
     userContent: `Write a short poem about ${topic}.`,
-    jsonMode: false,
     stream: true,
   },
 });
@@ -378,7 +376,6 @@ async function askQuestion(userContent: string, stream: boolean) {
   const result = await llm.call({
     systemPrompt: 'Answer concisely.',
     userContent,
-    jsonMode: false,
     stream,
   });
 

@@ -22,7 +22,6 @@ const logger = loggerMiddleware({ context: ['tenantId', 'feature'] });
 
 await llm.call({
   userContent: 'Summarize this',
-  jsonMode: false,
   context: { tenantId: 'acme', feature: 'summaries', userEmail: 'a@b.com' },
 });
 // record.context is { tenantId: 'acme', feature: 'summaries' }, the email is dropped

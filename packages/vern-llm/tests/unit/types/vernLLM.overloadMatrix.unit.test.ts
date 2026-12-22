@@ -366,3 +366,57 @@ describe('cachedCall() overload matrix mirrors call()', () => {
     expect(finalResult).toEqual({ a: 1 });
   });
 });
+
+describe('text is the default, and only a JSON option changes the return type', () => {
+  const schema = {
+    safeParse: (data: unknown) => ({ success: true as const, data: data as number }),
+  };
+
+  const textClient = () =>
+    new VernLLM({ client: createMockClient([textResponse('7')]).client, model: 'm' });
+  const streamClient = () =>
+    new VernLLM({
+      client: createMockStreamingClient([[{ type: 'text-delta', delta: '7' }]]).client,
+      model: 'm',
+    });
+
+  it('call()', async () => {
+    const text = await textClient().call({ userContent: 'hi' });
+    const validated = await textClient().call({ userContent: 'hi', schema });
+    // Nothing asked for JSON, so naming a type does not make the text into one.
+    const named = await textClient().call<number>({ userContent: 'hi' });
+
+    expectTypeOf(text).toEqualTypeOf<string>();
+    expectTypeOf(validated).toEqualTypeOf<number>();
+    expectTypeOf(named).toEqualTypeOf<number | string>();
+    expect([text, validated, named]).toEqual(['7', 7, '7']);
+  });
+
+  it('call() with stream', async () => {
+    const text = await streamClient().call({ userContent: 'hi', stream: true });
+    const validated = await streamClient().call({ userContent: 'hi', stream: true, schema });
+
+    expectTypeOf(text).toEqualTypeOf<StreamCallResult<string>>();
+    expectTypeOf(validated).toEqualTypeOf<StreamCallResult<number>>();
+    await expect(text.finalResult).resolves.toBe('7');
+    await expect(validated.finalResult).resolves.toBe(7);
+  });
+
+  it('cachedCall()', async () => {
+    const cache = { cacheKey: 'k', ttl: 60 };
+    const text = await textClient().cachedCall({ ...cache, call: { userContent: 'hi' } });
+    const validated = await textClient().cachedCall({
+      ...cache,
+      call: { userContent: 'hi', schema },
+    });
+    const streamed = await streamClient().cachedCall({
+      ...cache,
+      call: { userContent: 'hi', stream: true },
+    });
+
+    expectTypeOf(text).toEqualTypeOf<string>();
+    expectTypeOf(validated).toEqualTypeOf<number>();
+    expectTypeOf(streamed).toEqualTypeOf<StreamCallResult<string>>();
+    expect([text, validated, await streamed.finalResult]).toEqual(['7', 7, '7']);
+  });
+});

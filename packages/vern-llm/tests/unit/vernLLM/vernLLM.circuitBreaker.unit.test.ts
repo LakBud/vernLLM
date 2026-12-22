@@ -172,18 +172,18 @@ describe('VernLLM, circuit breaker on the call path', () => {
       circuitBreaker: { threshold: 1, cooldownMs: 1000 },
     });
 
-    await llm.call({ systemPrompt: 's', userContent: 'u' }).catch(() => {});
+    await llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }).catch(() => {});
     expect(llm.getCircuitState()).toBe('open');
 
     vi.advanceTimersByTime(1001); // cooldown elapses
 
     // Fire several concurrent calls at once, right as the circuit becomes eligible for a trial
-    const trialPromise = llm.call({ systemPrompt: 's', userContent: 'u' });
+    const trialPromise = llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
     // Give the first call a chance to become the trial before firing the rest
     await Promise.resolve();
     const rejectedPromises = [
-      llm.call({ systemPrompt: 's', userContent: 'u' }),
-      llm.call({ systemPrompt: 's', userContent: 'u' }),
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }),
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }),
     ];
 
     // The two concurrent callers should be rejected immediately, without
@@ -215,10 +215,7 @@ describe('VernLLM, circuit breaker on the call path', () => {
     });
 
     await expect(
-      llm.call({
-        systemPrompt: 's',
-        userContent: 'u',
-      }),
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }),
     ).rejects.toMatchObject({
       type: 'parse',
     });

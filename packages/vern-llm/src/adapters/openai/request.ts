@@ -47,9 +47,8 @@ export function toOpenAIMessages(
 }
 
 /**
- * OpenAI rejects `json_object` unless a message mentions "json", and VernLLM
- * defaults `jsonMode` to `true`, so a short system instruction is prepended
- * when no message does.
+ * OpenAI rejects `json_object` unless a message mentions "json", so a short
+ * system instruction is prepended when no message does.
  */
 export function ensureJsonKeyword(
   messages: unknown[],

@@ -115,6 +115,12 @@ export interface LLMRequestShape<
    * provider applies its own default instead.
    */
   temperature?: number | null;
+
+  /**
+   * Whether to request and parse JSON. Off by default, so a call answers in text. `schema` and
+   * `jsonSchema` turn it on by themselves. `true` without either gives JSON of no known shape, and
+   * needs a client with a JSON mode, which `fromAnthropic` and `fromBedrock` lack.
+   */
   jsonMode?: boolean;
   maxTokens?: number;
   requestId?: string;
@@ -159,7 +165,8 @@ export interface LLMRequestShape<
 
   /**
    * Validates parsed JSON output. Failure throws LLMError('validation').
-   * Implies jsonMode: true.
+   * Implies jsonMode: true, except with `tools`. A target with no JSON mode gets a JSON Schema
+   * made from it, which needs Zod 4.2 or later, or a `jsonSchema` next to it.
    */
   schema?: SchemaLike<T>;
 
@@ -223,7 +230,9 @@ export type ConditionalToolCallParams<
 export type ConditionalStringToolCallParams<
   Tools extends readonly ToolDefinition[] = ToolDefinition[],
 > = ConditionalToolCallParams<string, Tools> & {
-  jsonMode: false;
+  jsonMode?: false;
+  schema?: never;
+  jsonSchema?: never;
 };
 
 /**
@@ -239,13 +248,18 @@ export type ToolsDisabledCallParams<
 };
 
 /**
- * `CallParams` with `jsonMode: false`, returning a `string`. `jsonSchema` is `never`, since a
- * schema forces JSON parsing regardless of `jsonMode`.
+ * `CallParams` with no JSON option set, returning a `string`. `schema` and `jsonSchema` are
+ * `never`, since either one asks for JSON.
  */
-export type JsonModeDisabledCallParams = Omit<CallParams<unknown>, 'jsonSchema'> & {
-  jsonMode: false;
+export type JsonModeDisabledCallParams = Omit<CallParams<unknown>, 'schema' | 'jsonSchema'> & {
+  jsonMode?: false;
+  schema?: never;
   jsonSchema?: never;
 };
+
+/** `CallParams` that ask for JSON through `schema` or `jsonSchema`, returning `T`. */
+export type SchemaCallParams<T> = CallParams<T> &
+  ({ schema: SchemaLike<T> } | { jsonSchema: JsonSchemaSpec });
 
 /**
  * `CallParams` with `jsonMode: true` and no `schema`, returning `JsonValue`. `schema` is `never`
@@ -297,18 +311,24 @@ export type CachedConditionalToolCallParams<
 export type CachedConditionalStringToolCallParams<
   Tools extends readonly ToolDefinition[] = ToolDefinition[],
 > = CachedConditionalToolCallParams<string, Tools> & {
-  call: { jsonMode: false };
+  call: { jsonMode?: false; schema?: never; jsonSchema?: never };
 };
 
 /**
- * Parameters for a cached LLM call with `jsonMode: false`. Selects the
+ * Parameters for a cached LLM call with no JSON option set. Selects the
  * `cachedCall()` overload that returns a plain `string`.
  */
 export type CachedJsonModeDisabledCallParams = CachedCallInput & {
-  call: Omit<LLMRequestShape<unknown>, 'jsonSchema'> & {
-    jsonMode: false;
+  call: Omit<LLMRequestShape<unknown>, 'schema' | 'jsonSchema'> & {
+    jsonMode?: false;
+    schema?: never;
     jsonSchema?: never;
   };
+};
+
+/** A cached call that asks for JSON through `schema` or `jsonSchema`, returning `T`. */
+export type CachedSchemaCallParams<T> = CachedCallParams<T> & {
+  call: { schema: SchemaLike<T> } | { jsonSchema: JsonSchemaSpec };
 };
 
 /**

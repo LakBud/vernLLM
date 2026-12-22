@@ -58,7 +58,7 @@ describe('VernLLM.call, conditionally-set tools', () => {
     const useTool = false;
     const tools = useTool ? [weatherTool] : undefined;
 
-    const result = await llm.call({ userContent: 'weather?', tools });
+    const result = await llm.call({ jsonMode: true, userContent: 'weather?', tools });
 
     expect(isToolCallResult(result)).toBe(false);
     expect(result).toBe('sunny');
@@ -83,13 +83,13 @@ describe('VernLLM.call, conditionally-set tools', () => {
     expect(result).toEqual({ type: 'content', content: 'sunny' });
   });
 
-  it('call(): omitting tools resolves to plain T, not the union', async () => {
-    const { client } = createMockClient([jsonResponse('hi there')]);
+  it('call(): omitting tools resolves to the plain value, not the union', async () => {
+    const { client } = createMockClient([textResponse('hi there')]);
     const llm = new VernLLM({ client, model: 'test-model' });
 
     const result = await llm.call({ userContent: 'hi' });
 
-    expectTypeOf(result).toEqualTypeOf<unknown>();
+    expectTypeOf(result).toEqualTypeOf<string>();
     expect(result).toBe('hi there');
   });
 

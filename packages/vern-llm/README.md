@@ -53,10 +53,10 @@ const llm = new VernLLM({
   model: 'gpt-6-sol',
 });
 
-const text = await llm.call({ userContent: 'Say hello.', jsonMode: false });
+const text = await llm.call({ userContent: 'Say hello.' });
 ```
 
-JSON mode is on by default, so `call` returns parsed JSON unless you pass `jsonMode: false`. Pass `maxRetries: 0` to provider SDKs so vern-llm is the only retry authority.
+`call` returns text. Pass a `schema` to get validated JSON instead. Pass `maxRetries: 0` to provider SDKs so vern-llm is the only retry authority.
 
 ## Without VernLLM
 
@@ -143,7 +143,6 @@ const candidate = await llm.call({
 ```ts
 const { chunks, finalResult } = await llm.call({
   userContent: 'Write a short poem about the ocean.',
-  jsonMode: false,
   stream: true,
 });
 

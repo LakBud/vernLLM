@@ -133,7 +133,8 @@ tokens.
 
 ## JSON handling
 
-- `json_object` is **not supported** as a real constraint. Converse has no field that mechanically guarantees valid JSON output for this mode. A plain call (`llm.call({ userContent })`, no `schema`, no explicit `jsonMode`) is silently treated as plain text. An explicit `jsonMode: true`, or `schema` without `jsonSchema`, throws `LLMError('invalid_params')`. Use `jsonSchema` instead.
+- `json_object` is **not supported** as a real constraint. Converse has no field that mechanically guarantees valid JSON output for this mode. `jsonMode: true` alone throws `LLMError('invalid_params')`, code `unsupported_capability`.
+- `schema` alone is sent as a JSON Schema [made from it](/docs/core/structured-output#the-same-result-from-every-provider).
 - `json_schema` uses native structured output on covered models, and a forced Converse tool call elsewhere. The forced tool carries the schema name, description, and strict setting. Strict enforcement depends on the model's tool-use capabilities.
 
 Tool-based structured output needs a model that supports tool use. `fromBedrock` doesn't guess this from a failed call, since AWS's error text isn't a stable contract. By default Bedrock's own error surfaces unchanged; pass `toolUseSupportedModels` for an earlier, clearer failure.
@@ -168,7 +169,7 @@ const result = await llm.call({
 });
 ```
 
-Without `jsonSchema`, behavior depends on whether the call is also asking for validated output. A plain call with no `schema` and no explicit `jsonMode` is silently treated as plain text: Converse can't enforce `json_object`, so it's never sent, and `fromBedrock`'s response is returned unparsed. Setting `jsonMode: true` _explicitly_, or passing `schema` on its own (with or without an explicit `jsonMode`), throws `LLMError('invalid_params')` instead: the former is a caller deliberately asking for a JSON guarantee this adapter can't provide, and the latter needs JSON output to validate `schema` against, so it isn't silently downgraded into skipping validation either. Use `jsonSchema` for anything that needs guaranteed-structured output.
+Without `jsonSchema`, a plain call answers in text, and `schema` alone is sent as a JSON Schema made from it.
 
 ## Preflighting tool-use support
 

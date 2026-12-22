@@ -1,0 +1,230 @@
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+
+import { InMemoryCacheAdapter, VernLLM } from '../../../src/index.js';
+import { createMockClient, createMockStreamingClient, drain, FakeApiError } from '../../helpers.js';
+
+import type { CallParams, LLMClient, StreamCallResult } from '../../../src/types/index.js';
+
+/**
+ * What a call returns must depend on the call, never on which target answered. Every case runs
+ * through `VernLLM` with one target that has a JSON mode, like OpenAI, and one that does not, like
+ * Claude, in both orders.
+ */
+const schema = z.object({ name: z.string(), age: z.number().optional() });
+const jsonSchema = {
+  name: 'person',
+  schema: {
+    type: 'object',
+    properties: { name: { type: 'string' } },
+    required: ['name'],
+    additionalProperties: false,
+  },
+};
+const ANSWER = '{"name":"Ada"}';
+const PARSED = { name: 'Ada' };
+
+type Kind = 'json' | 'noJson';
+
+/** A target that answers with JSON text, or fails with a 503. */
+function target(kind: Kind, { down = false, stream = false } = {}) {
+  const failure = new FakeApiError('down', 503);
+  const mock = stream
+    ? createMockStreamingClient([down ? failure : [{ type: 'text-delta', delta: ANSWER }]])
+    : createMockClient([down ? failure : { choices: [{ message: { content: ANSWER } }] }]);
+  const client: LLMClient = { ...mock.client, supportsJsonObjectMode: kind === 'json' };
+
+  return { client, calls: mock.calls };
+}
+
+function pair(first: Kind, second: Kind, options: { firstDown: boolean; stream?: boolean }) {
+  const primary = target(first, { down: options.firstDown, stream: options.stream });
+  const fallback = target(second, { stream: options.stream });
+  const llm = new VernLLM({
+    name: 'primary',
+    client: primary.client,
+    model: 'a',
+    maxRetries: 0,
+    fallback: { name: 'fallback', client: fallback.client, model: 'b' },
+  });
+
+  return { llm, primary, fallback };
+}
+
+const ORDERS: Array<[Kind, Kind]> = [
+  ['json', 'noJson'],
+  ['noJson', 'json'],
+];
+
+describe.each(ORDERS)('output shape, %s primary with a %s fallback', (first, second) => {
+  describe.each([
+    ['primary answers', false],
+    ['fallback answers', true],
+  ])('%s', (_label, firstDown) => {
+    describe.each([
+      ['plain', false],
+      ['streaming', true],
+    ])('%s call', (_kind, stream) => {
+      const run = async (params: Partial<CallParams<unknown>>) => {
+        const { llm } = pair(first, second, { firstDown, stream });
+        const result = await llm.call({ userContent: 'Who?', ...params, stream });
+
+        if (!stream) return result;
+
+        const { chunks, finalResult } = result as StreamCallResult<unknown>;
+        await drain(chunks);
+        return finalResult;
+      };
+
+      it('returns text when no JSON option is set', async () => {
+        await expect(run({})).resolves.toBe(ANSWER);
+      });
+
+      it('returns the validated object for `schema` alone', async () => {
+        await expect(run({ schema })).resolves.toEqual(PARSED);
+      });
+
+      it('returns the parsed object for `jsonSchema` alone', async () => {
+        await expect(run({ jsonSchema })).resolves.toEqual(PARSED);
+      });
+
+      it('returns the validated object for `schema` with `jsonSchema`', async () => {
+        await expect(run({ schema, jsonSchema })).resolves.toEqual(PARSED);
+      });
+    });
+  });
+});
+
+describe('the request each target gets for `schema` alone', () => {
+  it('keeps the JSON mode on a target that has one', async () => {
+    const { llm, primary } = pair('json', 'noJson', { firstDown: false });
+
+    await llm.call({ userContent: 'Who?', schema });
+
+    expect(primary.calls[0]!.response_format).toEqual({ type: 'json_object' });
+  });
+
+  it('sends a generated schema to a target without one, and adds no prompt text', async () => {
+    const { llm, fallback } = pair('json', 'noJson', { firstDown: true });
+
+    await llm.call({ userContent: 'Who?', schema });
+
+    expect(fallback.calls[0]!.response_format).toEqual({
+      type: 'json_schema',
+      json_schema: {
+        name: 'response',
+        strict: false,
+        schema: {
+          type: 'object',
+          properties: { name: { type: 'string' }, age: { type: 'number' } },
+          required: ['name'],
+          additionalProperties: false,
+        },
+      },
+    });
+    expect(fallback.calls[0]!.messages).toEqual([{ role: 'user', content: 'Who?' }]);
+  });
+
+  it('sends a caller `jsonSchema` untouched', async () => {
+    const { llm, fallback } = pair('json', 'noJson', { firstDown: true });
+
+    await llm.call({ userContent: 'Who?', schema, jsonSchema });
+
+    expect(fallback.calls[0]!.response_format).toMatchObject({
+      json_schema: { name: 'person', schema: jsonSchema.schema, strict: true },
+    });
+  });
+
+  it('runs transforms and dropped limits through the caller schema', async () => {
+    const strictSchema = z.object({ name: z.string().max(2) });
+    const { llm } = pair('json', 'noJson', { firstDown: true });
+    const lengths = z.object({ name: z.string().transform((name) => name.length) });
+
+    await expect(llm.call({ userContent: 'Who?', schema: lengths })).resolves.toEqual({ name: 3 });
+    await expect(llm.call({ userContent: 'Who?', schema: strictSchema })).rejects.toMatchObject({
+      attempts: expect.arrayContaining([
+        expect.objectContaining({ error: expect.objectContaining({ type: 'validation' }) }),
+      ]),
+    });
+  });
+});
+
+describe('a target that cannot serve the call', () => {
+  const record = z.object({ scores: z.record(z.string(), z.number()) });
+  const unsupported = { type: 'invalid_params', code: 'unsupported_capability' };
+
+  it.each<[string, Partial<CallParams<unknown>>, RegExp]>([
+    ['`jsonMode: true`', { jsonMode: true }, /"fallback".*jsonMode: true/s],
+    ['a schema that cannot be converted', { schema: record }, /"fallback".*scores/s],
+  ])('fails before any target is contacted for %s', async (_label, params, message) => {
+    const reserveUsage = vi.fn();
+    const { llm, primary, fallback } = pair('json', 'noJson', { firstDown: false });
+
+    const call = llm.call({ userContent: 'Who?', ...params, reserveUsage });
+
+    await expect(call).rejects.toMatchObject({
+      ...unsupported,
+      message: expect.stringMatching(message),
+    });
+    expect(primary.calls).toHaveLength(0);
+    expect(fallback.calls).toHaveLength(0);
+    expect(reserveUsage).not.toHaveBeenCalled();
+  });
+
+  it('fails the same way for a stream', async () => {
+    const { llm, primary } = pair('json', 'noJson', { firstDown: false, stream: true });
+
+    await expect(
+      llm.call({ userContent: 'Who?', jsonMode: true, stream: true }),
+    ).rejects.toMatchObject(unsupported);
+    expect(primary.calls).toHaveLength(0);
+  });
+
+  it('fails the same way for a cached call', async () => {
+    const { client, calls } = target('noJson');
+    const llm = new VernLLM({ client, model: 'a', cache: new InMemoryCacheAdapter() });
+
+    await expect(
+      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'Who?', jsonMode: true } }),
+    ).rejects.toMatchObject(unsupported);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('answers once `targets` leaves it out', async () => {
+    const { llm } = pair('json', 'noJson', { firstDown: false });
+
+    await expect(
+      llm.call({ userContent: 'Who?', jsonMode: true, targets: ['primary'] }),
+    ).resolves.toEqual(PARSED);
+  });
+
+  it('answers when a middleware leaves out the primary that cannot serve it', async () => {
+    const { client } = target('noJson');
+    const openai = target('json');
+    const llm = new VernLLM({
+      name: 'claude',
+      client,
+      model: 'a',
+      fallback: { name: 'openai', client: openai.client, model: 'b' },
+      middleware: [{ name: 'route', wrap: (_request, next) => next({ targets: ['openai'] }) }],
+    });
+
+    await expect(llm.call({ userContent: 'Who?', jsonMode: true })).resolves.toEqual(PARSED);
+  });
+});
+
+describe('tools', () => {
+  const tools = [{ name: 'find', description: 'Finds', parameters: { type: 'object' } }];
+
+  it('stays text by default, and rejects a `schema` nothing would validate', async () => {
+    const { llm } = pair('json', 'noJson', { firstDown: false });
+
+    await expect(llm.call({ userContent: 'Who?', tools })).resolves.toEqual({
+      type: 'content',
+      content: ANSWER,
+    });
+    await expect(llm.call({ userContent: 'Who?', tools, schema })).rejects.toMatchObject({
+      type: 'invalid_params',
+    });
+  });
+});

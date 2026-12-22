@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 import { fromAnthropic } from '../../../src/adapters/claude/index.js';
 import { fromGemini } from '../../../src/adapters/gemini/index.js';
@@ -231,6 +232,66 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
     expect(events.find((event) => event.kind === 'fallback')).toMatchObject({
       error: { code: 'provider_quota_exhausted' },
     });
+  });
+
+  it('a `schema` call falls over from OpenAI to Anthropic with the same validated result', async () => {
+    const openaiServer = await mockServer({
+      status: 503,
+      body: { error: { message: 'openai down', type: 'server_error' } },
+    });
+    const anthropicServer = await mockServer({
+      body: {
+        id: 'msg_01',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-opus-5-5',
+        content: [{ type: 'text', text: '{"name":"Ada","skills":["math"]}' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    });
+    const llm = new VernLLM({
+      client: fromOpenAICompatible(
+        new OpenAI({ apiKey: 'k', baseURL: `${openaiServer.url}/v1`, maxRetries: 0 }),
+      ),
+      model: 'gpt-test',
+      maxRetries: 0,
+      fallback: {
+        name: 'anthropic',
+        client: fromAnthropic(
+          new Anthropic({ apiKey: 'k', baseURL: anthropicServer.url, maxRetries: 0 }),
+        ),
+        model: 'claude-opus-5-5',
+      },
+    });
+
+    const result = await llm.call({
+      userContent: 'Extract the candidate.',
+      schema: z.object({ name: z.string(), skills: z.array(z.string()).min(1) }),
+    });
+
+    expect(result).toEqual({ name: 'Ada', skills: ['math'] });
+    expect(openaiServer.requests[0]!.body).toMatchObject({
+      response_format: { type: 'json_object' },
+    });
+    expect(anthropicServer.requests[0]!.body).toMatchObject({
+      messages: [{ role: 'user', content: 'Extract the candidate.' }],
+      output_config: {
+        format: {
+          type: 'json_schema',
+          schema: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              skills: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['name', 'skills'],
+            additionalProperties: false,
+          },
+        },
+      },
+    });
+    expect(anthropicServer.requests[0]!.body).not.toHaveProperty('system');
   });
 
   it('a real OpenAI SDK stream-open failure falls over to a real Anthropic SDK stream', async () => {

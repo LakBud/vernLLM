@@ -194,6 +194,11 @@ export class CallExecutor {
     return { model, request };
   }
 
+  /** Why this target cannot serve `params`, or `undefined` when it can. */
+  unsupportedReason(params: CallParams<unknown>): string | undefined {
+    return this.env.requestBuilder.outputMode(params).unsupported;
+  }
+
   /** Whether the client supports `response_format: 'json_object'`. */
   get jsonObjectModeSupported(): boolean {
     return this.supportsJsonObjectMode;

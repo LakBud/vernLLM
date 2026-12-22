@@ -83,10 +83,13 @@ describe('RequestBuilder.build, message assembly', () => {
 });
 
 describe('RequestBuilder.build, useJson', () => {
-  it('defaults useJson to true with no tools', () => {
+  it('defaults useJson to false with no JSON option set', () => {
     const builder = new RequestBuilder(baseOptions());
 
-    expect(builder.build({ userContent: 'hi' }).useJson).toBe(true);
+    const { useJson, request } = builder.build({ userContent: 'hi' });
+
+    expect(useJson).toBe(false);
+    expect(request).not.toHaveProperty('response_format');
   });
 
   it('defaults useJson to false when tools are set', () => {
@@ -112,12 +115,24 @@ describe('RequestBuilder.build, delegates validation to the extracted functions'
     );
   });
 
-  it('throws for a jsonMode: true call on a client without json object support (from resolveJsonMode)', () => {
+  it('builds a preview for a call it cannot serve, and says why (from resolveOutputMode)', () => {
     const builder = new RequestBuilder({ ...baseOptions(), supportsJsonObjectMode: false });
+    const params = { userContent: 'hi', jsonMode: true };
 
-    expect(() => builder.build({ userContent: 'hi', jsonMode: true })).toThrow(
-      expect.objectContaining({ type: 'invalid_params' }),
-    );
+    expect(builder.build(params).useJson).toBe(true);
+    expect(builder.outputMode(params).unsupported).toContain('jsonMode: true');
+  });
+
+  it('throws for a schema nothing would validate (from resolveOutputMode)', () => {
+    const builder = new RequestBuilder(baseOptions());
+
+    expect(() =>
+      builder.build({
+        userContent: 'hi',
+        jsonMode: false,
+        schema: { safeParse: (data) => ({ success: true, data }) },
+      }),
+    ).toThrow(expect.objectContaining({ type: 'invalid_params' }));
   });
 
   it('throws for history ending on a user turn (from validateHistory)', () => {

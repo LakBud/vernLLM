@@ -118,7 +118,7 @@ describe('VernLLM, onEvent: retry', () => {
     const { client } = createMockClient([new Error('a'), jsonResponse({ ok: true })]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 1, baseDelayMs: 0, onEvent });
 
-    await expect(llm.call({ userContent: 'u' })).resolves.toEqual({ ok: true });
+    await expect(llm.call({ jsonMode: true, userContent: 'u' })).resolves.toEqual({ ok: true });
     expect(onEvent).toHaveBeenCalled();
   });
 
@@ -126,7 +126,7 @@ describe('VernLLM, onEvent: retry', () => {
     const { client } = createMockClient([new Error('a'), jsonResponse({ ok: true })]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 1, baseDelayMs: 0 });
 
-    await expect(llm.call({ userContent: 'u' })).resolves.toEqual({ ok: true });
+    await expect(llm.call({ jsonMode: true, userContent: 'u' })).resolves.toEqual({ ok: true });
   });
 });
 

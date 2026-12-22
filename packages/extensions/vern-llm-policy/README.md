@@ -86,7 +86,7 @@ It makes no call and emits nothing. Leave out `labels` and rules that read label
 import { LLMError } from 'vern-llm';
 
 try {
-  await llm.call({ userContent, jsonMode: false, context: { tenantStatus: 'suspended' } });
+  await llm.call({ userContent, context: { tenantStatus: 'suspended' } });
 } catch (error) {
   if (error instanceof LLMError && error.code === 'policy_denied') {
     // error.issues.rules says which rules removed every target

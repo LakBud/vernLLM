@@ -13,7 +13,7 @@ describe('VernLLM.runCached (internal)', () => {
     const cache = new InMemoryCacheAdapter();
     const { client } = createMockClient([jsonResponse({ ok: true })]);
     const llm = new VernLLM({ client, model: 'm', cache });
-    const fn = vi.fn(() => llm.call({ systemPrompt: 's', userContent: 'u' }));
+    const fn = vi.fn(() => llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }));
 
     const result = await asTestable(llm).runCached({ cacheKey: 'k1', ttl: 60, fn });
     expect(result).toEqual({ ok: true });

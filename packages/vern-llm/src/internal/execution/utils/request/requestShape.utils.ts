@@ -29,7 +29,7 @@ export function validateTools(
     throw new LLMError(
       '`tools` was an empty array. This is almost always a bug (e.g. a filtered tool list ' +
         'that ended up empty). An empty `tools` array still switches on tool-call mode ' +
-        '(response shape, jsonMode default, wire format) with nothing for the model to call. ' +
+        '(response shape, wire format) with nothing for the model to call. ' +
         'Omit `tools` entirely for a normal call, or make sure the array is non-empty.',
       'invalid_params',
     );
@@ -71,67 +71,6 @@ export function validateTools(
       },
     );
   }
-}
-
-/** Everything `resolveJsonMode` needs to decide `useJson` for one call. */
-export interface ResolveJsonModeParams {
-  /** `params.jsonMode` as the caller set it, `undefined` if they didn't. */
-  jsonModeExplicit: boolean | undefined;
-  /** Whether `tools` was set, since the default `jsonMode` depends on it. */
-  hasTools: boolean;
-  jsonSchema: CallParams<unknown>['jsonSchema'];
-  /** Whether `schema` was set. */
-  hasSchema: boolean;
-  supportsJsonObjectMode: boolean;
-}
-
-/**
- * Whether to request and parse JSON. `jsonMode` defaults to off with `tools`, since forcing JSON
- * alongside tool calls is unreliable, and on otherwise. Clients without real `json_object` support
- * throw on an explicit `jsonMode: true` or a `schema` without `jsonSchema`, but quietly fall back
- * to text for the default. Throws `invalid_params` when `schema` is set but no JSON is requested.
- */
-export function resolveJsonMode(params: ResolveJsonModeParams): boolean {
-  const { jsonModeExplicit, hasTools, jsonSchema, hasSchema, supportsJsonObjectMode } = params;
-
-  const jsonMode = jsonModeExplicit ?? !hasTools;
-
-  if (!supportsJsonObjectMode && !jsonSchema && jsonModeExplicit === true) {
-    throw new LLMError(
-      'jsonMode: true was set explicitly, but this client does not support ' +
-        '`response_format: "json_object"` (see LLMClient.supportsJsonObjectMode). Neither ' +
-        'Anthropic nor Bedrock has a field that mechanically guarantees JSON output for this ' +
-        'mode. Use `jsonSchema` instead, which maps to a real constraint on both.',
-      'invalid_params',
-    );
-  }
-
-  if (!supportsJsonObjectMode && !jsonSchema && jsonModeExplicit === undefined && hasSchema) {
-    throw new LLMError(
-      '`schema` was provided, which requires JSON output to validate against, but this client ' +
-        'does not support `response_format: "json_object"` (see LLMClient.supportsJsonObjectMode) ' +
-        'and no `jsonSchema` was set. Neither Anthropic nor Bedrock has a field that mechanically ' +
-        'guarantees JSON output without one. Use `jsonSchema` instead, which maps to a real ' +
-        'constraint on both and still runs `schema` against its parsed result.',
-      'invalid_params',
-    );
-  }
-
-  // The default `jsonMode` falls back to text on clients without `json_object`, so `llm.call({
-  // userContent })` works everywhere.
-  const jsonModeEffective =
-    !supportsJsonObjectMode && !jsonSchema && jsonModeExplicit === undefined ? false : jsonMode;
-
-  const useJson = jsonModeEffective || Boolean(jsonSchema);
-
-  if (hasSchema && !useJson) {
-    throw new LLMError(
-      'schema was provided but jsonMode: false disables JSON parsing, so nothing would validate it. Remove jsonMode: false, set jsonSchema, or remove schema.',
-      'invalid_params',
-    );
-  }
-
-  return useJson;
 }
 
 /** A native `jsonSchema` when given, else `json_object` when JSON is wanted, else no format. */

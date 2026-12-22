@@ -55,7 +55,7 @@ If you already have an SDK instance shaped close to OpenAI's, or you want full c
 
 ```ts
 interface LLMClient {
-  /** Defaults to true; set false if this provider can't guarantee JSON output mode. */
+  /** Defaults to true; set false if this provider has no JSON mode, so `schema` is sent as a JSON Schema. */
   supportsJsonObjectMode?: boolean;
   /** Defaults to true; set false if this provider's token rate limit skips cache reads. */
   cacheReadsCountTowardRateLimit?: boolean;

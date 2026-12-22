@@ -39,10 +39,9 @@ validator's `safeParse` returned in its `error` field, so validators other than 
 their own error shape rather than being forced into Zod's.
 
 <Callout type="warn">
-  `schema` only runs against parsed JSON, which requires `jsonMode: true` (the default) or
-  `jsonSchema` to be set. On Anthropic and Bedrock, which have no native `json_object`-style
-  constraint, `schema` without `jsonSchema` still validates client-side but with no provider-level
-  guarantee the output is valid JSON in the first place.
+  Anthropic and Bedrock need a JSON Schema. VernLLM makes one from Zod 4.2 and later, and from any
+  validator with a Standard JSON Schema output. For other validators, including the wrappers below,
+  pass `jsonSchema` next to `schema`, or the call throws `unsupported_capability`.
 </Callout>
 
 <Callout>

@@ -38,7 +38,7 @@ const llm = new VernLLM({
   model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
 });
 
-const text = await llm.call({ userContent: 'Say hello.', jsonMode: false });
+const text = await llm.call({ userContent: 'Say hello.' });
 ```
 
 Pass `maxAttempts: 1` so vern-llm's retries are the only ones. If the SDK would still retry on its own, `fromBedrock` logs a warning once per process, since those retries are hidden from the breaker, the rate limiter, and your events.

@@ -20,11 +20,13 @@ describe('VernLLM workflow, circuit breaker ignores caller side errors', () => {
     });
 
     for (let i = 0; i < 3; i++) {
-      await expect(llm.call({ userContent: 'u' })).rejects.toMatchObject({ status: 400 });
+      await expect(llm.call({ jsonMode: true, userContent: 'u' })).rejects.toMatchObject({
+        status: 400,
+      });
     }
 
     expect(llm.getCircuitState()).toBe('closed');
-    await expect(llm.call({ userContent: 'u' })).resolves.toEqual({ ok: true });
+    await expect(llm.call({ jsonMode: true, userContent: 'u' })).resolves.toEqual({ ok: true });
     expect(create).toHaveBeenCalledTimes(4);
   });
 

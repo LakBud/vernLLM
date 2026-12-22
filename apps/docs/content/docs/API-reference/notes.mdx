@@ -7,8 +7,9 @@ description: Requirements and caveats for vern-llm, including Node 20 support, n
 - Non retryable status codes (default `400, 401, 402, 403, 404, 413, 422`) fail fast instead of consuming a retry and are reported as `LLMError('api', status)`.
 - An already aborted `signal` rejects immediately with `LLMError('aborted')` before any request is dispatched.
 - Per attempt timeouts throw `LLMError('timeout')` and can be retried like other transient failures.
-- `jsonMode: false` skips JSON parsing entirely and returns the raw string.
-- `jsonMode` defaults to `false`, not `true`, on any call that sets `tools`.
+- A call returns text unless `schema`, `jsonSchema`, or `jsonMode: true` asks for JSON.
+- With `tools`, `schema` does not turn JSON on by itself. Set `jsonMode: true` or `jsonSchema` next to it.
+- Every target a call may reach is checked before the first one is contacted. One that can't return the JSON asked for fails the call with `unsupported_capability`. See [Structured Output](/docs/core/structured-output#the-same-result-from-every-provider).
 - `tools` and `schema` are never mutually exclusive, on any provider; `schema` only validates parsed JSON text and never touches request fields tool calling uses. `tools` and `jsonSchema` are mutually exclusive by default on Anthropic and Bedrock only, and throw `LLMError('invalid_params', { code: 'unsupported_capability' })` if combined there, except on models opted into `nativeStructuredOutputModels`. Gemini and OpenAI-compatible clients never restrict `tools` + `jsonSchema` at all. See [Structured Output](/docs/core/structured-output#combining-with-tools).
 - `fromFetch` supports tool calling: `mapResponse` can return a `toolCalls` array (id/name/JSON-encoded-arguments-string) alongside `content`, translated into the same `WireToolCall` shape every other adapter produces.
 - `stream: true` requires the underlying client/adapter to implement `createStream`. A client that doesn't throws a clear `LLMError('invalid_params', { code: 'unsupported_capability' })` rather than a confusing runtime failure.

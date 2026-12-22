@@ -17,7 +17,7 @@ describe('VernLLM, rateLimit option', () => {
     const { client } = createMockClient([jsonResponse({ ok: true })]);
     const llm = new VernLLM({ client, model: 'gpt-4o' });
 
-    const result = await llm.call<{ ok: boolean }>({ userContent: 'hi' });
+    const result = await llm.call<{ ok: boolean }>({ jsonMode: true, userContent: 'hi' });
     expect(result).toEqual({ ok: true });
   });
 
@@ -61,13 +61,13 @@ describe('VernLLM, rateLimit option', () => {
       onEvent: (event) => events.push(event),
     });
 
-    const first = llm.call<{ n: number }>({ userContent: 'one' });
+    const first = llm.call<{ n: number }>({ jsonMode: true, userContent: 'one' });
 
     // Give the first call's mock a moment to actually start (and thereby
     // hold the only concurrency slot) before firing the second.
     await new Promise((r) => setTimeout(r, 10));
 
-    const second = llm.call<{ n: number }>({ userContent: 'two' });
+    const second = llm.call<{ n: number }>({ jsonMode: true, userContent: 'two' });
 
     await new Promise((r) => setTimeout(r, 10));
     resolveFirst();
@@ -288,7 +288,7 @@ describe('VernLLM, rateLimit option', () => {
       // Succeeds either way: even a correctly-ungrown ceiling of 1 has
       // refilled to `available: 1` by now. This call alone doesn't
       // prove anything; it's the setup for the real assertion below.
-      const second = await llm.call<{ n: number }>({ userContent: 'two' });
+      const second = await llm.call<{ n: number }>({ jsonMode: true, userContent: 'two' });
       expect(second).toEqual({ n: 2 });
       expect(calls).toHaveLength(2);
 
@@ -499,7 +499,7 @@ describe('VernLLM, rateLimit option', () => {
 
       const llm = new VernLLM({ client, model: 'gpt-4o', rateLimit: custom });
 
-      const result = await llm.call<{ ok: boolean }>({ userContent: 'hi' });
+      const result = await llm.call<{ ok: boolean }>({ jsonMode: true, userContent: 'hi' });
 
       expect(result).toEqual({ ok: true });
       expect(acquire).toHaveBeenCalledTimes(1);
@@ -530,7 +530,7 @@ describe('VernLLM, rateLimit option', () => {
         fallback: { client: fallbackClient, model: 'gpt-4o-mini', rateLimit: shared },
       });
 
-      const result = await llm.call<{ ok: boolean }>({ userContent: 'hi' });
+      const result = await llm.call<{ ok: boolean }>({ jsonMode: true, userContent: 'hi' });
 
       expect(result).toEqual({ ok: true });
       // One acquire for the failed primary attempt, one for the

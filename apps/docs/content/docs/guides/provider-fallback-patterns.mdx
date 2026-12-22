@@ -302,7 +302,7 @@ const llm = new VernLLM({
   },
 });
 
-const result = await llm.call({ userContent: 'ping', jsonMode: false });
+const result = await llm.call({ userContent: 'ping' });
 // Should succeed, answered by the fallback target.
 ```
 

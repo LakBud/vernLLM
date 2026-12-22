@@ -37,6 +37,10 @@ import {
   LLMError,
   defaultFallbackOn,
   type CachedCallParams,
+  type CachedSchemaCallParams,
+  type CachedStreamSchemaCallParams,
+  type SchemaCallParams,
+  type StreamSchemaCallParams,
   type CachedStreamCallParams,
   type CachedStreamConditionalToolCallParams,
   type CachedStreamConditionalStringToolCallParams,
@@ -243,7 +247,12 @@ export class VernLLM {
 
   async call(params: StreamJsonModeEnabledCallParams): Promise<StreamCallResult<JsonValue>>;
 
-  async call<T = unknown>(params: StreamEnabledCallParams<T>): Promise<StreamCallResult<T>>;
+  async call<T = unknown>(params: StreamSchemaCallParams<T>): Promise<StreamCallResult<T>>;
+
+  // Whether JSON was asked for is only known at runtime, so the result may be text.
+  async call<T = unknown>(
+    params: StreamEnabledCallParams<T>,
+  ): Promise<StreamCallResult<T | string>>;
 
   async call<T = unknown, const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
     params: ToolsDisabledCallParams<T, Tools>,
@@ -265,7 +274,9 @@ export class VernLLM {
 
   async call(params: JsonModeEnabledCallParams): Promise<JsonValue>;
 
-  async call<T = unknown>(params: CallParams<T>): Promise<T>;
+  async call<T = unknown>(params: SchemaCallParams<T>): Promise<T>;
+
+  async call<T = unknown>(params: CallParams<T>): Promise<T | string>;
 
   async call<T = unknown>(
     params: CallParams<T>,
@@ -385,7 +396,9 @@ export class VernLLM {
     params: CachedStreamJsonModeEnabledCallParams,
   ): Promise<StreamCallResult<JsonValue>>;
 
-  async cachedCall<T>(params: CachedStreamCallParams<T>): Promise<StreamCallResult<T>>;
+  async cachedCall<T>(params: CachedStreamSchemaCallParams<T>): Promise<StreamCallResult<T>>;
+
+  async cachedCall<T>(params: CachedStreamCallParams<T>): Promise<StreamCallResult<T | string>>;
 
   async cachedCall<T, const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
     params: CachedToolCallParams<T, Tools>,
@@ -403,7 +416,9 @@ export class VernLLM {
 
   async cachedCall(params: CachedJsonModeEnabledCallParams): Promise<JsonValue>;
 
-  async cachedCall<T>(params: CachedCallParams<T>): Promise<T>;
+  async cachedCall<T>(params: CachedSchemaCallParams<T>): Promise<T>;
+
+  async cachedCall<T>(params: CachedCallParams<T>): Promise<T | string>;
 
   async cachedCall<T>(
     params:

@@ -189,7 +189,7 @@ describe.concurrent('redisCircuitBreaker prepare and readState, real Redis', () 
         circuitBreaker: breaker,
       });
 
-      await expect(llm.call({ userContent: 'hi' })).resolves.toEqual({ ok: true });
+      await expect(llm.call({ userContent: 'hi', jsonMode: true })).resolves.toEqual({ ok: true });
       await waitUntil(async () => (await llm.readCircuitStates())[0]?.state === 'closed');
     });
 
@@ -223,7 +223,7 @@ describe.concurrent('redisCircuitBreaker prepare and readState, real Redis', () 
       const llm = new VernLLM({ client: okClient(), model: 'm', logger, circuitBreaker: breaker });
 
       const started = Date.now();
-      await expect(llm.call({ userContent: 'hi' })).resolves.toEqual({ ok: true });
+      await expect(llm.call({ userContent: 'hi', jsonMode: true })).resolves.toEqual({ ok: true });
 
       expect(Date.now() - started).toBeLessThan(1500);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('longer than 100ms'));
@@ -236,7 +236,7 @@ describe.concurrent('redisCircuitBreaker prepare and readState, real Redis', () 
       spyOnScripts(redis).mockRejectedValue(new Error('Redis is down'));
       const llm = new VernLLM({ client: okClient(), model: 'm', logger, circuitBreaker: breaker });
 
-      await expect(llm.call({ userContent: 'hi' })).resolves.toEqual({ ok: true });
+      await expect(llm.call({ userContent: 'hi', jsonMode: true })).resolves.toEqual({ ok: true });
 
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('Redis is down'));
     });

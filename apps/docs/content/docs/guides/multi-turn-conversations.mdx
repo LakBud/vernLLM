@@ -126,13 +126,12 @@ import type { ConversationTurn } from 'vern-llm';
 
 const history: ConversationTurn[] = [];
 
-const first = await llm.call({ userContent: 'What is Rust?', jsonMode: false });
+const first = await llm.call({ userContent: 'What is Rust?' });
 history.push({ role: 'user', content: 'What is Rust?' }, { role: 'assistant', content: first });
 
 const response = await llm.call({
   history,
   userContent: 'What makes it memory safe?',
-  jsonMode: false,
 });
 history.push(
   { role: 'user', content: 'What makes it memory safe?' },

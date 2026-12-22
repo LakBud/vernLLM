@@ -135,7 +135,9 @@ describe('VernLLM.call, reserveUsage/refundUsage', () => {
     const { client } = createMockClient([jsonResponse({ ok: true })]);
     const llm = new VernLLM({ client, model: 'm' });
 
-    await expect(llm.call({ systemPrompt: 's', userContent: 'u' })).resolves.toEqual({ ok: true });
+    await expect(
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }),
+    ).resolves.toEqual({ ok: true });
   });
 
   describe('across retries', () => {

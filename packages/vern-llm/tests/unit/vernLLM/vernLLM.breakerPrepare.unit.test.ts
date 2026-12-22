@@ -85,7 +85,7 @@ describe('VernLLM awaits the breaker prepare hook before assertClosed', () => {
       model: 'm',
       logger: log,
       circuitBreaker: breaker,
-    }).call({ userContent: 'x' });
+    }).call({ jsonMode: true, userContent: 'x' });
 
     expect(result).toEqual({ ok: true });
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('redis down'));
@@ -102,7 +102,7 @@ describe('VernLLM awaits the breaker prepare hook before assertClosed', () => {
       model: 'm',
       logger: log,
       circuitBreaker: breaker,
-    }).call({ userContent: 'x' });
+    }).call({ jsonMode: true, userContent: 'x' });
     await vi.advanceTimersByTimeAsync(200);
 
     await expect(pending).resolves.toEqual({ ok: true });
@@ -145,7 +145,9 @@ describe('VernLLM awaits the breaker prepare hook before assertClosed', () => {
       },
     });
 
-    await expect(llm.call({ userContent: 'x' })).resolves.toEqual({ from: 'fallback' });
+    await expect(llm.call({ jsonMode: true, userContent: 'x' })).resolves.toEqual({
+      from: 'fallback',
+    });
     expect(primaryBreaker.breaker.prepare).toHaveBeenCalledTimes(1);
     expect(fallbackBreaker.breaker.prepare).toHaveBeenCalledTimes(1);
   });

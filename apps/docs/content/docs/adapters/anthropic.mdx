@@ -33,19 +33,16 @@ const llm = new VernLLM({
   direct Anthropic equivalent).
 </Callout>
 
-Without `jsonSchema`, whether an unset `json_object` mode throws or is silently downgraded to plain
-text depends on what else the call is asking for:
+Without `jsonSchema`:
 
-- **A plain call** (`llm.call({ userContent })`, no `schema`, no explicit `jsonMode`) is silently
-  treated as plain text: `json_object` is never sent, and the response comes back unparsed. This
-  keeps the common, no-config case working exactly as before.
-- **An explicit `jsonMode: true`** throws `LLMError('invalid_params')` before the request is sent,
-  since that's a caller deliberately asking for a guarantee Anthropic can't provide.
-- **`schema` (Zod-style client-side validation) without `jsonSchema`**, whether or not `jsonMode`
-  is set explicitly, also throws `LLMError('invalid_params')`: `schema` needs JSON output to
-  validate against, so an implicit request for JSON is treated the same as an explicit one rather
-  than silently downgraded, which would skip validation instead of running it. Use `jsonSchema`
-  instead: it maps to a real constraint and still runs `schema` against its parsed result.
+- **A plain call** answers in text.
+- **`schema` alone** is sent as a JSON Schema made from it, and your `schema` validates the answer.
+- **`jsonMode: true` alone** throws `LLMError('invalid_params')`, code `unsupported_capability`,
+  before anything is sent.
+
+See [The same result from every
+provider](/docs/core/structured-output#the-same-result-from-every-provider) for which schemas can be
+converted.
 
 ## Tool calling
 

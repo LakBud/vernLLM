@@ -64,7 +64,7 @@ import { loggerMiddleware, memorySink } from 'vern-llm-logger';
 const sink = memorySink();
 const llm = new VernLLM({ client, model: 'gpt-4o', middleware: [loggerMiddleware({ sink })] });
 
-await llm.call({ userContent: 'hi', jsonMode: false });
+await llm.call({ userContent: 'hi' });
 
 const { entry } = sink.entries[0]!;
 expect(entry).toMatchObject({ kind: 'call', outcome: 'ok' });
