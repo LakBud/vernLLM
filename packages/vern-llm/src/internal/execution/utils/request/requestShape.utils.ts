@@ -1,4 +1,5 @@
 import { LLMError } from '../../../../types/errors.js';
+import { describeError } from '../errors.utils.js';
 import { toWireToolCalls } from '../wire.utils.js';
 
 import type {
@@ -15,6 +16,34 @@ import type {
  */
 export function serializeAssistantContent(content: AssistantContent): string {
   return typeof content === 'string' ? content : JSON.stringify(content);
+}
+
+/**
+ * Something the caller passed that can't become a request, such as a `BigInt` in a tool result. Left
+ * as a raw throw it would be retried and count against a provider that was never asked.
+ */
+export function unbuildableRequest(error: unknown): LLMError {
+  if (error instanceof LLMError) return error;
+
+  return new LLMError(`The request could not be built: ${describeError(error)}`, 'invalid_params', {
+    cause: error,
+  });
+}
+
+/** `params` with its own copy of `history`, so what the caller does to theirs can't reach a retry. */
+export function withOwnHistory<P extends Pick<CallParams<unknown>, 'history'>>(params: P): P {
+  // History may come from untyped code. A malformed one is left for the request to reject.
+  if (!Array.isArray(params.history)) return params;
+
+  return { ...params, history: params.history.map(copyTurn) };
+}
+
+/** Copies a plain object only: spreading a class instance would drop what its getters return. */
+function copyTurn<T>(turn: T): T {
+  if (!turn) return turn;
+
+  const prototype: unknown = Object.getPrototypeOf(turn);
+  return prototype === Object.prototype || prototype === null ? { ...turn } : turn;
 }
 
 /**

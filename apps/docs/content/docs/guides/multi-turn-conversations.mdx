@@ -143,6 +143,10 @@ The model can answer each follow-up because the growing `history` array is sent 
 request. Typing `history` as `ConversationTurn[]` up front also covers assistant content that's a
 parsed `JsonValue`, not just a string, so pushing a `jsonMode: true` result needs no extra casting.
 
+A call copies the array and its plain object turns when it starts, so pushing to the array or editing
+a plain turn while it runs never changes what a retry or fallback sends. A class instance turn, such
+as an ORM document, is passed as it is.
+
 ## History validation
 
 VernLLM validates history before sending a request.
@@ -152,6 +156,8 @@ History must:
 - Only contain `user`, `assistant`, and `tool` roles.
 - Alternate between user and assistant turns, the same as before.
 - End with either an `assistant` turn without tool calls, or a completed `tool` turn.
+- Hold only tool arguments and results that JSON can carry. A `BigInt` or a circular object is
+  rejected as `invalid_params`.
 
 The current `userContent` is always appended after the history, so the final history entry cannot
 be a user turn.

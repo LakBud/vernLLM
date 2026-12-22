@@ -188,7 +188,7 @@ around three things:
 - [Circuit Breaker](/docs/core/circuit-breaker): stop sending to a provider that is already down
 - [Retry Budget](/docs/core/retry-budget): keep an outage from turning into a retry storm
 - [Rate Limiting](/docs/core/rate-limiting): queue under your provider's request and token limits
-- [Caching](/docs/core/caching): stampede safe, and a broken cache never fails a call
+- [Caching](/docs/core/caching): stampede safe, and a failing `get` or `set` never fails a call
 
 **Observability**
 

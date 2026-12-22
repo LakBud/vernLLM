@@ -1,8 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { type CacheAdapter, type VernLLMEvent } from '../../src/types/index.js';
+import {
+  InMemoryCacheAdapter,
+  type CacheAdapter,
+  type VernLLMEvent,
+} from '../../src/types/index.js';
 import { VernLLM } from '../../src/vernLLM.js';
-import { createMockClient, jsonResponse } from '../helpers.js';
+import {
+  createMockClient,
+  createMockStreamingClient,
+  jsonResponse,
+  textResponse,
+} from '../helpers.js';
+
+import type { Logger } from '../../src/logger.js';
 
 describe('cachedCall workflow integration', () => {
   it('does not call underlying LLM after cache hit', async () => {
@@ -149,10 +160,605 @@ describe('cachedCall workflow integration', () => {
         call: { jsonMode: true, userContent: 'hi', context: context as never },
       });
 
-      await expect(llm.cachedCall(params([1]))).rejects.toMatchObject({ code: 'invalid_context' });
-      await expect(llm.cachedCall(params({ tenantId: 'A' }))).resolves.toEqual({ ok: true });
+      await expect(llm.cachedCall(params([1]))).rejects.toMatchObject({
+        code: 'invalid_context',
+      });
+      await expect(llm.cachedCall(params({ tenantId: 'A' }))).resolves.toEqual({
+        ok: true,
+      });
 
       expect(create).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+const never = <T>() => new Promise<T>(() => {});
+const miss = async () => ({ hit: false, value: null });
+const params = (extra: { deadlineMs?: number; stream?: boolean } = {}) => ({
+  cacheKey: 'k',
+  ttl: 60,
+  call: { userContent: 'hi', ...extra },
+});
+
+function build(cache: CacheAdapter, logger: Logger | 'silent' = 'silent') {
+  const { client, create } = createMockClient([textResponse('first'), textResponse('second')]);
+  return { llm: new VernLLM({ client, model: 'test', cache, logger }), create };
+}
+
+const streaming = (delta: string) =>
+  createMockStreamingClient([[{ type: 'text-delta', delta }]]).client;
+
+describe('cachedCall with a slow or dead cache read', () => {
+  const dead: Array<[string, CacheAdapter]> = [
+    ['get', { get: () => never(), set: async () => {} }],
+    ['resolveKey', { get: miss, set: async () => {}, resolveKey: () => never() }],
+  ];
+
+  describe.each(dead)('%s never settles', (_name, cache) => {
+    it('ends at the deadline', async () => {
+      const { llm, create } = build(cache);
+
+      await expect(llm.cachedCall(params({ deadlineMs: 20 }))).rejects.toMatchObject({
+        type: 'aborted',
+        code: 'deadline_exceeded',
+      });
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it("ends on the caller's signal, for a stream too, reserving nothing", async () => {
+      const { llm, create } = build(cache);
+      const controller = new AbortController();
+      const reserveUsage = vi.fn();
+      const plain = llm.cachedCall({
+        ...params(),
+        signal: controller.signal,
+        reserveUsage,
+      });
+      const streamed = llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 60,
+        reserveUsage,
+        call: { userContent: 'hi', stream: true, signal: controller.signal },
+      });
+
+      setTimeout(() => controller.abort(), 10);
+
+      await expect(plain).rejects.toMatchObject({ type: 'aborted' });
+      await expect(streamed).rejects.toMatchObject({ type: 'aborted' });
+      expect(reserveUsage).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    });
+  });
+
+  it('lets one caller leave a slow read without ending it for another', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { llm, create } = build({
+      get: () => gate.then(miss),
+      set: async () => {},
+    });
+    const controller = new AbortController();
+
+    const leaver = llm.cachedCall({ ...params(), signal: controller.signal });
+    const stayer = llm.cachedCall(params());
+    controller.abort();
+    await expect(leaver).rejects.toMatchObject({ type: 'aborted' });
+    release();
+
+    await expect(stayer).resolves.toBe('first');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops a rerun at the deadline while its resolveKey hangs, keeping the first answer', async () => {
+    let lookups = 0;
+    const cache: CacheAdapter = {
+      get: miss,
+      set: async () => {},
+      // cachedCall and the cache path look the key up once each, then the rerun does.
+      resolveKey: (key) => (++lookups > 2 ? never() : Promise.resolve(key)),
+    };
+
+    for (const stream of [false, true]) {
+      lookups = 0;
+      const { client } = createMockClient([textResponse('first')]);
+      const llm = new VernLLM({
+        client: stream ? streaming('first') : client,
+        model: 'test',
+        cache,
+        logger: 'silent',
+        middleware: [
+          {
+            name: 'again',
+            reruns: true,
+            wrap: async (_request, next) => {
+              await next();
+              return next.again!();
+            },
+          },
+        ],
+      });
+
+      const result = await llm.cachedCall(params({ deadlineMs: 50, stream }));
+
+      if (typeof result === 'string') expect(result).toBe('first');
+      else await expect(result.finalResult).resolves.toBe('first');
+      expect(lookups).toBe(3);
+    }
+  });
+
+  it('rejects a hit for a caller that had already left', async () => {
+    const { llm } = build({
+      get: async () => ({ hit: true, value: 'stored' }),
+      set: async () => {},
+    });
+
+    await expect(
+      llm.cachedCall({ ...params(), signal: AbortSignal.abort() }),
+    ).rejects.toMatchObject({ type: 'aborted' });
+  });
+
+  it('passes on a resolveKey failure when nobody left', async () => {
+    const { llm } = build({
+      get: miss,
+      set: async () => {},
+      resolveKey: async () => {
+        throw new Error('embed down');
+      },
+    });
+
+    await expect(llm.cachedCall(params({ deadlineMs: 1_000 }))).rejects.toThrow('embed down');
+  });
+});
+
+describe('cachedCall does not wait for a cache write', () => {
+  const hung = (): CacheAdapter => ({
+    get: miss,
+    set: () => never(),
+    delete: async () => {},
+  });
+
+  it('returns the answer while the write hangs', async () => {
+    const { llm } = build(hung());
+
+    await expect(llm.cachedCall(params())).resolves.toBe('first');
+  });
+
+  it('resolves finalResult while the write hangs, on a miss and on a rerun', async () => {
+    const llm = new VernLLM({
+      client: streaming('streamed'),
+      model: 'test',
+      cache: hung(),
+      logger: 'silent',
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next, ctx) => {
+            const first = await next();
+            return ctx.context?.again ? next.again!() : first;
+          },
+        },
+      ],
+    });
+
+    for (const again of [false, true]) {
+      const { chunks, finalResult } = await llm.cachedCall({
+        cacheKey: `k${again}`,
+        ttl: 60,
+        call: { userContent: 'hi', stream: true, context: { again } },
+      });
+      for await (const _chunk of chunks);
+
+      await expect(finalResult).resolves.toBe('streamed');
+    }
+  });
+
+  it('serves the answer to the next caller as a hit while the write is in flight', async () => {
+    const { llm, create } = build(hung());
+    const reserveUsage = vi.fn();
+    await llm.cachedCall(params());
+
+    await expect(llm.cachedCall({ ...params(), reserveUsage })).resolves.toBe('first');
+    const { chunks, finalResult } = await llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: { userContent: 'hi', stream: true },
+    });
+
+    await expect(finalResult).resolves.toBe('first');
+    for await (const chunk of chunks) {
+      expect(chunk).toEqual({ type: 'text-delta', delta: 'first' });
+    }
+    expect(reserveUsage).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('serves it to a read that began before the write landed and missed', async () => {
+    let written!: () => void;
+    let answer!: () => void;
+    let reads = 0;
+    const { llm, create } = build({
+      get: () =>
+        ++reads === 1 ? miss() : new Promise((resolve) => (answer = () => resolve(miss()))),
+      set: () => new Promise<void>((resolve) => (written = resolve)),
+    });
+    await llm.cachedCall(params());
+
+    const second = llm.cachedCall(params());
+    await vi.waitFor(() => expect(reads).toBe(2));
+    written();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    answer();
+
+    await expect(second).resolves.toBe('first');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['rejects', () => Promise.reject(new Error('write boom'))],
+    [
+      'throws',
+      () => {
+        throw new Error('write boom');
+      },
+    ],
+  ])('logs a write that %s and calls the provider again', async (_name, set) => {
+    const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const { llm, create } = build({ get: miss, set }, logger);
+
+    await llm.cachedCall(params());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+    expect(logger.warn).toHaveBeenCalledWith('[VernLLM] cache write failed: write boom');
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['after 5 seconds', 60, 5_000],
+    ['at its ttl when that is sooner', 2, 2_000],
+    ['at once with a ttl of 0', 0, 0],
+  ])('stops serving the answer of a hung write %s', async (_name, ttl, heldMs) => {
+    vi.useFakeTimers();
+    try {
+      const { llm, create } = build(hung());
+      const call = () => llm.cachedCall({ ...params(), ttl });
+      await call();
+
+      if (heldMs) {
+        await vi.advanceTimersByTimeAsync(heldMs - 1);
+        await expect(call()).resolves.toBe('first');
+        await vi.advanceTimersByTimeAsync(1);
+      }
+
+      await expect(call()).resolves.toBe('second');
+      expect(create).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('deleteCache drops the answer and deletes after the write lands', async () => {
+    const inner = new InMemoryCacheAdapter();
+    let land!: () => void;
+    const gate = new Promise<void>((resolve) => (land = resolve));
+    const { llm, create } = build({
+      get: (key) => inner.get(key),
+      set: (key, value, ttl) => gate.then(() => inner.set(key, value, ttl)),
+      delete: (key) => inner.delete(key),
+    });
+    await llm.cachedCall(params());
+
+    const deleted = llm.deleteCache('k');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const duringDelete = llm.cachedCall(params());
+    await expect(duringDelete).resolves.toBe('second');
+    land();
+    await deleted;
+
+    expect((await inner.get('k')).value).not.toBe('first');
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('deleteCache does not wait on a hung write forever', async () => {
+    vi.useFakeTimers();
+    try {
+      const cache = hung();
+      const remove = vi.spyOn(cache, 'delete' as never);
+      const { llm } = build(cache);
+      await llm.cachedCall(params());
+
+      const deleted = llm.deleteCache('k');
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      await expect(deleted).resolves.toBeUndefined();
+      expect(remove).toHaveBeenCalledWith('k');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('writes a rerun answer after the one it replaces', async () => {
+    const written: unknown[] = [];
+    let land!: () => void;
+    const { client } = createMockClient([textResponse('first'), textResponse('second')]);
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      cache: {
+        get: miss,
+        set: async (_key, value) => {
+          if (value === 'first') {
+            await new Promise<void>((resolve) => (land = resolve));
+          }
+          written.push(value);
+        },
+      },
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next) => {
+            await next();
+            return next.again!();
+          },
+        },
+      ],
+    });
+
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+    expect(written).toEqual([]);
+    land();
+
+    await vi.waitFor(() => expect(written).toEqual(['first', 'second']));
+  });
+});
+
+/** A store whose writes land only when told to, in whatever order the test picks. */
+function manualStore() {
+  const inner = new InMemoryCacheAdapter();
+  const writes: Array<{ value: unknown; land: () => Promise<void> }> = [];
+  const cache: CacheAdapter = {
+    get: (key) => inner.get(key),
+    set: (key, value) =>
+      new Promise<void>((resolve) =>
+        writes.push({
+          value,
+          land: async () => {
+            await inner.set(key, value, 60);
+            resolve();
+          },
+        }),
+      ),
+    delete: (key) => inner.delete(key),
+  };
+  return { inner, cache, writes };
+}
+
+describe('cachedCall with a write slower than its ttl', () => {
+  it('deleteCache still waits for it', async () => {
+    vi.useFakeTimers();
+    try {
+      const { inner, cache, writes } = manualStore();
+      const { llm } = build(cache);
+      await llm.cachedCall({ ...params(), ttl: 1 });
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      const deleted = llm.deleteCache('k');
+      await vi.advanceTimersByTimeAsync(0);
+      await writes[0]!.land();
+      await deleted;
+
+      expect((await inner.get('k')).hit).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a newer write still waits for it', async () => {
+    vi.useFakeTimers();
+    try {
+      const { cache, writes } = manualStore();
+      const { llm } = build(cache);
+      const call = () => llm.cachedCall({ ...params(), ttl: 1 });
+      await call();
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      await expect(call()).resolves.toBe('second');
+      expect(writes).toHaveLength(1);
+      await writes[0]!.land();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes.map((write) => write.value)).toEqual(['first', 'second']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives a queued write its 5 seconds from when it starts, and skips replaced ones', async () => {
+    vi.useFakeTimers();
+    try {
+      const { cache, writes } = manualStore();
+      const { client } = createMockClient([
+        textResponse('first'),
+        textResponse('second'),
+        textResponse('third'),
+      ]);
+      const llm = new VernLLM({ client, model: 'test', cache, logger: 'silent' });
+      const call = () => llm.cachedCall({ ...params(), ttl: 1 });
+      for (let i = 0; i < 3; i++) {
+        await call();
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+
+      // The first write is given up on at 5 seconds, then only the newest one starts.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(writes.map((write) => write.value)).toEqual(['first', 'third']);
+
+      // Still waited on 4 seconds after it started.
+      await vi.advanceTimersByTimeAsync(4_000);
+      let deleted = false;
+      const deleting = llm.deleteCache('k').then(() => (deleted = true));
+      await vi.advanceTimersByTimeAsync(999);
+      expect(deleted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await deleting;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('cachedCall serving an answer whose write is pending', () => {
+  const items = () => createMockClient([jsonResponse({ items: [1] })]).client;
+  const json = { cacheKey: 'k', ttl: 60, call: { userContent: 'hi', jsonMode: true as const } };
+  const mutate = (value: unknown) => (value as { items: number[] }).items.push(2);
+
+  it('gives each caller its own copy', async () => {
+    const { cache } = manualStore();
+    const llm = new VernLLM({ client: items(), model: 'test', cache, logger: 'silent' });
+
+    const first = await llm.cachedCall(json);
+    mutate(first);
+    const second = await llm.cachedCall(json);
+    expect(second).toEqual({ items: [1] });
+    mutate(second);
+    await expect(llm.cachedCall(json)).resolves.toEqual({ items: [1] });
+  });
+
+  it('copies before the first caller gets the value of a stream', async () => {
+    const { cache } = manualStore();
+    const llm = new VernLLM({
+      client: streaming('{"items":[1]}'),
+      model: 'test',
+      cache,
+      logger: 'silent',
+    });
+    const stream = () => llm.cachedCall({ ...json, call: { ...json.call, stream: true } });
+
+    const first = await stream();
+    for await (const _chunk of first.chunks);
+    mutate(await first.finalResult);
+
+    await expect((await stream()).finalResult).resolves.toEqual({ items: [1] });
+  });
+
+  it('queues a copy of the answer, not the object the caller holds', async () => {
+    const { cache, writes } = manualStore();
+    const { client } = createMockClient([
+      jsonResponse({ items: [0] }),
+      jsonResponse({ items: [1] }),
+    ]);
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      cache,
+      logger: 'silent',
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next) => {
+            await next();
+            return next.again!();
+          },
+        },
+      ],
+    });
+
+    mutate(await llm.cachedCall(json));
+    await writes[0]!.land();
+
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]!.value).toEqual({ items: [1] });
+  });
+
+  it('still writes a queued answer it cannot copy', async () => {
+    const { cache, writes } = manualStore();
+    const { client } = createMockClient([jsonResponse({}), jsonResponse({})]);
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      cache,
+      logger: 'silent',
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next) => {
+            await next();
+            return next.again!();
+          },
+        },
+      ],
+    });
+
+    await llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: {
+        userContent: 'hi',
+        jsonMode: true,
+        schema: { safeParse: () => ({ success: true as const, data: new Answer() }) },
+      },
+    });
+    await writes[0]!.land();
+
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]!.value).toBeInstanceOf(Answer);
+  });
+
+  it('queues a write with a ttl of 0 behind a pending one without serving it', async () => {
+    const { cache, writes } = manualStore();
+    const { llm, create } = build(cache);
+    const call = () => llm.cachedCall({ ...params(), ttl: 0 });
+
+    await call();
+    await expect(call()).resolves.toBe('second');
+    await writes[0]!.land();
+
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  class Answer {
+    text = 'x';
+  }
+
+  it.each<[string, () => unknown]>([
+    ['a class instance', () => new Answer()],
+    ['a proxy', () => new Proxy({ text: 'x' }, {})],
+  ])('does not serve %s, which it cannot copy', async (_label, answer) => {
+    const { cache } = manualStore();
+    const { client, create } = createMockClient([jsonResponse({}), jsonResponse({})]);
+    const llm = new VernLLM({ client, model: 'test', cache, logger: 'silent' });
+    const typed = () =>
+      llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 60,
+        call: {
+          userContent: 'hi',
+          jsonMode: true,
+          schema: { safeParse: () => ({ success: true as const, data: answer() }) },
+        },
+      });
+
+    await typed();
+    await expect(typed()).resolves.toEqual(answer());
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('copies nothing when the write finishes at once', async () => {
+    const clone = vi.spyOn(globalThis, 'structuredClone');
+    try {
+      const inner = new InMemoryCacheAdapter();
+      const llm = new VernLLM({ client: items(), model: 'test', logger: 'silent', cache: inner });
+
+      await llm.cachedCall(json);
+
+      // The adapter's own copy on set.
+      expect(clone).toHaveBeenCalledTimes(1);
+    } finally {
+      clone.mockRestore();
+    }
   });
 });

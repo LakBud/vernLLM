@@ -3,6 +3,7 @@ import {
   buildResponseFormat,
   buildWireToolChoice,
   turnToWireMessages,
+  unbuildableRequest,
   validateHistory,
   validateTools,
 } from './utils/request/requestShape.utils.js';
@@ -42,6 +43,8 @@ export class RequestBuilder {
   private readonly defaultBudgetTokens?: number;
   private readonly supportsJsonObjectMode: boolean;
   private readonly adapterName?: string;
+  /** Schemas already known to serialize. Callers usually pass the same ones on every call. */
+  private readonly serializable = new WeakSet<object>();
 
   constructor(options: RequestBuilderOptions) {
     this.model = options.model;
@@ -60,6 +63,22 @@ export class RequestBuilder {
 
   /** Applies per-call defaults and shapes params into the client's request object. */
   build<T>(params: CallParams<T>) {
+    try {
+      return this.shape(params);
+    } catch (error) {
+      throw unbuildableRequest(error);
+    }
+  }
+
+  /** A provider SDK serializes the request as it sends it, too late to blame the caller. */
+  private assertSerializable(value: unknown): void {
+    if (typeof value !== 'object' || value === null || this.serializable.has(value)) return;
+
+    JSON.stringify(value);
+    this.serializable.add(value);
+  }
+
+  private shape<T>(params: CallParams<T>) {
     const {
       systemPrompt,
       userContent,
@@ -83,6 +102,8 @@ export class RequestBuilder {
     const responseFormat = buildResponseFormat(jsonSchema, useJson);
 
     validateHistory(history);
+    tools?.forEach((tool) => this.assertSerializable(tool.parameters));
+    this.assertSerializable(jsonSchema?.schema);
 
     const request = {
       model,

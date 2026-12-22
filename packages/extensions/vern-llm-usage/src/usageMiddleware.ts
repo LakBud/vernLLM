@@ -90,7 +90,7 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
     guard.warn(message),
   );
   const priceUsage = createUsagePricer(table, guard);
-  const { finish, observeStream } = createCallFinisher({
+  const { finish, finishAfterShared, observeStream } = createCallFinisher({
     guard,
     gate,
     warnings,
@@ -133,7 +133,7 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
         result = await next();
       } catch (error) {
         // A rejected call can still have spent tokens, reported as `usage_failure`.
-        await finish(call, undefined, false);
+        await finishAfterShared(call, undefined, false);
         // The exact error `next` threw, so callers see what they would without this entry.
         throw error;
       }
@@ -148,7 +148,7 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
         return result;
       }
 
-      await finish(call, result.cache, false, result.value);
+      await finishAfterShared(call, result.cache, false, result.value);
       return result;
     },
 

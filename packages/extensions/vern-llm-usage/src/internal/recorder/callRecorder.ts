@@ -216,14 +216,20 @@ export class CallRecorder {
   }
 
   /**
-   * The only exit: settles the call once. Later charges are dropped. A call with any unpriced
-   * charge is `'unpriced'` as a whole, since its cost is then a lower bound, and otherwise it is
-   * `'table'` if any charge was priced from the table, else `'reported'`.
+   * The only exit: settles the call once. Later charges are dropped.
    */
   commit(): CallSummary | undefined {
     if (this.ended) return undefined;
     this.ended = true;
+    return this.summary();
+  }
 
+  /**
+   * The cost recorded so far. A call with any unpriced charge is `'unpriced'` as a whole, since its
+   * cost is then a lower bound, and otherwise it is `'table'` if any charge was priced from the
+   * table, else `'reported'`.
+   */
+  summary(): CallSummary {
     const summary: CallSummary = {
       estimatedCostUsd: nanoToUsd(this.total),
       wastedUsd: nanoToUsd(this.wasted),
