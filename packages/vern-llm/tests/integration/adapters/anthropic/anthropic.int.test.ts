@@ -211,8 +211,8 @@ describe('Anthropic adapter integration', () => {
     );
   });
 
-  describe('json_object downgrade: a plain call (no jsonMode, no jsonSchema, no tools) still works on Anthropic', () => {
-    it('default jsonMode is silently downgraded to plain text, not sent as json_object and not thrown', async () => {
+  describe('output modes on a provider with no plain JSON mode', () => {
+    it('a plain call answers in text and sends no output format', async () => {
       const create = vi.fn<AnthropicClient['messages']['create']>(async () => ({
         content: [{ type: 'text', text: 'plain answer, not JSON' }],
         usage: { input_tokens: 5, output_tokens: 3 },
@@ -226,13 +226,11 @@ describe('Anthropic adapter integration', () => {
       const result = await llm.call<string>({ userContent: 'hi' });
 
       expect(result).toBe('plain answer, not JSON');
-      // No response_format was sent at all: the client can't honor
-      // json_object, so RequestBuilder never asks for it.
       expect(create.mock.calls[0]?.[0]).not.toHaveProperty('response_format');
       expect(create.mock.calls[0]?.[0]).not.toHaveProperty('output_config');
     });
 
-    it('an *explicit* jsonMode: true throws a clear invalid_params error instead of silently downgrading', async () => {
+    it('`jsonMode: true` alone throws a clear invalid_params error', async () => {
       const create = vi.fn();
 
       const llm = new VernLLM({
@@ -243,12 +241,13 @@ describe('Anthropic adapter integration', () => {
       await expect(llm.call({ userContent: 'hi', jsonMode: true })).rejects.toMatchObject({
         name: 'LLMError',
         type: 'invalid_params',
-        message: expect.stringMatching(/jsonMode: true.*does not support/i),
+        code: 'unsupported_capability',
+        message: expect.stringMatching(/jsonMode: true.*jsonSchema/),
       });
       expect(create).not.toHaveBeenCalled();
     });
 
-    it('jsonSchema still works normally, unaffected by the downgrade (real constraint, not json_object)', async () => {
+    it('jsonSchema still works normally, as a real constraint', async () => {
       const create = vi.fn<AnthropicClient['messages']['create']>(async () => ({
         content: [{ type: 'tool_use', id: 't1', name: 'answer', input: { ok: true } }],
         usage: { input_tokens: 5, output_tokens: 3 },
@@ -287,25 +286,35 @@ describe('Anthropic adapter integration', () => {
       expect(create).not.toHaveBeenCalled();
     });
 
-    it(
-      '`schema` without `jsonSchema` and without an explicit `jsonMode` (the default) also throws, ' +
-        'naming the real cause, instead of being silently downgraded to plain text like a schema-less ' +
-        'call, which would skip validation entirely and blame a `jsonMode: false` the caller never set',
-      async () => {
-        const create = vi.fn();
+    it.each([
+      ['claude-sonnet-4-5', 'a forced tool'],
+      ['claude-opus-5-5', 'native output'],
+    ])('`schema` alone is enforced on %s, through %s', async (model) => {
+      const create = vi.fn<AnthropicClient['messages']['create']>(async (body) => ({
+        content: (body as { tools?: unknown }).tools
+          ? [{ type: 'tool_use', id: 't1', name: 'response', input: { name: 'Ada' } }]
+          : [{ type: 'text', text: '{"name":"Ada"}' }],
+        usage: { input_tokens: 5, output_tokens: 3 },
+      }));
+      const llm = new VernLLM({ client: fromAnthropic({ messages: { create } }), model });
 
-        const llm = new VernLLM({
-          client: fromAnthropic({ messages: { create } } as never),
-          model: 'claude-x',
-        });
+      const result = await llm.call({ userContent: 'hi', schema: z.object({ name: z.string() }) });
 
-        await expect(llm.call({ userContent: 'hi', schema: z.object({}) })).rejects.toMatchObject({
-          name: 'LLMError',
-          type: 'invalid_params',
-          message: expect.stringMatching(/`schema` was provided.*does not support.*json_object/i),
-        });
-        expect(create).not.toHaveBeenCalled();
-      },
-    );
+      const schema = {
+        type: 'object',
+        properties: { name: { type: 'string' } },
+        required: ['name'],
+        additionalProperties: false,
+      };
+      expect(result).toEqual({ name: 'Ada' });
+      expect(create.mock.calls[0]?.[0]).toMatchObject(
+        model === 'claude-opus-5-5'
+          ? { output_config: { format: { type: 'json_schema', schema } } }
+          : {
+              tools: [{ name: 'response', input_schema: schema }],
+              tool_choice: { type: 'tool', name: 'response' },
+            },
+      );
+    });
   });
 });

@@ -197,7 +197,7 @@ describe.concurrent('redis adapters under VernLLM, real Redis', () => {
       circuitBreaker: breaker,
     });
 
-    await expect(llm.call({ userContent: 'hi' })).rejects.toMatchObject({
+    await expect(llm.call({ userContent: 'hi', jsonMode: true })).rejects.toMatchObject({
       code: 'response_truncated',
     });
 

@@ -1,10 +1,12 @@
 import type { ProviderRateLimitHint } from '../internal/utils/rate-limit/rateLimitHint.utils.js';
 import type {
   CachedCallInput,
+  CachedSchemaCallParams,
   CallParams,
   ConditionalStringToolCallParams,
   JsonValue,
   LLMRequestShape,
+  SchemaCallParams,
   ThinkingBlock,
 } from './call.js';
 import type { ToolCallMetadata, ToolDefinition } from './tools.js';
@@ -84,16 +86,20 @@ export function isStreamResult<R = unknown>(
 }
 
 /**
- * Streaming `jsonMode: false`, with `finalResult` as a `string`. `jsonSchema` is `never`, as in
- * `JsonModeDisabledCallParams`.
+ * Streaming with no JSON option set, with `finalResult` as a `string`. `schema` and `jsonSchema`
+ * are `never`, as in `JsonModeDisabledCallParams`.
  */
 export type StreamJsonModeDisabledCallParams = Omit<
   StreamEnabledCallParams<unknown>,
-  'jsonSchema'
+  'schema' | 'jsonSchema'
 > & {
-  jsonMode: false;
+  jsonMode?: false;
+  schema?: never;
   jsonSchema?: never;
 };
+
+/** Streaming JSON through `schema` or `jsonSchema`, with `finalResult` as `T`. */
+export type StreamSchemaCallParams<T> = StreamEnabledCallParams<T> & SchemaCallParams<T>;
 
 /**
  * Streaming `jsonMode: true` without `schema`, with `finalResult` as `JsonValue`. `schema` is
@@ -205,21 +211,25 @@ export type CachedStreamConditionalToolCallParams<
 export type CachedStreamConditionalStringToolCallParams<
   Tools extends readonly ToolDefinition[] = ToolDefinition[],
 > = CachedStreamConditionalToolCallParams<string, Tools> & {
-  call: { jsonMode: false };
+  call: { jsonMode?: false; schema?: never; jsonSchema?: never };
 };
 
 /**
- * Parameters for a cached, streaming LLM call with `jsonMode: false`.
+ * Parameters for a cached, streaming LLM call with no JSON option set.
  * Selects the `cachedCall()` overload whose `finalResult` (on a miss) or
  * cached value (on a hit) is a plain `string`.
  */
 export type CachedStreamJsonModeDisabledCallParams = CachedCallInput & {
-  call: Omit<LLMRequestShape<unknown>, 'jsonSchema'> & {
+  call: Omit<LLMRequestShape<unknown>, 'schema' | 'jsonSchema'> & {
     stream: true;
-    jsonMode: false;
+    jsonMode?: false;
+    schema?: never;
     jsonSchema?: never;
   };
 };
+
+/** A cached streaming call that asks for JSON through `schema` or `jsonSchema`. */
+export type CachedStreamSchemaCallParams<T> = CachedStreamCallParams<T> & CachedSchemaCallParams<T>;
 
 /**
  * Parameters for a cached, streaming LLM call with `jsonMode: true` and no

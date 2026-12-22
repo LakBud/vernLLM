@@ -9,7 +9,7 @@ import type { Logger } from '../../../../../../src/logger.js';
 import type { CallParams, VernLLMMiddleware } from '../../../../../../src/types/index.js';
 
 /**
- * Only `providerName`, `model`, and `previewRequest` are ever touched by
+ * Only `providerName`, `model`, `previewRequest` and `responseFormatType` are ever touched by
  * `runOperation`; everything else is intentionally absent so a test
  * fails loudly if `runOperation` starts relying on something new.
  */
@@ -19,6 +19,7 @@ function fakePrimaryExecutor(): CallExecutor {
     model: 'default-model',
     adapter: { name: 'fake' },
     jsonObjectModeSupported: true,
+    responseFormatType: () => undefined,
     previewRequest: () => ({
       model: 'default-model',
       request: { model: 'default-model', max_tokens: 100, messages: [] },

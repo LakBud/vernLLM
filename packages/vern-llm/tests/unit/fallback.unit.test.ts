@@ -34,7 +34,7 @@ describe('VernLLM, fallback', () => {
     });
 
     const meta: { current?: import('../../src/types/index.js').CallMeta } = {};
-    const result = await llm.call({ userContent: 'u', meta });
+    const result = await llm.call({ jsonMode: true, userContent: 'u', meta });
 
     expect(result).toEqual({ ok: true });
     expect(fallbackCreate).not.toHaveBeenCalled();
@@ -109,7 +109,9 @@ describe('VernLLM, fallback', () => {
       fallback: { client: fallbackClient, model: 'fallback-model' },
     });
 
-    await expect(llm.call({ userContent: 'u' })).rejects.toMatchObject({ type: 'parse' });
+    await expect(llm.call({ jsonMode: true, userContent: 'u' })).rejects.toMatchObject({
+      type: 'parse',
+    });
     expect(fallbackCreate).not.toHaveBeenCalled();
   });
 
@@ -197,7 +199,7 @@ describe('VernLLM, fallback', () => {
       fallback: { client: fallbackClient, model: 'fallback-model' },
     });
 
-    const result = await llm.call({ userContent: 'u' });
+    const result = await llm.call({ jsonMode: true, userContent: 'u' });
 
     expect(result).toEqual({ ok: true });
     expect(primaryCreate).toHaveBeenCalledTimes(1);
@@ -219,13 +221,13 @@ describe('VernLLM, fallback', () => {
     });
 
     // First call trips the primary's breaker open.
-    await llm.call({ userContent: 'u' }).catch(() => {});
+    await llm.call({ jsonMode: true, userContent: 'u' }).catch(() => {});
     expect(primaryCreate).toHaveBeenCalledTimes(1);
 
     // Second call: the primary's breaker is open, assertBreakerClosed
     // throws 'circuit_open' without ever touching primaryClient again,
     // and the chain falls over to the fallback target.
-    const result = await llm.call({ userContent: 'u' });
+    const result = await llm.call({ jsonMode: true, userContent: 'u' });
 
     expect(result).toEqual({ ok: true });
     expect(primaryCreate).toHaveBeenCalledTimes(1);
@@ -528,7 +530,7 @@ describe('VernLLM, fallback', () => {
     const first = await llm.cachedCall({
       cacheKey: 'k',
       ttl: 60,
-      call: { userContent: 'u' },
+      call: { jsonMode: true, userContent: 'u' },
     });
 
     expect(first).toEqual({ ok: 'from-fallback' });
@@ -536,7 +538,7 @@ describe('VernLLM, fallback', () => {
     const second = await llm.cachedCall({
       cacheKey: 'k',
       ttl: 60,
-      call: { userContent: 'u' },
+      call: { jsonMode: true, userContent: 'u' },
     });
 
     expect(second).toEqual({ ok: 'from-fallback' });
@@ -689,7 +691,7 @@ describe('VernLLM, fallback', () => {
       fallbackOn,
     });
 
-    const result = await llm.call({ userContent: 'u' });
+    const result = await llm.call({ jsonMode: true, userContent: 'u' });
 
     expect(result).toEqual({ ok: true });
     expect(fallbackCreate).toHaveBeenCalledTimes(1);
@@ -743,7 +745,7 @@ describe('metaRef', () => {
     const llm = new VernLLM({ client, model: 'primary-model' });
 
     const ref = metaRef();
-    const result = await llm.call({ userContent: 'u', meta: ref });
+    const result = await llm.call({ jsonMode: true, userContent: 'u', meta: ref });
 
     expect(result).toEqual({ ok: true });
     expect(ref.current).toMatchObject<Partial<CallMeta>>({
@@ -773,7 +775,9 @@ describe('VernLLM, fallback with a per call model override', () => {
     });
 
     const meta: { current?: CallMeta } = {};
-    await expect(llm.call({ userContent: 'u', model: 'gpt-4o-mini', meta })).resolves.toEqual({
+    await expect(
+      llm.call({ jsonMode: true, userContent: 'u', model: 'gpt-4o-mini', meta }),
+    ).resolves.toEqual({
       ok: true,
     });
 

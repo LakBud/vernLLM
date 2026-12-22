@@ -57,6 +57,11 @@ export function createDecider({ config, guard, state, stats }: DeciderDeps) {
       route,
       capabilities: config.capabilities,
       facts,
+      jsonSchemaByTarget: new Map(
+        ctx.targets.flatMap(({ name, responseFormat }) =>
+          responseFormat ? [[name, responseFormat === 'json_schema'] as const] : [],
+        ),
+      ),
       signals,
       rng: config.random,
       stickyUnit: route ? stickyUnitOf(route, ctx) : undefined,

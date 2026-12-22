@@ -128,7 +128,7 @@ if (isToolCallResult(result)) {
 }
 ```
 
-When `jsonMode: false` is explicit, conditional tools still infer the non-tool result as a
+Without a JSON option, conditional tools still infer the non-tool result as a
 `string`, including with `stream: true` and `cachedCall()`. No response-type generic is needed:
 the result is `string | CallWithToolsResult<string>`. The raw `string` branch applies when
 `tools` is `undefined`; when tools are present, a normal response is the wrapped
@@ -692,11 +692,10 @@ for how to enable it.
 
 `tools` and `schema` (client side validation, not `jsonSchema`) are never mutually exclusive.
 `schema` only validates parsed JSON text and never touches the request fields tool calling uses.
-Likewise, `jsonMode: true` alongside `tools` (a plain `json_object` style prompt instruction, no
-schema) always composes: it's a system prompt nudge on every adapter, not a request field that
-could collide with `tools`.
+`jsonMode: true` alongside `tools` works on providers with a JSON mode. Anthropic and Bedrock have
+none, so there it throws `unsupported_capability`.
 
-`jsonMode` also defaults to `false` when `tools` is set, since forcing a JSON response format
+`schema` does not turn JSON on by itself when `tools` is set, since forcing a JSON response format
 alongside tool calling is unreliable across providers. Pass `jsonMode: true` explicitly if you
 still want JSON parsing applied to the model's text content.
 

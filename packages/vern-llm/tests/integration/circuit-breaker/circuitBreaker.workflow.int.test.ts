@@ -18,17 +18,21 @@ describe('VernLLM workflow, circuit breaker isolateByModel', () => {
       circuitBreaker: { threshold: 1, cooldownMs: 10_000, isolateByModel: true },
     });
 
-    await llm.call({ userContent: 'u' }).catch(() => {});
+    await llm.call({ jsonMode: true, userContent: 'u' }).catch(() => {});
     expect(llm.getCircuitState({ model: 'gpt-4o' })).toBe('open');
 
     // A different model, via a per-call override, is unaffected and still reaches the client.
-    await expect(llm.call({ userContent: 'u', model: 'gpt-4o-mini' })).resolves.toEqual({
+    await expect(
+      llm.call({ jsonMode: true, userContent: 'u', model: 'gpt-4o-mini' }),
+    ).resolves.toEqual({
       ok: true,
     });
     expect(llm.getCircuitState({ model: 'gpt-4o-mini' })).toBe('closed');
 
     // The failing model is still blocked without hitting the client again.
-    await expect(llm.call({ userContent: 'u' })).rejects.toMatchObject({ type: 'circuit_open' });
+    await expect(llm.call({ jsonMode: true, userContent: 'u' })).rejects.toMatchObject({
+      type: 'circuit_open',
+    });
     expect(create.mock.calls.length).toBe(2);
   });
 });
@@ -70,7 +74,7 @@ describe('VernLLM workflow, tool contract failures and the circuit breaker', () 
     expect(llm.getCircuitState()).toBe('closed');
 
     // An unrelated, healthy call still reaches the client normally.
-    await expect(llm.call({ userContent: 'hi' })).resolves.toEqual({ ok: true });
+    await expect(llm.call({ jsonMode: true, userContent: 'hi' })).resolves.toEqual({ ok: true });
   });
 
   it('repeated duplicate-call-id responses do not open the breaker either', async () => {
@@ -99,7 +103,7 @@ describe('VernLLM workflow, tool contract failures and the circuit breaker', () 
     }
 
     expect(llm.getCircuitState()).toBe('closed');
-    await expect(llm.call({ userContent: 'hi' })).resolves.toEqual({ ok: true });
+    await expect(llm.call({ jsonMode: true, userContent: 'hi' })).resolves.toEqual({ ok: true });
   });
 });
 

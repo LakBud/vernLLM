@@ -40,10 +40,14 @@ describe('VernLLM.cachedCall, coalesced aborts and deadlines', () => {
     const trigger = llm.cachedCall({
       cacheKey: 'k',
       ttl: 60,
-      call: { userContent: 'hi', signal: triggerAbort.signal },
+      call: { jsonMode: true, userContent: 'hi', signal: triggerAbort.signal },
     });
     await tick();
-    const joiner = llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi' } });
+    const joiner = llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: { jsonMode: true, userContent: 'hi' },
+    });
     await tick();
 
     triggerAbort.abort();
@@ -61,10 +65,14 @@ describe('VernLLM.cachedCall, coalesced aborts and deadlines', () => {
     const trigger = llm.cachedCall({
       cacheKey: 'k',
       ttl: 60,
-      call: { userContent: 'hi', deadlineMs: 20 },
+      call: { jsonMode: true, userContent: 'hi', deadlineMs: 20 },
     });
     await tick();
-    const joiner = llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi' } });
+    const joiner = llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: { jsonMode: true, userContent: 'hi' },
+    });
 
     await expect(trigger).rejects.toSatisfy(
       (e) => isLLMError(e) && e.type === 'aborted' && e.code === 'deadline_exceeded',
@@ -79,12 +87,16 @@ describe('VernLLM.cachedCall, coalesced aborts and deadlines', () => {
     const llm = new VernLLM({ client, model: 'm' });
     const joinerAbort = new AbortController();
 
-    const trigger = llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi' } });
+    const trigger = llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: { jsonMode: true, userContent: 'hi' },
+    });
     await tick();
     const joiner = llm.cachedCall({
       cacheKey: 'k',
       ttl: 60,
-      call: { userContent: 'hi', signal: joinerAbort.signal },
+      call: { jsonMode: true, userContent: 'hi', signal: joinerAbort.signal },
     });
     await tick();
 
@@ -140,14 +152,14 @@ describe('VernLLM.cachedCall, coalesced aborts and deadlines', () => {
     const first = llm.cachedCall({
       cacheKey: 'k',
       ttl: 60,
-      call: { userContent: 'hi', signal: a.signal },
+      call: { jsonMode: true, userContent: 'hi', signal: a.signal },
     });
     await tick();
     a.abort();
     await expect(first).rejects.toBeDefined();
 
     await expect(
-      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi' } }),
+      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { jsonMode: true, userContent: 'hi' } }),
     ).resolves.toEqual({ fresh: true });
   });
 });
@@ -206,10 +218,14 @@ describe('VernLLM.cachedCall, trigger failing before it starts the shared call',
         new Promise<void>((_resolve, reject) => {
           signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
         }),
-      call: { userContent: 'hi' },
+      call: { jsonMode: true, userContent: 'hi' },
     });
     await tick();
-    const joiner = llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi' } });
+    const joiner = llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: { jsonMode: true, userContent: 'hi' },
+    });
     await tick();
 
     triggerAbort.abort();

@@ -65,6 +65,7 @@ describe('VernLLM.call, deadlineMs', () => {
     const clearSpy = vi.spyOn(global, 'clearTimeout');
 
     const result = await llm.call({
+      jsonMode: true,
       systemPrompt: 's',
       userContent: 'u',
       deadlineMs: 60_000,
@@ -201,7 +202,9 @@ describe('VernLLM.call, abort during wrap vs breaker trial slot', () => {
     // 1) One real failure trips the breaker open. No signal is aborted
     // on this call, so `wrap` firing `controller.abort()` here is
     // harmless: nothing downstream reads `controller.signal` yet.
-    await expect(llm.call({ systemPrompt: 's', userContent: 'u' })).rejects.toMatchObject({
+    await expect(
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }),
+    ).rejects.toMatchObject({
       type: 'unknown',
     });
     expect(transitions).toEqual(['closed->open']);
@@ -211,7 +214,7 @@ describe('VernLLM.call, abort during wrap vs breaker trial slot', () => {
     // 'aborted', never dispatch to the provider, and must not touch the
     // breaker at all.
     await expect(
-      llm.call({ systemPrompt: 's', userContent: 'u', signal: controller.signal }),
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u', signal: controller.signal }),
     ).rejects.toMatchObject({ type: 'aborted' });
     expect(create).toHaveBeenCalledTimes(1);
     // No open->half-open transition means no trial slot was claimed.
@@ -220,7 +223,9 @@ describe('VernLLM.call, abort during wrap vs breaker trial slot', () => {
     // 3) A genuine, non-aborted call still gets to be the real half-open
     // trial (not rejected as 'circuit_trial_in_flight') and closes the
     // circuit on success, proving step 2 never consumed the trial slot.
-    await expect(llm.call({ systemPrompt: 's', userContent: 'u' })).resolves.toEqual({
+    await expect(
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }),
+    ).resolves.toEqual({
       ok: true,
     });
     expect(create).toHaveBeenCalledTimes(2);

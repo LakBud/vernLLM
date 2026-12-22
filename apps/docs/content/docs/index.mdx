@@ -86,13 +86,13 @@ const llm = new VernLLM({
   model: 'gpt-4o',
 });
 
-const parsed = await llm.call({
-  systemPrompt: 'Return JSON: { "skills": string[] }', // JSON mode enabled by default
-  userContent: 'Extract skills from: ...',
-});
+const text = await llm.call({ userContent: 'Say hello.' });
 ```
 
-<Callout title="JSON mode">`jsonMode: false` returns the raw string without JSON parsing.</Callout>
+<Callout title="Need JSON?">
+  `call` returns text. Pass a `schema` to get a parsed, validated object instead. See [Structured
+  Output](/docs/core/structured-output).
+</Callout>
 
 <Callout title="One retry owner" type="warn">
   Provider SDKs such as `openai` retry on their own. `maxRetries: 0` makes VernLLM the only retry
@@ -105,7 +105,6 @@ const parsed = await llm.call({
 ```ts title="system-prompt.ts"
 const answer = await llm.call({
   userContent: 'What is the capital of France?',
-  jsonMode: false,
 });
 ```
 
@@ -133,7 +132,6 @@ Pass `stream: true` to get incremental chunks back alongside the same validated 
 ```ts title="getting-started-streaming.ts"
 const { chunks, finalResult } = await llm.call({
   userContent: 'Write a short poem about the ocean.',
-  jsonMode: false,
   stream: true,
 });
 

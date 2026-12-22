@@ -15,7 +15,7 @@ describe('VernLLM.call, retry & backoff', () => {
     ]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 1, baseDelayMs: 100 });
 
-    const promise = llm.call({ systemPrompt: 's', userContent: 'u' });
+    const promise = llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
     await vi.runAllTimersAsync();
     const result = await promise;
 
@@ -132,7 +132,7 @@ describe('VernLLM.call, retry & backoff', () => {
     // (full jitter's floor is 0, so an unpinned draw could resolve early).
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.999999);
 
-    const promise = llm.call({ systemPrompt: 's', userContent: 'u' });
+    const promise = llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
 
     // attempt 0 fails immediately (no delay before the first attempt)
     await vi.advanceTimersByTimeAsync(0);
@@ -396,7 +396,7 @@ describe('VernLLM.call, non-retryable status codes', () => {
     ]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 1, baseDelayMs: 10 });
 
-    const promise = llm.call({ systemPrompt: 's', userContent: 'u' });
+    const promise = llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
     await vi.runAllTimersAsync();
     await expect(promise).resolves.toEqual({ ok: true });
     expect(create).toHaveBeenCalledTimes(2);
@@ -413,7 +413,7 @@ describe('VernLLM.call, non-retryable status codes', () => {
     // instead of exponential backoff, which would wait far longer here
     const llm = new VernLLM({ client, model: 'm', maxRetries: 1, baseDelayMs: 60_000 });
 
-    const promise = llm.call({ systemPrompt: 's', userContent: 'u' });
+    const promise = llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
     await vi.advanceTimersByTimeAsync(2_000);
     await expect(promise).resolves.toEqual({ ok: true });
     expect(create).toHaveBeenCalledTimes(2);
@@ -428,7 +428,7 @@ describe('VernLLM.call, non-retryable status codes', () => {
     ]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 1, baseDelayMs: 10 });
 
-    const promise = llm.call({ systemPrompt: 's', userContent: 'u' });
+    const promise = llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
     // The cap (10s) should be enough; the full hour should not be required
     await vi.advanceTimersByTimeAsync(10_000);
     await expect(promise).resolves.toEqual({ ok: true });
@@ -444,7 +444,7 @@ describe('VernLLM.call, non-retryable status codes', () => {
     ]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 1, baseDelayMs: 10 });
 
-    const promise = llm.call({ systemPrompt: 's', userContent: 'u' });
+    const promise = llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
     await vi.runAllTimersAsync();
     await expect(promise).resolves.toEqual({ ok: true });
     expect(create).toHaveBeenCalledTimes(2);

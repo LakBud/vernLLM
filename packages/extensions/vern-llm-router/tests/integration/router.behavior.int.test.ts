@@ -2,7 +2,7 @@ import { createStateKey, stateEntry, VernLLM } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
 import { routerMiddleware, routerRouteKey } from '../../src/index.js';
-import { captureLogger, eventProbe, targetChain } from '../helpers.js';
+import { captureLogger, eventProbe, targetChain, textResponse } from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const };
 
@@ -54,6 +54,57 @@ describe('filter', () => {
 
     expect(chain.tried()).toEqual(['b']);
     expect(events[0]).toMatchObject({ excluded: [{ target: 'primary', reason: 'capability' }] });
+  });
+
+  describe('a `schema` call, whose format differs per target', () => {
+    // Zod 4 schemas look like this to the core, which makes a JSON Schema from them.
+    const schema = {
+      safeParse: (data: unknown) => ({ success: true as const, data }),
+      '~standard': { jsonSchema: { input: () => ({ type: 'object', properties: {} }) } },
+    };
+
+    /** `b` declares no JSON schema support. `jsonMode` lists the targets with a plain JSON mode. */
+    function formats(jsonMode: string[], router: Parameters<typeof routerMiddleware>[0] = {}) {
+      const chain = targetChain({
+        primary: [textResponse('{}')],
+        b: [textResponse('{}')],
+        c: [textResponse('{}')],
+      });
+      for (const name of ['primary', 'b', 'c'] as const) {
+        chain[name].client.supportsJsonObjectMode = jsonMode.includes(name);
+      }
+      return setup({ capabilities: { b: { jsonSchema: false } }, ...router }, chain);
+    }
+
+    it('skips a fallback that would be sent a schema, though the primary is not', async () => {
+      const { llm, events } = formats(['primary', 'c']);
+
+      await llm.call({ userContent: 'hi', schema });
+
+      expect(events[0]).toMatchObject({
+        order: ['primary', 'c'],
+        excluded: [{ target: 'b', reason: 'capability' }],
+      });
+    });
+
+    it('keeps a fallback that would use its JSON mode, though the primary is sent a schema', async () => {
+      const { llm, chain, events } = formats(['b', 'c'], {
+        routes: [{ name: 'cheap', targets: ['b', 'primary', 'c'] }],
+      });
+
+      await llm.call({ userContent: 'hi', schema });
+
+      expect(events[0]).toMatchObject({ order: ['b', 'primary', 'c'], excluded: [] });
+      expect(chain.b.calls[0]!.response_format).toEqual({ type: 'json_object' });
+    });
+
+    it('still skips it when the caller passes `jsonSchema`, which every target is sent', async () => {
+      const { llm, events } = formats(['primary', 'b', 'c']);
+
+      await llm.call({ userContent: 'hi', jsonSchema: { name: 'x', schema: { type: 'object' } } });
+
+      expect(events[0]).toMatchObject({ excluded: [{ target: 'b', reason: 'capability' }] });
+    });
   });
 
   it('keeps the declared order when every target is filtered out', async () => {

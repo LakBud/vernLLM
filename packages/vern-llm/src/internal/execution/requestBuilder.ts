@@ -1,7 +1,7 @@
+import { resolveOutputMode, type OutputMode } from './utils/request/outputMode.utils.js';
 import {
   buildResponseFormat,
   buildWireToolChoice,
-  resolveJsonMode,
   turnToWireMessages,
   validateHistory,
   validateTools,
@@ -30,7 +30,9 @@ export interface RequestBuilderOptions {
 /**
  * Builds the wire request for one call from the target's defaults and the call's overrides. Owns
  * every check on the caller's own input, so every throw is `invalid_params`; `validation` is kept
- * for provider responses. The checks themselves live in `requestShape.utils.ts`.
+ * for provider responses. The checks themselves live in `requestShape.utils.ts`. A call this target
+ * cannot serve still builds, since `wrap` previews the primary's request even when the call goes
+ * elsewhere; `assertTargetsCanServe` rejects it before anything is sent.
  */
 export class RequestBuilder {
   private readonly model: string;
@@ -51,6 +53,11 @@ export class RequestBuilder {
     this.adapterName = options.adapterName;
   }
 
+  /** How this target is asked to answer, see `resolveOutputMode`. */
+  outputMode(params: CallParams<unknown>): OutputMode {
+    return resolveOutputMode(params, this.supportsJsonObjectMode);
+  }
+
   /** Applies per-call defaults and shapes params into the client's request object. */
   build<T>(params: CallParams<T>) {
     const {
@@ -59,7 +66,6 @@ export class RequestBuilder {
       history = [],
       maxTokens = this.defaultMaxTokens,
       model = this.model,
-      jsonSchema,
       tools,
       toolChoice,
     } = params;
@@ -73,14 +79,7 @@ export class RequestBuilder {
 
     validateTools(tools, toolChoice);
 
-    const useJson = resolveJsonMode({
-      jsonModeExplicit: params.jsonMode,
-      hasTools: Boolean(tools),
-      jsonSchema,
-      hasSchema: Boolean(params.schema),
-      supportsJsonObjectMode: this.supportsJsonObjectMode,
-    });
-
+    const { useJson, jsonSchema } = this.outputMode(params);
     const responseFormat = buildResponseFormat(jsonSchema, useJson);
 
     validateHistory(history);

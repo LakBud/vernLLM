@@ -40,7 +40,7 @@ describe('cachedCall workflow integration', () => {
     const callParams = {
       cacheKey: 'abc',
       ttl: 100,
-      call: { systemPrompt: 'sys', userContent: 'hi' },
+      call: { jsonMode: true, systemPrompt: 'sys', userContent: 'hi' },
     };
 
     const first = await llm.cachedCall(callParams);
@@ -146,7 +146,7 @@ describe('cachedCall workflow integration', () => {
       const params = (context: unknown) => ({
         cacheKey: 'abc',
         ttl: 100,
-        call: { userContent: 'hi', context: context as never },
+        call: { jsonMode: true, userContent: 'hi', context: context as never },
       });
 
       await expect(llm.cachedCall(params([1]))).rejects.toMatchObject({ code: 'invalid_context' });

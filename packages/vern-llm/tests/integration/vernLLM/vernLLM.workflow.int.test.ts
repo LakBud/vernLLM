@@ -122,7 +122,9 @@ describe('VernLLM retry clamping and truncated output', () => {
 
       const llm = new VernLLM({ client, model: 'test-model', maxRetries, logger });
 
-      await expect(llm.call({ userContent: 'hello' })).resolves.toEqual({ answer: 'hello' });
+      await expect(llm.call({ jsonMode: true, userContent: 'hello' })).resolves.toEqual({
+        answer: 'hello',
+      });
       expect(create).toHaveBeenCalledTimes(1);
       expect(logger.warn).toHaveBeenCalledWith(
         `[VernLLM] primary: maxRetries must be a non-negative whole number, got ${String(maxRetries)}. Using 0.`,
@@ -144,7 +146,9 @@ describe('VernLLM retry clamping and truncated output', () => {
       circuitBreaker: { threshold: 1, cooldownMs: 10_000 },
     });
 
-    await expect(llm.call({ userContent: 'hello' })).resolves.toEqual({ answer: 'hello' });
+    await expect(llm.call({ jsonMode: true, userContent: 'hello' })).resolves.toEqual({
+      answer: 'hello',
+    });
     expect(create).toHaveBeenCalledTimes(2);
   });
 
@@ -162,7 +166,7 @@ describe('VernLLM retry clamping and truncated output', () => {
       circuitBreaker: { threshold: 1, cooldownMs: 10_000 },
     });
 
-    await expect(llm.call({ userContent: 'hello' })).rejects.toMatchObject({
+    await expect(llm.call({ jsonMode: true, userContent: 'hello' })).rejects.toMatchObject({
       type: 'parse',
       code: 'response_truncated',
     });
@@ -176,7 +180,9 @@ describe('VernLLM retry clamping and truncated output', () => {
 
     const llm = new VernLLM({ client, model: 'test-model', maxRetries: 2, baseDelayMs: 1 });
 
-    await expect(llm.call({ userContent: 'hello' })).rejects.toMatchObject({ type: 'parse' });
+    await expect(llm.call({ jsonMode: true, userContent: 'hello' })).rejects.toMatchObject({
+      type: 'parse',
+    });
     expect(create).toHaveBeenCalledTimes(1);
   });
 });

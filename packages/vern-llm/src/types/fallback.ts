@@ -6,6 +6,7 @@ import type { RateLimitOption } from '../internal/utils/rate-limit/rateLimitAdap
 import type { RetryBudgetOption } from '../internal/utils/retry-budget/retryBudgetAdapter.utils.js';
 import type { DetectSoftFailure } from './call.js';
 import type { AdapterInfo, LLMClient } from './client.js';
+import type { WireResponseFormat } from './middleware.js';
 
 /**
  * A provider tried after the primary fails, in the order given. Omitted overrides fall back to the
@@ -87,6 +88,11 @@ export interface TargetInfo {
   index: number;
   model: string;
   adapter: AdapterInfo;
+  /**
+   * The `response_format` type this target would be sent, which can differ per target for a call
+   * with only `schema`. Set in `ctx.targets` when the call asks for JSON, absent for text.
+   */
+  responseFormat?: WireResponseFormat['type'];
 }
 
 /** One target's circuit state, as returned by `VernLLM.getCircuitStates()`. */

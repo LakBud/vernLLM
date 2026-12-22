@@ -101,7 +101,7 @@ A refusal from the provider itself is a different error, `model_refused`, raised
 import { LLMError } from 'vern-llm';
 
 try {
-  await llm.call({ userContent, jsonMode: false });
+  await llm.call({ userContent });
 } catch (error) {
   if (error instanceof LLMError && error.code === 'content_blocked') {
     // error.issues names the checks, never the text they found

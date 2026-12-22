@@ -5,6 +5,7 @@ import {
   modelForTarget,
   type LogicalCallDependencies,
 } from './logicalCall.js';
+import { assertTargetsCanServe } from './targetOrder.js';
 import { withReservedUsage, withReservedUsageForStream } from './utils/response/usage.utils.js';
 import { cancelOnBreak } from './utils/stream/earlyExit.utils.js';
 
@@ -20,8 +21,8 @@ export interface ReservedLogicalCallOptions {
 }
 
 /**
- * The part of `call()` inside `wrap`: the sole target breaker check, usage
- * reservation, then the logical call over `dependencies.targets`.
+ * The part of `call()` inside `wrap`: the check that every target left can
+ * serve the call, the sole target breaker check, usage reservation, then the logical call over `dependencies.targets`.
  *
  * With one target the breaker is checked here, before usage is reserved, so a
  * blocked call never pays a reserve and refund round trip. That also covers a
@@ -34,6 +35,8 @@ export async function runReservedLogicalCall<T>(
   params: CallParams<T>,
   { requestId, middlewareState, breakController, onRefundError }: ReservedLogicalCallOptions,
 ): Promise<CallResult> {
+  assertTargetsCanServe(dependencies.targets, params);
+
   const soleTarget = dependencies.targets.length === 1;
   // The per call `model` override belongs to the primary only, so a sole fallback runs its own.
   const soleModel = modelForTarget(params, dependencies.targets[0]!.index);

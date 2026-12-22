@@ -65,9 +65,8 @@ export interface AdapterInfo {
  */
 export interface LLMClient {
   /**
-   * Whether `response_format: 'json_object'` is really enforced. Defaults to `true`. `false` makes
-   * a default `jsonMode` fall back to plain text instead of getting an unenforced no-op, while an
-   * explicit `jsonMode: true` throws.
+   * Whether `response_format: 'json_object'` is really enforced. Defaults to `true`. With `false`,
+   * `schema` alone is sent as a JSON Schema made from it, and `jsonMode: true` alone throws.
    */
   supportsJsonObjectMode?: boolean;
 

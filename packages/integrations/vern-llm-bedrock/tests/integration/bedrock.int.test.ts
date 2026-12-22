@@ -305,8 +305,8 @@ describe('Bedrock adapter integration', () => {
     );
   });
 
-  describe('json_object downgrade: a plain call (no jsonMode, no jsonSchema, no tools) still works on Bedrock', () => {
-    it('default jsonMode is silently downgraded to plain text', async () => {
+  describe('output modes on a provider with no plain JSON mode', () => {
+    it('a plain call answers in text and sends no output format', async () => {
       const converse = vi.fn<ConverseHandler>(async () => ({
         output: { message: { content: [{ text: 'plain answer, not JSON' }] } },
         usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 },
@@ -325,7 +325,7 @@ describe('Bedrock adapter integration', () => {
       expect(system).toBeUndefined();
     });
 
-    it('an *explicit* jsonMode: true throws a clear invalid_params error instead of silently downgrading', async () => {
+    it('`jsonMode: true` alone throws a clear invalid_params error', async () => {
       const converse = vi.fn();
 
       const llm = new VernLLM({
@@ -336,8 +336,41 @@ describe('Bedrock adapter integration', () => {
       await expect(llm.call({ userContent: 'hi', jsonMode: true })).rejects.toMatchObject({
         name: 'LLMError',
         type: 'invalid_params',
+        code: 'unsupported_capability',
       });
       expect(converse).not.toHaveBeenCalled();
+    });
+
+    it('`schema` alone is enforced through a tool made from it', async () => {
+      const converse = vi.fn<ConverseHandler>(async () => ({
+        output: {
+          message: {
+            content: [{ toolUse: { toolUseId: 't1', name: 'response', input: { name: 'Ada' } } }],
+          },
+        },
+        usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 },
+      }));
+      const llm = new VernLLM({
+        client: fromBedrock(stubbedClient({ converse })),
+        model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+      });
+      const wire = {
+        type: 'object',
+        properties: { name: { type: 'string' } },
+        required: ['name'],
+        additionalProperties: false,
+      };
+      // What a Zod 4 schema looks like to vern-llm.
+      const schema = {
+        safeParse: (data: unknown) => ({ success: true as const, data: data as { name: string } }),
+        '~standard': { jsonSchema: { input: () => wire } },
+      };
+
+      await expect(llm.call({ userContent: 'hi', schema })).resolves.toEqual({ name: 'Ada' });
+      expect(converse.mock.calls[0]?.[0]?.toolConfig).toMatchObject({
+        tools: [{ toolSpec: { name: 'response', inputSchema: { json: wire } } }],
+        toolChoice: { tool: { name: 'response' } },
+      });
     });
   });
 

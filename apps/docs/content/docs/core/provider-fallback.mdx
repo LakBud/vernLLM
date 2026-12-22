@@ -309,7 +309,8 @@ wrap: (request, next, ctx) => {
 ```
 
 Each entry of `ctx.targets` is a `TargetInfo`: `name`, the declared `index` (0 is the primary),
-`model` and `adapter`. Filtering by provider goes through `adapter.provider`.
+`model` and `adapter`. Filtering by provider goes through `adapter.provider`. When the call asks for
+JSON, `responseFormat` says how this target would be asked: `json_object` or `json_schema`.
 
 When the call passed its own `targets`, a `wrap` also sees them as `ctx.callTargets`, a frozen
 copy that stays the same whatever an outer layer does. That is how a middleware tells an order the

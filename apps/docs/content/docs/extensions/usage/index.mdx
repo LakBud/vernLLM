@@ -86,7 +86,6 @@ const llm = new VernLLM({ client: openai, model: 'gpt-6-sol', middleware: [usage
 
 await llm.call({
   userContent: 'Summarize this',
-  jsonMode: false,
   context: { tenantId: 'acme' },
 });
 
@@ -107,7 +106,7 @@ policy does not try another target for it.
 import { LLMError } from 'vern-llm';
 
 try {
-  await llm.call({ userContent: 'hi', jsonMode: false, context: { tenantId: 'acme' } });
+  await llm.call({ userContent: 'hi', context: { tenantId: 'acme' } });
 } catch (error) {
   if (error instanceof LLMError && error.code === 'budget_exceeded') {
     // tell the user to try again after the window resets

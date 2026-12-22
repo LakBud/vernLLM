@@ -21,7 +21,7 @@ This matters only when two callers with different target rules share a cache key
 await llm.cachedCall({
   cacheKey: `summary:${documentId}:${context.region}`,
   ttl: 60_000,
-  call: { userContent, jsonMode: false, context },
+  call: { userContent, context },
 });
 ```
 

@@ -8,6 +8,7 @@ import {
   declaredTargets,
   narrowTargets,
   type ResolvedTarget,
+  assertTargetsCanServe,
 } from './internal/execution/targetOrder.js';
 import { combineSignals, setupCallSignal } from './internal/execution/utils/callSignal.utils.js';
 import { setupDeadline, stampDeadlineCode } from './internal/execution/utils/deadline.utils.js';
@@ -37,6 +38,10 @@ import {
   LLMError,
   defaultFallbackOn,
   type CachedCallParams,
+  type CachedSchemaCallParams,
+  type CachedStreamSchemaCallParams,
+  type SchemaCallParams,
+  type StreamSchemaCallParams,
   type CachedStreamCallParams,
   type CachedStreamConditionalToolCallParams,
   type CachedStreamConditionalStringToolCallParams,
@@ -243,7 +248,12 @@ export class VernLLM {
 
   async call(params: StreamJsonModeEnabledCallParams): Promise<StreamCallResult<JsonValue>>;
 
-  async call<T = unknown>(params: StreamEnabledCallParams<T>): Promise<StreamCallResult<T>>;
+  async call<T = unknown>(params: StreamSchemaCallParams<T>): Promise<StreamCallResult<T>>;
+
+  // Whether JSON was asked for is only known at runtime, so the result may be text.
+  async call<T = unknown>(
+    params: StreamEnabledCallParams<T>,
+  ): Promise<StreamCallResult<T | string>>;
 
   async call<T = unknown, const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
     params: ToolsDisabledCallParams<T, Tools>,
@@ -254,18 +264,25 @@ export class VernLLM {
   ): Promise<CallWithToolsResult<T, Tools>>;
 
   async call<const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
-    params: ConditionalStringToolCallParams<Tools>,
+    params: ConditionalStringToolCallParams<Tools> & { stream?: false },
   ): Promise<string | CallWithToolsResult<string, Tools>>;
 
   async call<T = unknown, const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
     params: ConditionalToolCallParams<T, Tools>,
   ): Promise<T | CallWithToolsResult<T, Tools>>;
 
-  async call(params: JsonModeDisabledCallParams): Promise<string>;
+  async call(params: JsonModeDisabledCallParams & { stream?: false }): Promise<string>;
+
+  // `stream` is only known at runtime, so the result is either one.
+  async call(
+    params: JsonModeDisabledCallParams & { stream?: boolean },
+  ): Promise<string | StreamCallResult<string>>;
 
   async call(params: JsonModeEnabledCallParams): Promise<JsonValue>;
 
-  async call<T = unknown>(params: CallParams<T>): Promise<T>;
+  async call<T = unknown>(params: SchemaCallParams<T>): Promise<T>;
+
+  async call<T = unknown>(params: CallParams<T>): Promise<T | string>;
 
   async call<T = unknown>(
     params: CallParams<T>,
@@ -385,25 +402,35 @@ export class VernLLM {
     params: CachedStreamJsonModeEnabledCallParams,
   ): Promise<StreamCallResult<JsonValue>>;
 
-  async cachedCall<T>(params: CachedStreamCallParams<T>): Promise<StreamCallResult<T>>;
+  async cachedCall<T>(params: CachedStreamSchemaCallParams<T>): Promise<StreamCallResult<T>>;
+
+  async cachedCall<T>(params: CachedStreamCallParams<T>): Promise<StreamCallResult<T | string>>;
 
   async cachedCall<T, const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
     params: CachedToolCallParams<T, Tools>,
   ): Promise<CallWithToolsResult<T, Tools>>;
 
   async cachedCall<const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
-    params: CachedConditionalStringToolCallParams<Tools>,
+    params: CachedConditionalStringToolCallParams<Tools> & { call: { stream?: false } },
   ): Promise<string | CallWithToolsResult<string, Tools>>;
 
   async cachedCall<T, const Tools extends readonly ToolDefinition[] = ToolDefinition[]>(
     params: CachedConditionalToolCallParams<T, Tools>,
   ): Promise<T | CallWithToolsResult<T, Tools>>;
 
-  async cachedCall(params: CachedJsonModeDisabledCallParams): Promise<string>;
+  async cachedCall(
+    params: CachedJsonModeDisabledCallParams & { call: { stream?: false } },
+  ): Promise<string>;
+
+  async cachedCall(
+    params: CachedJsonModeDisabledCallParams & { call: { stream?: boolean } },
+  ): Promise<string | StreamCallResult<string>>;
 
   async cachedCall(params: CachedJsonModeEnabledCallParams): Promise<JsonValue>;
 
-  async cachedCall<T>(params: CachedCallParams<T>): Promise<T>;
+  async cachedCall<T>(params: CachedSchemaCallParams<T>): Promise<T>;
+
+  async cachedCall<T>(params: CachedCallParams<T>): Promise<T | string>;
 
   async cachedCall<T>(
     params:
@@ -517,11 +544,18 @@ export class VernLLM {
         middlewareState,
         targets,
         async (chosen, chain) => {
+          // The inner call checks too, but only after the cache path has reserved usage.
+          const assertCanRun = () => assertTargetsCanServe(chosen, participantParams);
+
           if (chain.number > 0) {
             // A rerun: a fresh call for this caller, never the cache path. Its own meta holder keeps
             // the caller's meta and the shared call's untouched while it runs.
             const freshMeta: { current?: CallMeta } = {};
-            const freshParams = { ...participantCacheParams, signal: chain.params.signal! };
+            const freshParams = {
+              ...participantCacheParams,
+              signal: chain.params.signal!,
+              assertCanRun,
+            };
             const value = restCallParams.stream
               ? await this.cacheOrchestrator.runFreshStream({
                   ...freshParams,
@@ -545,6 +579,7 @@ export class VernLLM {
           const waitParams = {
             ...participantCacheParams,
             signal: chain.params.signal ?? participantSignal,
+            assertCanRun,
           };
 
           const value = restCallParams.stream

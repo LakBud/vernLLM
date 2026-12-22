@@ -23,6 +23,7 @@ describe('runOperation, target order', () => {
         adapter: { name: `${name}-adapter` },
         jsonObjectModeSupported: true,
         previewRequest: primary.previewRequest,
+        responseFormatType: () => undefined,
       } as unknown as CallExecutor,
     };
   }

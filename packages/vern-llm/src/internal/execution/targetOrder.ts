@@ -1,5 +1,6 @@
 import { LLMError } from '../../types/errors.js';
 
+import type { CallParams } from '../../types/call.js';
 import type { TargetInfo } from '../../types/fallback.js';
 import type { CallExecutor } from './callExecutor.js';
 
@@ -17,18 +18,25 @@ export function declaredTargets(executors: readonly CallExecutor[]): ResolvedTar
 
 /**
  * The targets as `ctx.targets` shows them. `model` is what the target would run, so the per call
- * `model` override shows on the primary only.
+ * `model` override shows on the primary only. With `params`, each target also shows the
+ * `response_format` it would be sent.
  */
 export function describeTargets(
   targets: readonly ResolvedTarget[],
   modelFor: (index: number) => string | undefined,
+  params?: CallParams<unknown>,
 ): TargetInfo[] {
-  return targets.map(({ executor, index }) => ({
-    name: executor.providerName,
-    index,
-    model: modelFor(index) ?? executor.model,
-    adapter: executor.adapter,
-  }));
+  return targets.map(({ executor, index }) => {
+    const responseFormat = params && executor.responseFormatType(params);
+
+    return {
+      name: executor.providerName,
+      index,
+      model: modelFor(index) ?? executor.model,
+      adapter: executor.adapter,
+      ...(responseFormat ? { responseFormat } : {}),
+    };
+  });
 }
 
 function noEligibleTargets(message: string): LLMError {
@@ -83,4 +91,27 @@ export function narrowTargets(
   }
 
   return narrowed;
+}
+
+/**
+ * Throws `unsupported_capability` when any target the call may reach cannot serve it. Checked for
+ * all of them up front, so a fallback that could never answer shows on the first call and not in
+ * the middle of an outage.
+ */
+export function assertTargetsCanServe(
+  targets: readonly ResolvedTarget[],
+  params: CallParams<unknown>,
+): void {
+  for (const { executor } of targets) {
+    const reason = executor.unsupportedReason(params);
+
+    if (reason !== undefined) {
+      throw new LLMError(
+        `Target "${executor.providerName}" can't serve this call: ${reason}, or leave the target ` +
+          'out with `targets`.',
+        'invalid_params',
+        { code: 'unsupported_capability', issues: { capability: 'json_output' } },
+      );
+    }
+  }
 }

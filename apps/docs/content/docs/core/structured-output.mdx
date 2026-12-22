@@ -61,14 +61,50 @@ const result = await llm.call({
 </Callout>
 
 <Callout type="info">
-  `schema` only runs if the call actually parses JSON, which happens when `jsonMode` is `true` (the
-  default) or `jsonSchema` is set. If you pass `jsonMode: false` alongside `schema` without also
-  setting `jsonSchema`, `call` throws `LLMError('invalid_params')` immediately. On Anthropic and
-  Bedrock, which don't support `json_object` as a real constraint, `schema` without `jsonSchema`
-  throws the same way even without an explicit `jsonMode: false`: an implicit request for JSON (via
-  `schema`) isn't silently downgraded into skipping validation the way a schema-less call is. See
-  [Anthropic](/docs/adapters/anthropic) and [Bedrock](/docs/integrations/bedrock) for details.
+  `schema` turns JSON on by itself. With `tools` it does not, since forcing JSON next to tool calls
+  is unreliable, so set `jsonMode: true` or `jsonSchema` as well. A `schema` that nothing would
+  validate throws `LLMError('invalid_params')`.
 </Callout>
+
+## The same result from every provider
+
+What a call returns depends on the call, never on which provider answered it:
+
+| You pass               | You get                | OpenAI compatible, Gemini | Anthropic, Bedrock             |
+| ---------------------- | ---------------------- | ------------------------- | ------------------------------ |
+| Nothing                | A string               | Text                      | Text                           |
+| `schema`               | A validated object     | JSON mode                 | A JSON Schema made from it     |
+| `jsonSchema`           | A parsed object        | Your JSON Schema          | Your JSON Schema               |
+| `jsonMode: true` alone | JSON of no known shape | JSON mode                 | Throws, they have no JSON mode |
+
+Anthropic and Bedrock have no plain JSON mode, so `schema` alone is sent to them as a JSON Schema.
+This needs Zod 4.2 or later, or any validator with a [Standard JSON
+Schema](https://standardschema.dev). No text is added to your prompt.
+
+Not every provider accepts every keyword, so the generated schema closes each object, turns `oneOf`
+into `anyOf`, and leaves out limits such as `min`, `max` and `pattern`. Your `schema` still checks
+those on the answer.
+
+Some schemas can't be converted: records, tuples, recursive types, `z.any()`, `z.date()`, and a root
+that isn't an object. To fix it, either:
+
+- Pass your own `jsonSchema` next to `schema`. It is sent as you wrote it.
+- Leave the target out of that call with [`targets`](/docs/core/provider-fallback#choosing-the-order-per-call).
+
+### What is checked up front
+
+Before the first target is contacted, every target the call may reach is checked for two things:
+
+- `jsonMode: true` alone, on a target with no JSON mode
+- `schema` alone, on a target with no JSON mode, when the schema can't be converted
+
+Either one throws `LLMError('invalid_params')`, code `unsupported_capability`, on the call's first
+run and not in the middle of an outage.
+
+Other provider limits are only found when that target is tried. For example, `jsonSchema` with
+`tools` passes this check, but Bedrock rejects the pair for a model outside
+`nativeStructuredOutputModels`. As a fallback, that happens after the primary was contacted. See
+[Combining with Tools](#combining-with-tools).
 
 ## Provider-native JSON Schema mode
 

@@ -255,7 +255,7 @@ describe('VernLLM.call, usage tracking', () => {
     ]);
     const llm = new VernLLM({ client, model: 'm', onUsage });
 
-    const result = await llm.call({ systemPrompt: 's', userContent: 'u' });
+    const result = await llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
 
     expect(result).toEqual({ ok: true });
     expect(onUsage).toHaveBeenCalledTimes(1);

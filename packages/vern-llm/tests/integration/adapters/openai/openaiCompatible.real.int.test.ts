@@ -212,10 +212,11 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
     return new VernLLM({ client: fromOpenAICompatible(openai), model });
   }
 
-  it('adds the word json to a default jsonMode call that never mentions it', async () => {
+  it('adds the word json to a jsonMode call that never mentions it', async () => {
     server = await startRealSdkServer([{ body: completionBody('{"colors":["red"]}') }]);
 
     const result = await makeLLM('gpt-test').call({
+      jsonMode: true,
       systemPrompt: 'You are helpful.',
       userContent: 'List one color.',
     });

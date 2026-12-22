@@ -10,11 +10,11 @@ import { VernLLM } from '../../../../src/vernLLM.js';
 import { at, createMockClient, jsonResponse, textResponse } from '../../../helpers.js';
 
 describe('VernLLM.call: happy paths', () => {
-  it('returns parsed JSON by default', async () => {
+  it('returns parsed JSON with jsonMode: true', async () => {
     const { client } = createMockClient([jsonResponse({ hello: 'world' })]);
     const llm = new VernLLM({ client, model: 'test-model' });
 
-    const result = await llm.call({ systemPrompt: 'sys', userContent: 'usr' });
+    const result = await llm.call({ jsonMode: true, systemPrompt: 'sys', userContent: 'usr' });
     expect(result).toEqual({ hello: 'world' });
   });
 
@@ -62,11 +62,11 @@ describe('VernLLM.call: happy paths', () => {
     });
   });
 
-  it('defaults to json_object response_format when jsonMode is true', async () => {
+  it('sends the json_object response_format when jsonMode is true', async () => {
     const { client, calls } = createMockClient([jsonResponse({ ok: true })]);
     const llm = new VernLLM({ client, model: 'm' });
 
-    await llm.call({ systemPrompt: 's', userContent: 'u' });
+    await llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' });
     expect(at(calls, 0).response_format).toEqual({ type: 'json_object' });
   });
 
@@ -272,7 +272,9 @@ describe('VernLLM.call, parse failures', () => {
     const { client, create } = createMockClient([textResponse('{not valid json')]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 3 });
 
-    await expect(llm.call({ systemPrompt: 's', userContent: 'u' })).rejects.toMatchObject({
+    await expect(
+      llm.call({ jsonMode: true, systemPrompt: 's', userContent: 'u' }),
+    ).rejects.toMatchObject({
       type: 'parse',
     });
     expect(create).toHaveBeenCalledTimes(1);

@@ -20,6 +20,8 @@ export interface DecideInput {
   route: ResolvedRoute | undefined;
   capabilities: ReadonlyMap<string, TargetCapabilities>;
   facts: RequestFacts;
+  /** Whether each target would be sent a JSON schema, where the core says so. */
+  jsonSchemaByTarget?: ReadonlyMap<string, boolean>;
   /** What is known per target name. A target without an entry is assumed healthy. */
   signals?: ReadonlyMap<string, Signals>;
   /** Random draws, for warming and the strategies. */
@@ -46,7 +48,7 @@ export function decide(input: DecideInput): Decision {
   const excluded: ExcludedTarget[] = [];
 
   const routed = route ? applyRoute(targets, route, excluded) : [[...targets]];
-  const tiers = applyCapabilities(routed, capabilities, facts, excluded);
+  const tiers = applyCapabilities(routed, capabilities, facts, excluded, input.jsonSchemaByTarget);
 
   const strategy = route?.strategy ?? { type: 'ordered' as const };
   const over = overLimits(tiers.flat(), signals, route?.limits, input.now, input.deadlineAt);

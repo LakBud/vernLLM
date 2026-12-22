@@ -8,10 +8,14 @@ import {
 import type { RequestFacts } from '../match/requestFacts.utils.js';
 
 /** Whether `target` cannot serve this request, going only by what was declared. */
-function lacksCapability(capability: TargetCapabilities | undefined, facts: RequestFacts): boolean {
+function lacksCapability(
+  capability: TargetCapabilities | undefined,
+  facts: RequestFacts,
+  jsonSchema: boolean,
+): boolean {
   if (!capability) return false;
   if (capability.tools === false && facts.hasTools) return true;
-  if (capability.jsonSchema === false && facts.jsonSchema) return true;
+  if (capability.jsonSchema === false && jsonSchema) return true;
   if (capability.images === false && facts.images) return true;
   if (
     capability.contextWindow !== undefined &&
@@ -58,15 +62,25 @@ export function applyRoute(
 /**
  * Drops targets that declared they cannot serve this request, tier by tier. Never empties the
  * list on its own: when nothing is known to be capable, every routed target stays.
+ *
+ * `jsonSchemaByTarget` says which targets would be sent a JSON schema, since the core picks the
+ * format per target. One without an entry goes by the request.
  */
 export function applyCapabilities(
   routed: string[][],
   capabilities: ReadonlyMap<string, TargetCapabilities>,
   facts: RequestFacts,
   excluded: ExcludedTarget[],
+  jsonSchemaByTarget?: ReadonlyMap<string, boolean>,
 ): string[][] {
+  const lacks = (name: string) =>
+    lacksCapability(
+      capabilities.get(name),
+      facts,
+      jsonSchemaByTarget?.get(name) ?? facts.jsonSchema,
+    );
   const capable = routed
-    .map((tier) => tier.filter((name) => !lacksCapability(capabilities.get(name), facts)))
+    .map((tier) => tier.filter((name) => !lacks(name)))
     .filter((tier) => tier.length > 0);
   const tiers = capable.length > 0 || routed.length === 0 ? capable : routed;
   if (tiers !== routed) {

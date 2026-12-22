@@ -55,7 +55,7 @@ for (const [pkg, docPath] of Object.entries(packages)) {
 
   const output = `---
 title: Changelog
-description: Release history for ${pkg}
+description: Release history and version notes for ${pkg}, generated from its Changesets releases
 icon: Clock
 ---
 

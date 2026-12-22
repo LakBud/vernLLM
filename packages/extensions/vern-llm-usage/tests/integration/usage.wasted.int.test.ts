@@ -58,7 +58,9 @@ describe('wasted spend', () => {
     const { client } = createMockClient([textResponse('{not valid json', rejected)]);
     const { llm, fields } = setup(client);
 
-    await expect(llm.call({ userContent: 'hi' })).rejects.toMatchObject({ type: 'parse' });
+    await expect(llm.call({ userContent: 'hi', jsonMode: true })).rejects.toMatchObject({
+      type: 'parse',
+    });
 
     expect(fields).toEqual([{ estimatedCostUsd: 0.003, wastedUsd: 0.003, costSource: 'table' }]);
   });

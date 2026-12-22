@@ -53,10 +53,10 @@ const llm = new VernLLM({
   model: 'gpt-6-sol',
 });
 
-const text = await llm.call({ userContent: 'Say hello.', jsonMode: false });
+const text = await llm.call({ userContent: 'Say hello.' });
 ```
 
-JSON mode is on by default, so `call` returns parsed JSON unless you pass `jsonMode: false`. Pass `maxRetries: 0` to provider SDKs so vern-llm is the only retry authority.
+`call` returns text. Pass a `schema` to get validated JSON instead. Pass `maxRetries: 0` to provider SDKs so vern-llm is the only retry authority.
 
 ## Without VernLLM
 
@@ -126,7 +126,9 @@ Every target gets its own retries, breaker, limiter, and budget, so a struggling
 
 ### Structured output
 
-Pass any validator as `schema`. A mismatch throws a typed `validation` error, and JSON cut off at `max_tokens` is retried instead of returned.
+Pass any validator with `safeParse` as `schema`. A mismatch throws a typed `validation` error, and JSON cut off at `max_tokens` is retried instead of returned.
+
+Claude and Bedrock have no plain JSON mode, so they need a JSON Schema. vern-llm makes one from Zod 4.2 or later, or any validator with Standard JSON Schema output. For other validators, pass `jsonSchema` next to `schema`. Otherwise a call with either one as a target, even as a fallback, throws `unsupported_capability` before anything is sent.
 
 ```ts
 import { z } from 'zod';
@@ -143,7 +145,6 @@ const candidate = await llm.call({
 ```ts
 const { chunks, finalResult } = await llm.call({
   userContent: 'Write a short poem about the ocean.',
-  jsonMode: false,
   stream: true,
 });
 
