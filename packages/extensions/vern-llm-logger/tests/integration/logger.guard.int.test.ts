@@ -84,6 +84,9 @@ const broken: Record<string, LoggerMiddlewareOptions> = {
       },
     },
   },
+  'a rejecting onSummary': {
+    summary: { everyMs: 1000, onSummary: () => Promise.reject(new Error('summary down')) },
+  },
 };
 
 describe('a misbehaving logger never changes the call', () => {
@@ -139,6 +142,53 @@ describe('a misbehaving logger never changes the call', () => {
     await llm.call(call);
 
     await expect(vi.advanceTimersByTimeAsync(5000)).resolves.not.toThrow();
+  });
+
+  const thrown = () => {
+    throw new Error('summary down');
+  };
+
+  // `once` follows the sink: a rejection is logged the first time only.
+  it.each([
+    ['rejects', async () => thrown(), 1],
+    [
+      'returns a rejecting thenable',
+      () => ({
+        then: (_: unknown, reject: (error: Error) => void) => reject(new Error('summary down')),
+      }),
+      1,
+    ],
+    ['returns a thenable that throws from then', () => ({ then: thrown }), 1],
+    [
+      'returns a thenable that throws from its then getter',
+      () => ({
+        get then() {
+          return thrown();
+        },
+      }),
+      1,
+    ],
+    ['throws', thrown, 3],
+  ])('reports an onSummary that %s', async (_name, onSummary, reports) => {
+    vi.useFakeTimers();
+    const error = vi.fn();
+    const calls = vi.fn(onSummary);
+    const logger = loggerMiddleware({
+      logger: { debug: () => {}, warn: () => {}, error },
+      sink: { write: () => {} },
+      summary: { everyMs: 1000, onSummary: calls },
+    });
+    logger.record({ provider: 'openai', model: 'gpt-4o', durationMs: 10 });
+
+    await vi.advanceTimersByTimeAsync(3000);
+    logger.dispose();
+
+    expect(calls).toHaveBeenCalledTimes(3);
+    expect(error).toHaveBeenCalledTimes(reports);
+    expect(error).toHaveBeenCalledWith(
+      '[VernLLM] logger: onSummary failed',
+      expect.objectContaining({ message: 'summary down' }),
+    );
   });
 
   it('still returns the result and the error when building the record throws', async () => {
