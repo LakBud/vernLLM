@@ -458,4 +458,182 @@ describe('Bedrock adapter integration', () => {
       expect(await sentTemperature('anthropic.claude-haiku-5-5-v1:0', options)).toBe(0.2);
     });
   });
+
+  it.each([
+    { added: 'SAFETY RULE', block: { text: 'SAFETY RULE' } },
+    { added: [{ cachePoint: { type: 'default' } }], block: { cachePoint: { type: 'default' } } },
+  ])('sends every system message as system blocks, in order', async ({ added, block }) => {
+    const converse = vi.fn<ConverseHandler>(async () => ({
+      output: { message: { content: [{ text: 'ok' }] } },
+    }));
+    const llm = new VernLLM({
+      client: fromBedrock(stubbedClient({ converse })),
+      model: 'anthropic.claude-test',
+      middleware: [
+        {
+          name: 'safety',
+          transform: ({ messages }) => ({
+            messages: [
+              messages[0]!,
+              { role: 'system', content: added as string },
+              { role: 'system', content: '' },
+              ...messages.slice(1),
+            ],
+          }),
+        },
+      ],
+    });
+
+    await llm.call({ systemPrompt: 'You are a bot', userContent: 'hi' });
+
+    expect(converse.mock.calls[0]![0].system).toEqual([{ text: 'You are a bot' }, block]);
+  });
+
+  it('rewrites stored tool ids Converse rejects, within 64 characters', async () => {
+    const converse = vi.fn<ConverseHandler>(async () => ({
+      output: { message: { content: [{ text: 'ok' }] } },
+    }));
+    const long = 'a'.repeat(70);
+    const turn = (id: string) => [
+      {
+        role: 'assistant' as const,
+        tool_calls: [
+          { id, type: 'function' as const, function: { name: 'get_time', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool' as const, tool_call_id: id, content: 'noon' },
+    ];
+
+    await fromBedrock(stubbedClient({ converse })).chat.completions.create(
+      {
+        model: 'anthropic.claude-test',
+        max_tokens: 10,
+        messages: [
+          { role: 'user', content: 'q' },
+          ...turn('get_time#0'),
+          ...turn('get_time#0'),
+          ...turn('tooluse_Ab-1'),
+          ...turn(long),
+          ...turn(long),
+        ],
+      },
+      { signal: new AbortController().signal },
+    );
+
+    const blocks = converse.mock.calls[0]![0].messages!.flatMap((m) => m.content!);
+    const calls = blocks.flatMap((b) => (b.toolUse ? [b.toolUse.toolUseId] : []));
+    const results = blocks.flatMap((b) => (b.toolResult ? [b.toolResult.toolUseId] : []));
+
+    expect(calls).toEqual([
+      'get_time_0',
+      'get_time_0_2',
+      'tooluse_Ab-1',
+      'a'.repeat(64),
+      `${'a'.repeat(62)}_2`,
+    ]);
+    expect(results).toEqual(calls);
+  });
+
+  it.each([new Error('socket closed'), undefined])(
+    'leaves a thrown %s that is no stream exception as it was',
+    async (thrown) => {
+      const converseStream = vi.fn<ConverseStreamHandler>(async () => ({
+        stream: (async function* () {
+          yield { messageStart: { role: 'assistant' } };
+          throw thrown;
+        })(),
+      }));
+      const chunks = fromBedrock(stubbedClient({ converseStream })).chat.completions.createStream!(
+        { model: 'm', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] },
+        { signal: new AbortController().signal },
+      );
+
+      await expect(collect(chunks)).rejects.toBe(thrown);
+    },
+  );
+
+  it('makes a safe id of at most 40 characters for a tool call Bedrock sent none for', async () => {
+    const name = 'mcp.github.create_pull_request_review_thread';
+    const converse = vi.fn<ConverseHandler>(async () => ({
+      output: { message: { content: [{ toolUse: { name, input: {} } }] } },
+      stopReason: 'tool_use',
+    }));
+
+    const result = await fromBedrock(stubbedClient({ converse })).chat.completions.create(
+      {
+        model: 'anthropic.claude-test',
+        max_tokens: 10,
+        messages: [{ role: 'user', content: 'q' }],
+      },
+      { signal: new AbortController().signal },
+    );
+
+    const id = result.choices![0]!.message!.tool_calls![0]!.id;
+    expect(id).toMatch(/^mcp_github_create_pull__[0-9a-f]{16}$/);
+    expect(id).toHaveLength(40);
+  });
+
+  const sentIds = async (messages: unknown[]) => {
+    const converse = vi.fn<ConverseHandler>(async () => ({
+      output: { message: { content: [{ text: 'ok' }] } },
+    }));
+
+    await fromBedrock(stubbedClient({ converse })).chat.completions.create(
+      { model: 'anthropic.claude-test', max_tokens: 10, messages: messages as never },
+      { signal: new AbortController().signal },
+    );
+
+    const blocks = converse.mock.calls[0]![0].messages!.flatMap((m) => m.content!);
+    return {
+      calls: blocks.flatMap((b) => (b.toolUse ? [b.toolUse.toolUseId] : [])),
+      results: blocks.flatMap((b) =>
+        b.toolResult ? [[b.toolResult.toolUseId, b.toolResult.content?.[0]?.text]] : [],
+      ),
+    };
+  };
+  const toolTurn = (id: string, ...contents: string[]) => [
+    {
+      role: 'assistant',
+      tool_calls: contents.map(() => ({
+        id,
+        type: 'function',
+        function: { name: 'get_time', arguments: '{}' },
+      })),
+    },
+    ...contents.map((content) => ({ role: 'tool', tool_call_id: id, content })),
+  ];
+
+  it('pairs each result with its own call when one turn repeats an id', async () => {
+    const { calls, results } = await sentIds([
+      { role: 'user', content: 'q' },
+      ...toolTurn('dup', 'first', 'second'),
+      // A call left unanswered must not pass its new id on to a later result.
+      toolTurn('dup', 'unanswered')[0],
+      ...toolTurn('dup', 'third', 'fourth'),
+    ]);
+
+    expect(calls).toEqual(['dup', 'dup_2', 'dup_3', 'dup_4', 'dup_5']);
+    expect(results).toEqual([
+      ['dup', 'first'],
+      ['dup_2', 'second'],
+      ['dup_4', 'third'],
+      ['dup_5', 'fourth'],
+    ]);
+  });
+
+  it.each(['get_time#0', 'a'.repeat(70)])(
+    'rewrites a long history that repeats the id %s in linear time',
+    async (id) => {
+      const messages = Array.from({ length: 2000 }, () => toolTurn(id, 'noon')).flat();
+      const has = vi.spyOn(Set.prototype, 'has');
+
+      const { calls } = await sentIds([{ role: 'user', content: 'q' }, ...messages]);
+      const lookups = has.mock.calls.length;
+      has.mockRestore();
+
+      expect(new Set(calls).size).toBe(2000);
+      // A search that restarts at _2 for every turn needs millions.
+      expect(lookups).toBeLessThan(50_000);
+    },
+  );
 });

@@ -88,7 +88,7 @@ describe('Reasoning budget integration', () => {
       usageMetadata: {
         promptTokenCount: 5,
         candidatesTokenCount: 35,
-        totalTokenCount: 40,
+        totalTokenCount: 58,
         thoughtsTokenCount: 18,
       },
     }));
@@ -108,7 +108,7 @@ describe('Reasoning budget integration', () => {
     );
 
     expect(onUsage).toHaveBeenCalledWith(
-      expect.objectContaining({ completionTokens: 35, reasoningTokens: 18 }),
+      expect.objectContaining({ completionTokens: 53, reasoningTokens: 18 }),
     );
   });
 
@@ -120,7 +120,7 @@ describe('Reasoning budget integration', () => {
       usageMetadata: {
         promptTokenCount: 5,
         candidatesTokenCount: 35,
-        totalTokenCount: 40,
+        totalTokenCount: 58,
         thoughtsTokenCount: 18,
       },
     }));
@@ -140,7 +140,151 @@ describe('Reasoning budget integration', () => {
     );
 
     expect(onUsage).toHaveBeenCalledWith(
-      expect.objectContaining({ completionTokens: 35, reasoningTokens: 18 }),
+      expect.objectContaining({ completionTokens: 53, reasoningTokens: 18 }),
     );
+  });
+
+  it.each([
+    { stream: false, candidates: 50, thoughts: 900, completion: 950 },
+    { stream: true, candidates: 50, thoughts: 900, completion: 950 },
+    // A reply cut off while still thinking reports no candidate tokens.
+    { stream: false, candidates: undefined, thoughts: 900, completion: 900 },
+    { stream: true, candidates: 50, thoughts: undefined, completion: 50 },
+    { stream: false, candidates: undefined, thoughts: undefined, completion: 0 },
+  ])(
+    'Gemini: thinking tokens count as completion tokens (stream $stream, $candidates + $thoughts)',
+    async ({ stream, candidates, thoughts, completion }) => {
+      const onUsage = vi.fn();
+      const response = {
+        candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+        usageMetadata: {
+          promptTokenCount: 100,
+          candidatesTokenCount: candidates,
+          thoughtsTokenCount: thoughts,
+          totalTokenCount: 100 + completion,
+        },
+      };
+      const llm = new VernLLM({
+        client: fromGemini({
+          models: {
+            generateContent: async () => response,
+            generateContentStream: async () =>
+              (async function* () {
+                yield response;
+              })(),
+          },
+        }),
+        model: 'gemini-2.5-pro',
+        onUsage,
+      });
+
+      const result = await llm.call({ userContent: 'hi', stream });
+      if (stream) await (result as { finalResult: Promise<unknown> }).finalResult;
+
+      expect(onUsage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          promptTokens: 100,
+          completionTokens: completion,
+          totalTokens: 100 + completion,
+        }),
+      );
+    },
+  );
+
+  // Claude 4.7 and later, in any family, answer 400 to a manual budget.
+  it.each([
+    ['claude-haiku-5-5', { type: 'adaptive' }],
+    ['claude-haiku-4-7-20260101', { type: 'adaptive' }],
+    ['claude-sonnet-4-7', { type: 'adaptive' }],
+    ['claude-haiku-4-5', { type: 'enabled', budget_tokens: 4096 }],
+    ['claude-opus-4-5', { type: 'enabled', budget_tokens: 4096 }],
+    ['claude-sonnet-4-5', { type: 'enabled', budget_tokens: 4096 }],
+    ['claude-opus-4-6', { type: 'enabled', budget_tokens: 4096 }],
+    ['claude-sonnet-4-6', { type: 'enabled', budget_tokens: 4096 }],
+  ])('Anthropic: %s gets the thinking type it accepts', async (model, thinking) => {
+    const create = vi.fn<AnthropicClient['messages']['create']>(async () => ({
+      content: [{ type: 'text', text: 'ok' }],
+    }));
+    const llm = new VernLLM({ client: fromAnthropic({ messages: { create } }), model });
+
+    await llm.call({ userContent: 'hi', reasoningEffort: 'low', maxTokens: 8000 });
+
+    expect(create.mock.calls[0]![0].thinking).toEqual(thinking);
+  });
+
+  describe('a Claude only limit falls back to the next target', () => {
+    const tools = [{ name: 't', description: 'd', parameters: { type: 'object' } }];
+    const limits = [
+      {
+        limit: 'a budget above the default maxTokens',
+        params: { reasoningEffort: 'low' as const },
+      },
+      { limit: 'a budget below 1024', params: { budgetTokens: 0 } },
+      {
+        limit: 'thinking with a forced tool',
+        params: {
+          reasoningEffort: 'low' as const,
+          maxTokens: 8000,
+          toolChoice: 'required' as const,
+          tools,
+        },
+      },
+    ];
+
+    const gemini = () => {
+      const response = {
+        candidates: [{ content: { parts: [{ text: 'from gemini' }] }, finishReason: 'STOP' }],
+      };
+      return fromGemini({
+        models: {
+          generateContent: async () => response,
+          generateContentStream: async () =>
+            (async function* () {
+              yield response;
+            })(),
+        },
+      });
+    };
+
+    const claude = () => {
+      const create = vi.fn<AnthropicClient['messages']['create']>();
+      return { create, client: fromAnthropic({ messages: { create } }) };
+    };
+
+    it.each(limits.flatMap((row) => [false, true].map((stream) => ({ ...row, stream }))))(
+      '$limit (stream $stream), without counting against the breaker',
+      async ({ params, stream }) => {
+        const { create, client } = claude();
+        const llm = new VernLLM({
+          client,
+          model: 'claude-sonnet-4-5',
+          maxRetries: 2,
+          circuitBreaker: { threshold: 1, cooldownMs: 60_000 },
+          fallback: { name: 'gemini', client: gemini(), model: 'gemini-2.5-flash' },
+          logger: 'silent',
+        });
+
+        const result = await llm.call({ userContent: 'hi', stream, ...params });
+        const value = stream
+          ? await (result as { finalResult: Promise<unknown> }).finalResult
+          : result;
+
+        expect(value).toEqual(
+          'tools' in params ? expect.objectContaining({ content: 'from gemini' }) : 'from gemini',
+        );
+        expect(create).not.toHaveBeenCalled();
+        expect(llm.getCircuitState()).toBe('closed');
+      },
+    );
+
+    it('throws the unsupported_capability error when it is the only target', async () => {
+      const llm = new VernLLM({ client: claude().client, model: 'claude-sonnet-4-5' });
+
+      await expect(llm.call({ userContent: 'hi', budgetTokens: 0 })).rejects.toMatchObject({
+        type: 'invalid_params',
+        code: 'unsupported_capability',
+        issues: { capability: 'thinking_budget' },
+      });
+    });
   });
 });

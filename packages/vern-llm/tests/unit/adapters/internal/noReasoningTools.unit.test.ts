@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { fromOpenAICompatible } from '../../../../src/adapters/index.js';
 import { LLMError, VernLLM, type Logger } from '../../../../src/index.js';
+import { openAIStop } from '../../../helpers.js';
 
 import type { LLMClient } from '../../../../src/types/index.js';
 
@@ -140,6 +141,7 @@ describe('fromOpenAICompatible, tools on models that need reasoning_effort "none
     const create = vi.fn(async (_params: unknown, _options: unknown) => ({
       async *[Symbol.asyncIterator]() {
         yield { choices: [{ delta: { content: 'ok' } }] };
+        yield openAIStop;
       },
     }));
     const adapter = fromOpenAICompatible({ chat: { completions: { create } } });

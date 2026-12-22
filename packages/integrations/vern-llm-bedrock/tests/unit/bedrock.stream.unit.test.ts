@@ -1,7 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { fromBedrock } from '../../src/index.js';
-import { collect, fakeStream, stubbedClient, type ConverseHandler } from '../helpers.js';
+import {
+  collect,
+  fakeStream,
+  stubbedClient,
+  type ConverseHandler,
+  bedrockStop,
+} from '../helpers.js';
 
 function makeFakeStreamingBedrockClient(events: unknown[], onReturn?: () => void | Promise<void>) {
   const converse = vi.fn<ConverseHandler>(async () => ({}));
@@ -130,6 +136,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
       { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '{"ci' } } } },
       { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: 'ty":"NYC"}' } } } },
       { contentBlockStop: { contentBlockIndex: 0 } },
+      bedrockStop,
       { metadata: { usage: { inputTokens: 5, outputTokens: 4, totalTokens: 9 } } },
     ]);
     const adapted = fromBedrock(client);
@@ -155,6 +162,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
       { type: 'tool_call_delta', index: 0, id: 'tool_1', name: 'get_weather' },
       { type: 'tool_call_delta', index: 0, argumentsDelta: '{"ci' },
       { type: 'tool_call_delta', index: 0, argumentsDelta: 'ty":"NYC"}' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -177,6 +185,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
       },
       { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '{"answer":' } } } },
       { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '"42"}' } } } },
+      bedrockStop,
       { metadata: { usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } },
     ]);
     const adapted = fromBedrock(client);
@@ -199,6 +208,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
     expect(chunks).toEqual([
       { type: 'text-delta', delta: '{"answer":' },
       { type: 'text-delta', delta: '"42"}' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -238,6 +248,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
           delta: { toolUse: { input: '{"answer":"42"}' } },
         },
       },
+      bedrockStop,
       { metadata: { usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } },
     ]);
     const adapted = fromBedrock(client);
@@ -262,6 +273,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
     // "Sure, I'll extract that.{"answer":"42"}", which isn't valid JSON.
     expect(chunks).toEqual([
       { type: 'text-delta', delta: '{"answer":"42"}' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -298,6 +310,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
           delta: { toolUse: { input: '{"answer":"42"}' } },
         },
       },
+      bedrockStop,
       { metadata: { usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } },
     ]);
     const adapted = fromBedrock(client);
@@ -319,6 +332,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
 
     expect(chunks).toEqual([
       { type: 'text-delta', delta: '{"answer":"42"}' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -336,6 +350,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
       { contentBlockStart: { contentBlockIndex: 0, start: {} } },
       { contentBlockDelta: { contentBlockIndex: 0, delta: { text: 'no tool call here' } } },
       { contentBlockStop: { contentBlockIndex: 0 } },
+      bedrockStop,
       { metadata: { usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } },
     ]);
     const adapted = fromBedrock(client);
@@ -381,7 +396,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
       ).rejects.toMatchObject({ type: 'api', status: 429, message: 'Too many requests' });
     });
 
-    it('surfaces validationException as LLMError(validation)', async () => {
+    it('surfaces validationException as LLMError(api, 400)', async () => {
       const { client } = makeFakeStreamingBedrockClient([
         { validationException: { message: 'Malformed request' } },
       ]);
@@ -398,7 +413,7 @@ describe('fromBedrock().chat.completions.createStream', () => {
             { signal: new AbortController().signal },
           ),
         ),
-      ).rejects.toMatchObject({ type: 'validation', message: 'Malformed request' });
+      ).rejects.toMatchObject({ type: 'api', status: 400, message: 'Malformed request' });
     });
 
     it('surfaces internalServerException as LLMError(api, 500)', async () => {
@@ -499,7 +514,8 @@ describe('fromBedrock().chat.completions.createStream', () => {
           ),
         ),
       ).rejects.toMatchObject({
-        type: 'validation',
+        type: 'api',
+        status: 400,
         message: 'Bedrock rejected the request mid-stream',
       });
     });

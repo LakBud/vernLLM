@@ -103,6 +103,13 @@ interface LLMClient {
 }
 ```
 
+If you implement `createStream`, throw when your provider's stream ends before its end marker.
+VernLLM can't detect a cut stream for you, and would return the partial text as the answer:
+
+```ts
+throw new LLMError('The stream was cut off', 'network', { code: 'stream_incomplete' });
+```
+
 Set `finish_reason: 'length'` on a choice when the provider stopped at `max_tokens`. Output that then
 fails to parse becomes a retryable `response_truncated` error.
 

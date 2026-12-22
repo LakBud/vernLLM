@@ -197,8 +197,9 @@ export async function runFallbackChain<R>(
             fallbackAttempts.every(({ error }) => neverConnected(error));
 
           // A lone target (or a chain that stopped on its first failure)
-          // throws its own error, unchanged from pre-fallback behavior.
-          throw fallbackAttempts.length > 1
+          // throws its own error, unchanged from pre-fallback behavior. So does a cancelled call:
+          // the caller ended it, the targets didn't run out.
+          throw fallbackAttempts.length > 1 && !params.signal?.aborted
             ? new FallbackExhaustedError(
                 fallbackAttempts,
                 offline ? 'network_unavailable' : 'fallback_exhausted',

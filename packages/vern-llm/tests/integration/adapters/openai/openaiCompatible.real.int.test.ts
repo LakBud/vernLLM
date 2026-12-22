@@ -2,12 +2,19 @@ import Groq from 'groq-sdk';
 import OpenAI from 'openai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { fromGroq, fromOpenAICompatible } from '../../../../src/adapters/openai/index.js';
+import {
+  fromGroq,
+  fromOpenAICompatible,
+  fromSnowflakeCortex,
+} from '../../../../src/adapters/openai/index.js';
+import { LLMError, type CallMeta } from '../../../../src/types/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
 import { at, drain } from '../../../helpers.js';
 import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../../realSdkServer.js';
 
-import type { CallMeta } from '../../../../src/types/index.js';
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
 
 /**
  * Exercises `fromOpenAICompatible` against a real `openai` SDK client and
@@ -389,9 +396,11 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
       type: 'tool_calls',
       toolCalls: [
         { id: 'call_a', name: 'get_weather', arguments: { city: 'Oslo' } },
-        { id: 'get_time#1', name: 'get_time', arguments: { tz: 'UTC' } },
+        { id: madeId('get_time'), name: 'get_time', arguments: { tz: 'UTC' } },
       ],
     });
+
+    const made = first.type === 'tool_calls' ? first.toolCalls[1]!.id : '';
 
     await llm.call({
       jsonMode: false,
@@ -403,7 +412,7 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
           role: 'tool',
           toolResults: [
             { toolCallId: 'call_a', content: 'sunny' },
-            { toolCallId: 'get_time#1', content: '12:00' },
+            { toolCallId: made, content: '12:00' },
           ],
         },
       ],
@@ -415,14 +424,14 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
       tool_calls: Array<{ id: string }>;
     };
 
-    expect(assistant.tool_calls.map((call) => call.id)).toEqual(['call_a', 'get_time#1']);
+    expect(assistant.tool_calls.map((call) => call.id)).toEqual(['call_a', made]);
     expect(sent.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id)).toEqual([
       'call_a',
-      'get_time#1',
+      made,
     ]);
   });
 
-  it('never gives an empty tool call id a fallback the response already uses', async () => {
+  it('never gives an empty tool call id an id the response already uses', async () => {
     const toolCall = (id: string, tz: string) => ({
       id,
       type: 'function',
@@ -464,7 +473,7 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
       type: 'tool_calls',
       toolCalls: [
         { id: 'get_time#1', name: 'get_time', arguments: { tz: 'UTC' } },
-        { id: 'get_time#1_2', name: 'get_time', arguments: { tz: 'CET' } },
+        { id: madeId('get_time'), name: 'get_time', arguments: { tz: 'CET' } },
       ],
     });
   });
@@ -1320,6 +1329,384 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
         type: 'api',
         code: 'empty_response',
       });
+    });
+  });
+
+  describe('an error sent inside a 200 stream', () => {
+    /** What a caller can tell apart about a failed call. */
+    async function failure(llm: VernLLM, stream: boolean) {
+      const error = await llm
+        .call({ userContent: 'hi', stream })
+        .then((r) => (stream ? (r as unknown as { finalResult: Promise<unknown> }).finalResult : r))
+        .catch((e: unknown) => e);
+      if (!(error instanceof LLMError)) throw new Error('expected an LLMError');
+      const { type, status, code, retryable, countsTowardBreaker } = error;
+      return {
+        type,
+        status,
+        code,
+        retryable,
+        countsTowardBreaker,
+        requests: server!.requests.length,
+      };
+    }
+
+    const clients = {
+      openai: (url: string) =>
+        fromOpenAICompatible(new OpenAI({ apiKey: 'k', baseURL: `${url}/v1`, maxRetries: 0 })),
+      groq: (url: string) => fromGroq(new Groq({ apiKey: 'k', baseURL: url, maxRetries: 0 })),
+    };
+
+    it.each([
+      { sdk: 'openai', status: 400, error: { type: 'invalid_request_error' } },
+      {
+        sdk: 'openai',
+        status: 400,
+        error: { type: 'invalid_request_error', code: 'context_length_exceeded' },
+      },
+      {
+        sdk: 'openai',
+        status: 401,
+        error: { type: 'invalid_request_error', code: 'invalid_api_key' },
+      },
+      { sdk: 'openai', status: 403, error: { type: 'permission_error' } },
+      {
+        sdk: 'openai',
+        status: 404,
+        error: { type: 'invalid_request_error', code: 'model_not_found' },
+      },
+      { sdk: 'openai', status: 429, error: { type: 'tokens', code: 'rate_limit_exceeded' } },
+      {
+        sdk: 'openai',
+        status: 429,
+        error: { type: 'insufficient_quota', code: 'insufficient_quota' },
+      },
+      { sdk: 'openai', status: 500, error: { type: 'server_error' } },
+      { sdk: 'openai', status: 503, error: { type: 'service_unavailable_error' } },
+      { sdk: 'groq', status: 429, error: { type: 'tokens', code: 'rate_limit_exceeded' } },
+      { sdk: 'groq', status: 500, error: { type: 'internal_server_error' } },
+      // OpenRouter sends the status itself as the code.
+      { sdk: 'openai', status: 400, error: { code: 400 } },
+      { sdk: 'openai', status: 401, error: { code: 401 } },
+      { sdk: 'openai', status: 429, error: { code: 429 } },
+      { sdk: 'openai', status: 502, error: { code: 502 } },
+    ] as const)(
+      '$sdk $error.type $error.code fails like the plain call with status $status',
+      async ({ sdk, status, error }) => {
+        const body = { error: { message: 'x', ...error } };
+        const outcomes = [];
+
+        for (const stream of [false, true]) {
+          await server?.close();
+          server = await startRealSdkServer([
+            stream
+              ? // Groq names the event, OpenAI only sends the body.
+                { raw: sseRaw([{ ...(sdk === 'groq' ? { event: 'error' } : {}), data: body }]) }
+              : { status, body },
+          ]);
+          const llm = new VernLLM({
+            client: clients[sdk](server.url),
+            model: 'gpt-test',
+            maxRetries: 1,
+            baseDelayMs: 1,
+            logger: 'silent',
+          });
+          outcomes.push(await failure(llm, stream));
+        }
+
+        expect(outcomes[1]).toEqual(outcomes[0]);
+        expect(outcomes[1]!.status).toBe(status);
+      },
+    );
+
+    it.each([
+      { type: 'something_new' },
+      { code: 200 },
+      { code: 600 },
+      { code: 450.5 },
+      { code: '429' },
+    ])('leaves the unknown error %o as it was', async (error) => {
+      const body = { error: { ...error, message: 'x' } };
+      server = await startRealSdkServer([{ raw: sseRaw([{ data: body }]) }]);
+      const llm = new VernLLM({
+        client: clients.openai(server.url),
+        model: 'gpt-test',
+        maxRetries: 0,
+        logger: 'silent',
+      });
+
+      await expect(failure(llm, true)).resolves.toMatchObject({
+        type: 'unknown',
+        status: undefined,
+      });
+    });
+  });
+});
+
+describe('OpenAI-compatible stream that ends before a finish_reason (real OpenAI SDK)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const event = (delta: object, finishReason: string | null = null) => ({
+    data: {
+      id: 'chatcmpl-1',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-test',
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+    },
+  });
+  const cut = (...events: Array<{ data: unknown }>) => ({ raw: sseRaw(events) });
+  const full = (text: string) => cut(event({ content: text }), event({}, 'stop'));
+  const sdk = (url: string) =>
+    new OpenAI({ apiKey: 'test-key', baseURL: `${url}/v1`, maxRetries: 0 });
+  const params = { userContent: 'hi', jsonMode: false, stream: true } as const;
+  const incomplete = { type: 'network', code: 'stream_incomplete' };
+
+  const llmFor = (
+    url: string,
+    options: Partial<ConstructorParameters<typeof VernLLM>[0]> = {},
+    adapterOptions: Parameters<typeof fromOpenAICompatible>[1] = {},
+  ) =>
+    new VernLLM({
+      client: fromOpenAICompatible(sdk(url), adapterOptions),
+      model: 'gpt-test',
+      maxRetries: 0,
+      ...options,
+    });
+
+  it('fails the chunks reader and finalResult when text was cut', async () => {
+    server = await startRealSdkServer([cut(event({ content: 'Do NOT delete the' }))]);
+
+    const { chunks, finalResult } = await llmFor(server.url).call(params);
+
+    await expect(drain(chunks)).rejects.toMatchObject(incomplete);
+    await expect(finalResult).rejects.toMatchObject(incomplete);
+  });
+
+  it('fails a cut tool call instead of returning half of its arguments', async () => {
+    server = await startRealSdkServer([
+      cut(
+        event({
+          tool_calls: [
+            { index: 0, id: 'call_1', function: { name: 'remove', arguments: '{"path":"/' } },
+          ],
+        }),
+      ),
+    ]);
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      userContent: 'hi',
+      tools: [{ name: 'remove', description: 'removes', parameters: { type: 'object' } }],
+      stream: true,
+    });
+
+    await expect(drain(chunks)).rejects.toMatchObject(incomplete);
+    await expect(finalResult).rejects.toMatchObject(incomplete);
+  });
+
+  it('retries a stream cut before any content', async () => {
+    server = await startRealSdkServer([cut(event({ role: 'assistant' })), full('answer')]);
+
+    const onEvent = vi.fn();
+
+    const { chunks, finalResult } = await llmFor(server.url, {
+      maxRetries: 1,
+      baseDelayMs: 1,
+      onEvent,
+    }).call(params);
+
+    await drain(chunks);
+    await expect(finalResult).resolves.toBe('answer');
+    expect(server.requests).toHaveLength(2);
+    expect(onEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'retry', error: expect.objectContaining(incomplete) }),
+    );
+  });
+
+  it('falls back from a stream cut before any content', async () => {
+    server = await startRealSdkServer([cut(event({ role: 'assistant' })), full('backup')]);
+
+    const { chunks, finalResult } = await llmFor(server.url, {
+      fallback: { client: fromOpenAICompatible(sdk(server.url)), model: 'gpt-backup' },
+    }).call(params);
+
+    await drain(chunks);
+    await expect(finalResult).resolves.toBe('backup');
+  });
+
+  it.each([false, true])('does not cache a cut answer (stream %s)', async (stream) => {
+    const body = {
+      body: {
+        choices: [{ message: { role: 'assistant', content: 'whole' }, finish_reason: 'stop' }],
+      },
+    };
+    server = await startRealSdkServer([
+      cut(event({ content: 'half' })),
+      stream ? full('whole') : body,
+    ]);
+    const llm = llmFor(server.url);
+    const cached = async (streamed: boolean) => {
+      const result = await llm.cachedCall({
+        cacheKey: 'answer',
+        ttl: 60,
+        call: { userContent: 'hi', jsonMode: false, stream: streamed },
+      });
+      if (!streamed) return result;
+      const live = result as unknown as {
+        chunks: AsyncIterable<unknown>;
+        finalResult: Promise<unknown>;
+      };
+      live.finalResult.catch(() => {});
+      for await (const _chunk of live.chunks);
+      return live.finalResult;
+    };
+
+    await expect(cached(true)).rejects.toMatchObject(incomplete);
+    await expect(cached(stream)).resolves.toBe('whole');
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it('reports aborted, not stream_incomplete, when the caller aborts', async () => {
+    server = await startRealSdkServer([
+      {
+        raw: (res) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify(event({ content: 'partial' }).data)}\n\n`);
+        },
+      },
+    ]);
+    const controller = new AbortController();
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      ...params,
+      signal: controller.signal,
+    });
+    const read = async () => {
+      for await (const _chunk of chunks) controller.abort();
+    };
+
+    await expect(read()).rejects.toMatchObject({ type: 'aborted' });
+    await expect(finalResult).rejects.toMatchObject({ type: 'aborted' });
+  });
+
+  it('reports idle_timeout, not stream_incomplete, when the stream goes quiet', async () => {
+    server = await startRealSdkServer([
+      {
+        raw: (res) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify(event({ content: 'partial' }).data)}\n\n`);
+        },
+      },
+    ]);
+
+    const { chunks, finalResult } = await llmFor(server.url, { chunkIdleTimeoutMs: 50 }).call(
+      params,
+    );
+
+    await expect(drain(chunks)).rejects.toMatchObject({ code: 'idle_timeout' });
+    await expect(finalResult).rejects.toMatchObject({ code: 'idle_timeout' });
+  });
+
+  it('returns the text as it is with sendsFinishReason: false', async () => {
+    server = await startRealSdkServer([cut(event({ content: 'no end marker' }))]);
+
+    const { chunks, finalResult } = await llmFor(server.url, {}, { sendsFinishReason: false }).call(
+      params,
+    );
+
+    await drain(chunks);
+    await expect(finalResult).resolves.toBe('no end marker');
+  });
+});
+
+describe('tool call ids VernLLM makes (real OpenAI SDK)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  it('stays within the 40 characters OpenAI accepts for a long tool name', async () => {
+    const name = 'mcp__github__create_pull_request_review';
+    server = await startRealSdkServer([
+      {
+        body: {
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{ type: 'function', function: { name, arguments: '{}' } }],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        },
+      },
+    ]);
+    const llm = new VernLLM({
+      client: fromOpenAICompatible(
+        new OpenAI({ apiKey: 'test-key', baseURL: `${server.url}/v1`, maxRetries: 0 }),
+      ),
+      model: 'gpt-test',
+    });
+
+    const result = await llm.call({
+      userContent: 'review',
+      tools: [{ name, description: 'reviews', parameters: { type: 'object' } }],
+    });
+
+    const [call] = (result as { toolCalls: Array<{ id: string }> }).toolCalls;
+    expect(call!.id).toMatch(/^mcp__github__create_pul_[0-9a-f]{16}$/);
+    expect(call!.id).toHaveLength(40);
+  });
+});
+
+describe('fromSnowflakeCortex and a stream with no finish_reason (real OpenAI SDK)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const stream = async (options?: Parameters<typeof fromSnowflakeCortex>[1]) => {
+    server = await startRealSdkServer([
+      { raw: sseRaw([{ data: { choices: [{ index: 0, delta: { content: 'done' } }] } }]) },
+    ]);
+    const openai = new OpenAI({ apiKey: 'k', baseURL: `${server.url}/v1`, maxRetries: 0 });
+    const llm = new VernLLM({
+      client: fromSnowflakeCortex(openai, options),
+      model: 'claude-test',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const { chunks, finalResult } = await llm.call({
+      userContent: 'hi',
+      jsonMode: false,
+      stream: true,
+    });
+    finalResult.catch(() => {});
+    await drain(chunks);
+    return finalResult;
+  };
+
+  it.each([undefined, {}, { sendsFinishReason: undefined }])(
+    'accepts it by default (options %o)',
+    async (options) => {
+      await expect(stream(options)).resolves.toBe('done');
+    },
+  );
+
+  it('fails it with sendsFinishReason: true', async () => {
+    await expect(stream({ sendsFinishReason: true })).rejects.toMatchObject({
+      code: 'stream_incomplete',
     });
   });
 });

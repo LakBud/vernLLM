@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { fromAnthropic } from '../../../../src/adapters/claude/index.js';
+import { LLMError } from '../../../../src/types/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
 import { at, drain } from '../../../helpers.js';
 import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../../realSdkServer.js';
@@ -412,7 +413,14 @@ describe('Anthropic adapter integration (real @anthropic-ai/sdk client)', () => 
             },
           },
           { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
-          { event: 'message_delta', data: { type: 'message_delta', usage: { output_tokens: 5 } } },
+          {
+            event: 'message_delta',
+            data: {
+              type: 'message_delta',
+              delta: { stop_reason: 'end_turn' },
+              usage: { output_tokens: 5 },
+            },
+          },
           { event: 'message_stop', data: { type: 'message_stop' } },
         ]),
       },
@@ -613,7 +621,11 @@ describe('Anthropic adapter integration, thinking, caching and forced tool_choic
             delta: { type: 'input_json_delta', partial_json: '{"city":"Oslo"}' },
           } as never),
           event({ type: 'content_block_stop', index: 1 } as never),
-          event({ type: 'message_delta', usage: { output_tokens: 5 } } as never),
+          event({
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: 5 },
+          } as never),
           event({ type: 'message_stop' }),
         ]),
       },
@@ -727,7 +739,14 @@ describe('Anthropic adapter integration, thinking, caching and forced tool_choic
             },
           },
           { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
-          { event: 'message_delta', data: { type: 'message_delta', usage: { output_tokens: 5 } } },
+          {
+            event: 'message_delta',
+            data: {
+              type: 'message_delta',
+              delta: { stop_reason: 'end_turn' },
+              usage: { output_tokens: 5 },
+            },
+          },
           { event: 'message_stop', data: { type: 'message_stop' } },
         ]),
       },
@@ -805,6 +824,7 @@ describe('Anthropic adapter integration, thinking, caching and forced tool_choic
             event: 'message_delta',
             data: {
               type: 'message_delta',
+              delta: { stop_reason: 'end_turn' },
               usage: {
                 output_tokens: 5,
                 input_tokens: 10,
@@ -896,5 +916,152 @@ describe('Anthropic adapter integration, thinking, caching and forced tool_choic
     const sent = at(server.requests, 0).body as Record<string, unknown>;
     expect(sent.output_config).toMatchObject({ format: { type: 'json_schema' } });
     expect(sent).not.toHaveProperty('tool_choice');
+  });
+
+  describe('an error sent inside a 200 stream', () => {
+    /** What a caller can tell apart about a failed call. */
+    async function failure(llm: VernLLM, stream: boolean) {
+      const error = await llm
+        .call({ userContent: 'hi', stream })
+        .then((r) => (stream ? (r as unknown as { finalResult: Promise<unknown> }).finalResult : r))
+        .catch((e: unknown) => e);
+      if (!(error instanceof LLMError)) throw new Error('expected an LLMError');
+      const { type, status, code, retryable, countsTowardBreaker } = error;
+      return {
+        type,
+        status,
+        code,
+        retryable,
+        countsTowardBreaker,
+        requests: server!.requests.length,
+      };
+    }
+
+    it.each([
+      ['invalid_request_error', 400],
+      ['authentication_error', 401],
+      ['billing_error', 402],
+      ['permission_error', 403],
+      ['not_found_error', 404],
+      ['conflict_error', 409],
+      ['request_too_large', 413],
+      ['rate_limit_error', 429],
+      ['api_error', 500],
+      ['timeout_error', 504],
+      ['overloaded_error', 529],
+    ])('%s fails like the plain call with status %i', async (errorType, status) => {
+      const body = { type: 'error', error: { type: errorType, message: 'x' } };
+      const outcomes = [];
+
+      for (const stream of [false, true]) {
+        await server?.close();
+        server = await startRealSdkServer([
+          stream ? { raw: sseRaw([{ event: 'error', data: body }]) } : { status, body },
+        ]);
+        const client = new Anthropic({ apiKey: 'k', baseURL: server.url, maxRetries: 0 });
+        const llm = new VernLLM({
+          client: fromAnthropic(client),
+          model: 'claude-test',
+          maxRetries: 1,
+          baseDelayMs: 1,
+          logger: 'silent',
+        });
+        outcomes.push(await failure(llm, stream));
+      }
+
+      expect(outcomes[1]).toEqual(outcomes[0]);
+      expect(outcomes[1]!.status).toBe(status);
+    });
+
+    it('leaves an unknown error type as it was', async () => {
+      const body = { type: 'error', error: { type: 'constructor', message: 'x' } };
+      server = await startRealSdkServer([{ raw: sseRaw([{ event: 'error', data: body }]) }]);
+      const client = new Anthropic({ apiKey: 'k', baseURL: server.url, maxRetries: 0 });
+      const llm = new VernLLM({
+        client: fromAnthropic(client),
+        model: 'claude-test',
+        maxRetries: 0,
+        logger: 'silent',
+      });
+
+      await expect(failure(llm, true)).resolves.toMatchObject({
+        type: 'unknown',
+        status: undefined,
+      });
+    });
+  });
+});
+
+describe('Anthropic stream that ends before a stop_reason (real @anthropic-ai/sdk client)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const event = (data: { type: string }) => ({ event: data.type, data });
+  const start = event({
+    type: 'message_start',
+    message: { usage: { input_tokens: 8 } },
+  } as { type: string });
+  const block = (content_block: object, delta: object) => [
+    event({ type: 'content_block_start', index: 0, content_block } as { type: string }),
+    event({ type: 'content_block_delta', index: 0, delta } as { type: string }),
+  ];
+  const text = block({ type: 'text', text: '' }, { type: 'text_delta', text: 'Do NOT delete the' });
+  const toolUse = block(
+    { type: 'tool_use', id: 'toolu_1', name: 'remove', input: {} },
+    { type: 'input_json_delta', partial_json: '{"path":"/' },
+  );
+  const incomplete = { type: 'network', code: 'stream_incomplete' };
+  const llmFor = (url: string) =>
+    new VernLLM({
+      client: fromAnthropic(new Anthropic({ apiKey: 'test-key', baseURL: url, maxRetries: 0 })),
+      model: 'claude-test',
+      maxRetries: 0,
+    });
+
+  it.each([
+    { cutting: 'text', events: text },
+    { cutting: 'a tool call', events: toolUse },
+  ])('fails the chunks reader and finalResult when $cutting was cut', async ({ events }) => {
+    server = await startRealSdkServer([{ raw: sseRaw([start, ...events]) }]);
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      userContent: 'hi',
+      tools: [{ name: 'remove', description: 'removes', parameters: { type: 'object' } }],
+      stream: true,
+    });
+
+    await expect(drain(chunks)).rejects.toMatchObject(incomplete);
+    await expect(finalResult).rejects.toMatchObject(incomplete);
+  });
+
+  it('reports aborted, not stream_incomplete, when the caller aborts', async () => {
+    server = await startRealSdkServer([
+      {
+        raw: (res) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          for (const e of [start, ...text]) {
+            res.write(`event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
+          }
+        },
+      },
+    ]);
+    const controller = new AbortController();
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      userContent: 'hi',
+      jsonMode: false,
+      stream: true,
+      signal: controller.signal,
+    });
+    const read = async () => {
+      for await (const _chunk of chunks) controller.abort();
+    };
+
+    await expect(read()).rejects.toMatchObject({ type: 'aborted' });
+    await expect(finalResult).rejects.toMatchObject({ type: 'aborted' });
   });
 });

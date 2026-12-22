@@ -317,4 +317,164 @@ describe('Anthropic adapter integration', () => {
       );
     });
   });
+
+  it.each([
+    {
+      name: 'joins plain system messages in order',
+      added: 'SAFETY RULE',
+      system: 'You are a bot\n\nSAFETY RULE',
+    },
+    {
+      name: 'keeps a block array system message, cache control included',
+      added: [{ type: 'text', text: 'SAFETY RULE', cache_control: { type: 'ephemeral' } }],
+      system: [
+        { type: 'text', text: 'You are a bot' },
+        { type: 'text', text: 'SAFETY RULE', cache_control: { type: 'ephemeral' } },
+      ],
+    },
+    { name: 'ignores an empty system message', added: '', system: 'You are a bot' },
+  ])('$name', async ({ added, system }) => {
+    const create = vi.fn<AnthropicClient['messages']['create']>(async () => ({
+      content: [{ type: 'text', text: 'ok' }],
+    }));
+    const llm = new VernLLM({
+      client: fromAnthropic({ messages: { create } }),
+      model: 'claude-test',
+      middleware: [
+        {
+          name: 'safety',
+          transform: ({ messages }) => ({
+            messages: [
+              messages[0]!,
+              { role: 'system', content: added as string },
+              ...messages.slice(1),
+            ],
+          }),
+        },
+      ],
+    });
+
+    await llm.call({ systemPrompt: 'You are a bot', userContent: 'hi' });
+
+    expect(create.mock.calls[0]![0].system).toEqual(system);
+  });
+
+  const turn = (...ids: string[]) => [
+    {
+      role: 'assistant' as const,
+      tool_calls: ids.map((id) => ({
+        id,
+        type: 'function' as const,
+        function: { name: 'get_time', arguments: '{}' },
+      })),
+    },
+    ...ids.map((id) => ({ role: 'tool' as const, tool_call_id: id, content: id })),
+  ];
+
+  it('rewrites stored tool ids Claude rejects, keeping each result with its call', async () => {
+    const create = vi.fn<AnthropicClient['messages']['create']>(async () => ({
+      content: [{ type: 'text', text: 'ok' }],
+    }));
+
+    await fromAnthropic({ messages: { create } }).chat.completions.create(
+      {
+        model: 'claude-test',
+        max_tokens: 10,
+        messages: [
+          { role: 'user', content: 'q' },
+          ...turn('get_time#0', 'toolu_1'),
+          ...turn('get_time#0'),
+          // Already valid, and what the first rewrite would otherwise produce.
+          ...turn('get_time_0'),
+          // Valid but already used.
+          ...turn('toolu_1'),
+          ...turn(''),
+          // A result with no call is left for the API to reject.
+          { role: 'tool', tool_call_id: 'orphan', content: 'x' },
+        ],
+      },
+      { signal: new AbortController().signal },
+    );
+
+    const blocks = create.mock.calls[0]![0].messages.flatMap((m) =>
+      Array.isArray(m.content) ? m.content : [],
+    );
+    const calls = blocks.flatMap((b) => (b.type === 'tool_use' ? [b.id] : []));
+    const results = blocks.flatMap((b) => (b.type === 'tool_result' ? [b.tool_use_id] : []));
+
+    expect(calls).toEqual([
+      'get_time_0_2',
+      'toolu_1',
+      'get_time_0_3',
+      'get_time_0',
+      'toolu_1_2',
+      '_2',
+    ]);
+    expect(results).toEqual([...calls, 'orphan']);
+  });
+
+  const sentIds = async (messages: unknown[]) => {
+    const create = vi.fn<AnthropicClient['messages']['create']>(async () => ({
+      content: [{ type: 'text', text: 'ok' }],
+    }));
+
+    await fromAnthropic({ messages: { create } }).chat.completions.create(
+      { model: 'claude-test', max_tokens: 10, messages: messages as never },
+      { signal: new AbortController().signal },
+    );
+
+    const blocks = create.mock.calls[0]![0].messages.flatMap((m) =>
+      Array.isArray(m.content) ? m.content : [],
+    );
+    return {
+      calls: blocks.flatMap((b) => (b.type === 'tool_use' ? [b.id] : [])),
+      results: blocks.flatMap((b) =>
+        b.type === 'tool_result' ? [[b.tool_use_id, b.content]] : [],
+      ),
+    };
+  };
+
+  it('pairs each result with its own call when one turn repeats an id', async () => {
+    const twice = () => [
+      {
+        role: 'assistant',
+        tool_calls: [1, 2].map(() => ({
+          id: 'dup',
+          type: 'function',
+          function: { name: 'get_time', arguments: '{}' },
+        })),
+      },
+      { role: 'tool', tool_call_id: 'dup', content: 'first' },
+      { role: 'tool', tool_call_id: 'dup', content: 'second' },
+    ];
+
+    const { calls, results } = await sentIds([
+      { role: 'user', content: 'q' },
+      ...twice(),
+      // A call left unanswered must not pass its new id on to a later result.
+      { ...twice()[0] },
+      ...twice(),
+    ]);
+
+    expect(calls).toEqual(['dup', 'dup_2', 'dup_3', 'dup_4', 'dup_5', 'dup_6']);
+    expect(results).toEqual([
+      ['dup', 'first'],
+      ['dup_2', 'second'],
+      ['dup_5', 'first'],
+      ['dup_6', 'second'],
+    ]);
+  });
+
+  it('rewrites a long history that repeats one id in linear time', async () => {
+    const messages = Array.from({ length: 2000 }, () => turn('get_time#0')).flat();
+    const has = vi.spyOn(Set.prototype, 'has');
+
+    const { calls } = await sentIds([{ role: 'user', content: 'q' }, ...messages]);
+    const lookups = has.mock.calls.length;
+    has.mockRestore();
+
+    expect(calls.at(-1)).toBe('get_time_0_2000');
+    // A search that restarts at _2 for every turn needs millions.
+    expect(lookups).toBeLessThan(50_000);
+  });
 });

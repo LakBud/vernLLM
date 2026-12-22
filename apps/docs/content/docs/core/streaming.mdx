@@ -235,6 +235,20 @@ that reliably streams one chunk and then hangs is exactly the kind of unhealthy 
 breaker exists to catch. See [Circuit Breaker](/docs/core/circuit-breaker) and
 [Retries](/docs/core/retries) for the underlying policy this reuses.
 
+## Cut streams
+
+A dropped connection can end a stream as cleanly as a finished answer does. Each built in SDK
+adapter therefore waits for the provider to say it is done: a `finish_reason` from OpenAI compatible
+providers, a `stop_reason` from Anthropic, a `finishReason` from Gemini and `messageStop` from
+Bedrock. A stream that ends without it fails with `LLMError('network')` and code
+`stream_incomplete`. The split above applies: it is retried before the first content chunk, and
+surfaces on `chunks` and `finalResult` after it. `cachedCall()` never caches it.
+
+For a compatible provider that never sends a `finish_reason`, set
+[`sendsFinishReason: false`](/docs/adapters/openai-compatible#streaming). `fromFetch` and your own
+`createStream` can't be checked this way, see
+[Custom Providers - fromFetch](/docs/adapters/custom-fetch#cut-streams).
+
 ## Per-chunk idle timeout
 
 `timeoutMs` only bounds opening the stream and its first chunk. Every gap after that is bounded

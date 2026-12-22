@@ -306,6 +306,65 @@ describe('VernLLM, fallback', () => {
     expect(exhausted.retryAfterMs).toBe(7_000);
   });
 
+  describe('a cancellation while a fallback is running', () => {
+    /** The primary fails at once; the fallback never answers and settles only through its signal. */
+    function stuckOnFallback(onFallback: () => void) {
+      const { client } = createMockClient([new FakeApiError('down', 503)]);
+      const untilAborted = (signal: AbortSignal) =>
+        new Promise<never>((_, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          onFallback();
+        });
+      client.chat.completions.createStream = () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => Promise.reject(new FakeApiError('down', 503)),
+        }),
+      });
+
+      return new VernLLM({
+        client,
+        model: 'm',
+        maxRetries: 0,
+        fallback: {
+          model: 'm2',
+          client: {
+            chat: {
+              completions: {
+                create: (_params, { signal }) => untilAborted(signal),
+                async *createStream(_params, { signal }) {
+                  yield await untilAborted(signal);
+                },
+              },
+            },
+          },
+        },
+      });
+    }
+
+    it.each([false, true])(
+      'rejects as aborted, not fallback_exhausted, on an abort (stream: %s)',
+      async (stream) => {
+        const controller = new AbortController();
+        const llm = stuckOnFallback(() => controller.abort());
+
+        await expect(
+          llm.call({ userContent: 'hi', signal: controller.signal, stream }),
+        ).rejects.toMatchObject({ type: 'aborted' });
+      },
+    );
+
+    it.each([false, true])(
+      'rejects with deadline_exceeded once the deadline passes (stream: %s)',
+      async (stream) => {
+        const llm = stuckOnFallback(() => {});
+
+        await expect(llm.call({ userContent: 'hi', deadlineMs: 20, stream })).rejects.toMatchObject(
+          { type: 'aborted', code: 'deadline_exceeded' },
+        );
+      },
+    );
+  });
+
   it('no fallback configured throws the plain error, identical to pre-fallback behavior', async () => {
     const { client } = createMockClient([new Error('down')]);
     const llm = new VernLLM({ client, model: 'm', maxRetries: 0, baseDelayMs: 0 });

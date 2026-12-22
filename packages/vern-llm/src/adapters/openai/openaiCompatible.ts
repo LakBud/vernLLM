@@ -8,6 +8,8 @@ import {
   type EffortTokenTable,
 } from '../internal/reasoningBudget.utils.js';
 import { readMaxRetries, sdkRetryWarning } from '../internal/sdkRetries.js';
+import { assertStreamFinished } from '../internal/streamEnd.js';
+import { OPENAI_ERROR_STATUSES, withStreamErrorStatus } from '../internal/streamErrors.js';
 import { openAICompatibleProvider } from './provider.js';
 import { toQuotaExhaustedError } from './quota.js';
 import {
@@ -37,6 +39,12 @@ export interface OpenAICompatibleAdapterOptions {
    * usage.
    */
   supportsStreamUsage?: boolean;
+  /**
+   * Whether the provider ends every stream with a `finish_reason`. Default `true`: a stream that
+   * ends without one fails with `stream_incomplete`, since a dropped connection looks the same as
+   * a finished answer. Set `false` for a provider that never sends one.
+   */
+  sendsFinishReason?: boolean;
   /**
    * Overrides the token counts `budgetTokens` buckets into when
    * `reasoningEffort` isn't set. Omitted tiers keep the default.
@@ -73,7 +81,11 @@ export function fromOpenAICompatible(
   options: OpenAICompatibleAdapterOptions = {},
 ): LLMClient {
   const raw = client as LLMClient;
-  const { supportsStreamUsage = true, supportsWithResponse = false } = options;
+  const {
+    supportsStreamUsage = true,
+    sendsFinishReason = true,
+    supportsWithResponse = false,
+  } = options;
   const effortTokenTable = resolveEffortTokenTable(options.reasoningEffortTokens);
   const provider = openAICompatibleProvider(client, options.provider);
   let logger: Logger | undefined;
@@ -151,9 +163,20 @@ export function fromOpenAICompatible(
           }
 
           const toolCallIndexes = createToolCallIndexState();
-          for await (const chunk of stream) {
+          const chunks = withStreamErrorStatus(
+            stream,
+            OPENAI_ERROR_STATUSES,
+            toQuotaExhaustedError,
+          );
+          let finished = !sendsFinishReason;
+          for await (const chunk of chunks) {
+            if (chunk.choices?.[0]?.finish_reason) finished = true;
             yield* toWireStreamChunks(chunk, toolCallIndexes);
           }
+          assertStreamFinished(
+            finished,
+            ' Set sendsFinishReason: false on the adapter if this provider never sends a finish_reason.',
+          );
           yield* finishToolCallIds(toolCallIndexes);
         },
       },

@@ -122,3 +122,6 @@ export function jpegImage(width = 64, height = 64) {
   new DataView(bytes.buffer).setUint16(15, width);
   return { data: base64(bytes), mimeType: 'image/jpeg', bytes };
 }
+
+/** The last event of a finished stream. Without it a stream counts as cut off. */
+export const bedrockStop = { messageStop: { stopReason: 'end_turn' } };

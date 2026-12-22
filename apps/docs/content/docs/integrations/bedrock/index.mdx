@@ -101,7 +101,7 @@ can't be checked and gets no warning, even if it still retries.
 | `nativeStructuredOutputModels`      | none                                                     | Models that send `jsonSchema` as `outputConfig.textFormat`, see [Combining tools with jsonSchema](#combining-tools-with-jsonschema) |
 | `toolUseSupportedModels`            | none, no preflight                                       | Models known to support tool use, see [Preflighting tool-use support](#preflighting-tool-use-support)                               |
 | `forcedToolChoiceUnsupportedModels` | Fable 5.1+, Opus 5.5+, Claude 6+                         | Models that reject a forced `tool_choice`, see [below](#models-that-reject-a-forced-tool_choice)                                    |
-| `adaptiveOnlyModels`                | Opus 4.7+, every Claude 5 tier                           | Adds models that only accept adaptive thinking, see [Reasoning](#reasoning)                                                         |
+| `adaptiveOnlyModels`                | Claude 4.7+, any family                                  | Adds models that only accept adaptive thinking, see [Reasoning](#reasoning)                                                         |
 | `temperatureUnsupportedModels`      | Claude 4.7+                                              | Models that reject `temperature`, which is then left out, see [Reasoning](#reasoning)                                               |
 | `reasoningEffortTokens`             | `minimal` 1024, `low` 4096, `medium` 16000, `high` 32000 | Token count each `reasoningEffort` tier maps onto                                                                                   |
 | `claudeModels`                      | ids containing `claude`                                  | Adds Claude models whose id doesn't say so, see [Reasoning](#reasoning)                                                             |
@@ -260,10 +260,10 @@ legacy path), which takes a parsed object and does have `strict`.
 Converse has no reasoning field, so `budgetTokens` and `reasoningEffort` reach Claude models only,
 as Claude's own `thinking` inside `additionalModelRequestFields`. Other models get neither.
 
-| Claude model                                            | Sent                                                                                |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Accepts a manual budget                                 | `thinking: { type: 'enabled', budget_tokens }`, at least 1024 and below `maxTokens` |
-| Adaptive only (Opus 4.7 and later, every Claude 5 tier) | `thinking: { type: 'adaptive' }` plus `outputConfig.effort`                         |
+| Claude model                                     | Sent                                                                                |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| Accepts a manual budget                          | `thinking: { type: 'enabled', budget_tokens }`, at least 1024 and below `maxTokens` |
+| Adaptive only (Claude 4.7 and later, any family) | `thinking: { type: 'adaptive' }` plus `outputConfig.effort`                         |
 
 `temperature` is dropped whenever thinking goes out, since Claude rejects both together, and always
 on Claude 4.7 and later, which reject it outright. `temperatureUnsupportedModels` replaces that
@@ -331,8 +331,9 @@ for await (const chunk of chunks) {
   A mid-stream AWS exception event, `throttlingException`, `validationException`,
   `internalServerException`, `serviceUnavailableException`, or `modelStreamErrorException`, is
   surfaced as a correctly-typed `LLMError` (with a real HTTP status where AWS provides one) rather
-  than being silently dropped. See [Error Handling](/docs/core/error-handling) for the `LLMError`
-  shape.
+  than being silently dropped. A `validationException` is `LLMError('api')` with status 400, like
+  the same rejection of a plain call: it is not retried, and the next fallback target is tried. See
+  [Error Handling](/docs/core/error-handling) for the `LLMError` shape.
 </Callout>
 
 See [Streaming](/docs/core/streaming) for the full `stream: true` contract.
@@ -344,12 +345,12 @@ See [Streaming](/docs/core/streaming) for the full `stream: true` contract.
   `toolChoice` forces tool use, the same restriction as the underlying Claude API itself (see
   [Anthropic → Tool calling](/docs/adapters/anthropic#tool-calling)). Setting
   `budgetTokens`/`reasoningEffort` alongside a forced `toolChoice` (a specific tool, or
-  `'required'`) throws `LLMError('invalid_params')` locally before the request is sent, Bedrock
-  rejects the combination outright otherwise. `toolChoice: 'auto'` (the default when `tools` is set)
-  works fine alongside thinking. Pass `budgetTokens: null`/`reasoningEffort: null` to opt one call
-  out of an instance-level reasoning default when it needs a forced choice. This only applies to
-  Claude models, non-Claude models on Bedrock don't support `budgetTokens`/`reasoningEffort` at all
-  (see the reasoning note above). See [Call Params →
+  `'required'`) throws `LLMError('invalid_params')`, code `unsupported_capability`, locally before
+  the request is sent, Bedrock rejects the combination outright otherwise. `toolChoice: 'auto'` (the
+  default when `tools` is set) works fine alongside thinking. Pass `budgetTokens:
+  null`/`reasoningEffort: null` to opt one call out of an instance-level reasoning default when it
+  needs a forced choice. This only applies to Claude models, non-Claude models on Bedrock don't
+  support `budgetTokens`/`reasoningEffort` at all (see the reasoning note above). See [Call Params →
   Reasoning](/docs/API-reference/call-params#reasoning-budget) for the full detail.
 </Callout>
 

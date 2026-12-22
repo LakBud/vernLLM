@@ -30,7 +30,7 @@ export interface BedrockAdapterOptions {
   reasoningEffortTokens?: Partial<EffortTokenTable>;
   /**
    * Adds models that only accept adaptive thinking, on top of the built in
-   * rule (Claude Opus 4.7 and later, every Claude 5 tier model).
+   * rule (Claude 4.7 and later, in any family).
    */
   adaptiveOnlyModels?: ModelCapabilityOverride;
   /**

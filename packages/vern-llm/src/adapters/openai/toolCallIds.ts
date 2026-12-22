@@ -1,21 +1,14 @@
+import { createToolCallId } from '../internal/toolCallIds.js';
+
 import type { WireToolCall } from '../../types/index.js';
 
 /**
  * The id of every call in one response, in order. A call the provider sent no
- * id for, as Gemini's compatible endpoint can, gets its name and position, such
- * as `get_time#1`, with a suffix if the response already uses that id. Ids the
- * provider sent are kept, so the streamed and plain paths give the same ids.
+ * id for, as Gemini's compatible endpoint can, gets a new one. Ids the provider
+ * sent are kept.
  */
 export function fillToolCallIds(calls: readonly { id?: string; name?: string }[]): string[] {
-  const taken = new Set(calls.flatMap((call) => (call.id ? [call.id] : [])));
-  return calls.map((call, position) => {
-    if (call.id) return call.id;
-    const base = `${call.name}#${position}`;
-    let id = base;
-    for (let n = 2; taken.has(id); n += 1) id = `${base}_${n}`;
-    taken.add(id);
-    return id;
-  });
+  return calls.map((call) => call.id || createToolCallId(call.name));
 }
 
 /** `response` with an id on every tool call. Copies only when one is missing. */
