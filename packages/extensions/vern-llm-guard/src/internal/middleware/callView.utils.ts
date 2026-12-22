@@ -1,3 +1,4 @@
+import { isJsonText } from '../segments/jsonView.utils.js';
 import { tokenizeKnown } from '../tokens/tokens.js';
 
 import type { CallView } from '../../types/index.js';
@@ -18,7 +19,7 @@ export function callViewOf(state: CallState, meta: CallMeta | undefined): CallVi
   return {
     input: state.inputText.map(({ source, text }) => ({
       source,
-      text: tokenizeKnown(text, state.tokens),
+      text: tokenizeKnown(text, state.tokens, { json: isJsonText(text) }),
     })),
     ...(meta !== undefined && { meta }),
   };

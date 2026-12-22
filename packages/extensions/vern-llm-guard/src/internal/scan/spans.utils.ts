@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { isImage } from '../segments/isImage.utils.js';
+import { declaredJson, type JsonView } from '../segments/jsonView.utils.js';
 
 import type { Finding } from '../../types/index.js';
 import type { InputSegment } from '../segments/types.js';
@@ -12,6 +13,9 @@ import type { Span } from './types.js';
  */
 export function segmentKey(segment: InputSegment): string {
   const hash = createHash('sha256');
+  // Declared JSON is read differently, so what is found in it is remembered apart.
+  const json = declaredJson(segment);
+  if (json !== undefined) hash.update(`json ${json.join()}\u0000`);
   if (isImage(segment)) {
     hash
       .update('image\u0000')
@@ -85,4 +89,17 @@ export function toSpans(found: unknown, texts: readonly (string | undefined)[]):
     grouped[segment]!.push(spanOf(entry, texts[segment]));
   }
   return grouped;
+}
+
+/**
+ * Spans found in the view of a JSON segment, moved to where they are in its source. One that cannot
+ * be replaced there keeps only its label, so a `redact` check blocks.
+ */
+export function toSource(spans: readonly Span[], view: JsonView | undefined): readonly Span[] {
+  if (view === undefined) return spans;
+  return spans.map((span) => {
+    const { label, start, end } = span;
+    if (start === undefined) return span;
+    return { ...(label !== undefined && { label }), ...view.locate(start, end!) };
+  });
 }

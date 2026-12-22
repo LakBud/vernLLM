@@ -1,10 +1,11 @@
 import { scan } from '../scan/scan.js';
 import { applyReplacements } from '../segments/applyReplacements.utils.js';
+import { declareJson, encodeAt } from '../segments/jsonView.utils.js';
 import { outputSegments } from '../segments/outputSegments.utils.js';
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
 import { restoreTokens, tokenizeKnown, tokenRanges } from '../tokens/tokens.js';
-import { startState, stringAt } from './json.utils.js';
+import { uniqueKeys } from './uniqueKeys.utils.js';
 
 import type { OutputReport, Segment } from '../../types/index.js';
 import type { CompiledCheck } from '../../types/resolvedConfig.js';
@@ -14,17 +15,50 @@ import type { GateInput, GateResult } from './types.js';
 
 type Pieces = Map<number, SpanReplacement[]>;
 
-/** The text a check's `redact` finding becomes. Outside a JSON string it has to be one itself. */
-function maskFor(input: GateInput, finding: ScanFinding, text: string, start: number): string {
-  const mask = input.compiled.mask(finding.span.label ?? finding.check.label);
-  return input.json === true && !stringAt(startState(), text, start) ? JSON.stringify(mask) : mask;
+/** The text a check's `redact` finding becomes, written for where it goes. */
+function maskFor(input: GateInput, { span, check }: ScanFinding): string {
+  return encodeAt(span, input.compiled.mask(span.label ?? check.label));
+}
+
+/**
+ * The first output check that has to refuse an answer it cannot read all of: an enforced one that
+ * fails closed and would block or redact.
+ */
+function unreadBy({ compiled, deps }: GateInput): CompiledCheck | undefined {
+  return compiled.checks.find(
+    (check) =>
+      !check.audit &&
+      check.failClosed &&
+      check.action !== 'label' &&
+      check.sources.has('output') &&
+      // A `when` that throws has blocked the scan already.
+      check.when?.(deps.ctx) !== false,
+  );
+}
+
+/**
+ * Why the replacements cannot be made: one is in something that can only be read, or the answer
+ * leads back into itself. `check` is the one that asked, when a check did.
+ */
+function unwritable(
+  extracted: Extracted,
+  replacements: readonly Replacement[],
+  findings: readonly ScanFinding[],
+): GateResult['blocked'] {
+  const stuck = replacements.find(
+    ({ segment }) => extracted.cyclic === true || extracted.readonly?.has(segment) === true,
+  );
+  if (stuck === undefined) return undefined;
+  const asked = findings.find(
+    ({ check, segment }) => check.action === 'redact' && segment === stuck.segment,
+  );
+  return { check: asked?.check.id, label: asked?.check.label, failed: true };
 }
 
 /** The replacements that `redact` checks ask for, by segment, and how many there are. */
 function redactions(
   input: GateInput,
   findings: readonly ScanFinding[],
-  tokenized: readonly string[],
 ): { pieces: Pieces; masked: number } {
   const pieces: Pieces = new Map();
   let masked = 0;
@@ -33,7 +67,7 @@ function redactions(
     if (finding.check.action !== 'redact') continue;
     const { start, end } = finding.span as { start: number; end: number };
     const list = pieces.get(finding.segment) ?? [];
-    list.push({ start, end, text: maskFor(input, finding, tokenized[finding.segment]!, start) });
+    list.push({ start, end, text: maskFor(input, finding) });
     pieces.set(finding.segment, list);
     masked++;
   }
@@ -86,6 +120,7 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
     tokenizeKnown(unmark(text, input.marker), tokens, { json }),
   );
   const segments: Segment[] = tokenized.map((text) => ({ text, source: 'output' }));
+  if (json) for (const segment of segments) declareJson(segment);
 
   const ranges = tokenized.map((text) => tokenRanges(text, tokens));
   // A finding on a token is what the user sent, echoed back, so it is not this answer's.
@@ -102,15 +137,32 @@ export async function gateOutput(input: GateInput): Promise<GateResult> {
   const { unscanned: _unscanned, ...phase } = scanned.report;
   const report: OutputReport = { ...phase, restored: 0, unrestored: 0 };
 
-  if (scanned.blocked !== undefined) {
-    return { value, report, blocked: scanned.blocked, masked: 0, ms: scanned.ms };
+  // What cannot be read cannot be passed as checked.
+  const unread =
+    scanned.blocked === undefined && extracted.opaque !== undefined ? unreadBy(input) : undefined;
+  if (unread !== undefined) report.errors.push({ check: unread.id, name: 'UnreadableValue' });
+  const blocked =
+    scanned.blocked ?? (unread && { check: unread.id, label: unread.label, failed: true });
+
+  if (blocked !== undefined) {
+    return { value, report, blocked, masked: 0, ms: scanned.ms };
   }
 
-  const { pieces, masked } = redactions(input, scanned.findings, tokenized);
+  const { pieces, masked } = redactions(input, scanned.findings);
   const replacements = restoreSegments(input, extracted, original, tokenized, pieces, report);
 
+  const refused = unwritable(extracted, replacements, scanned.findings);
+  if (refused !== undefined) {
+    report.errors.push({ check: refused.check, name: 'UnreadableValue' });
+    return { value, report, blocked: refused, masked: 0, ms: scanned.ms };
+  }
+
+  let answer =
+    replacements.length === 0 ? value : applyReplacements(value, extracted, replacements);
+  if (json && typeof value === 'string') answer = uniqueKeys(value, answer as string);
+
   return {
-    value: replacements.length === 0 ? value : applyReplacements(value, extracted, replacements),
+    value: answer,
     report,
     masked,
     ms: scanned.ms,

@@ -6,6 +6,10 @@ export interface Span {
   readonly label?: string;
   readonly start?: number;
   readonly end?: number;
+  /** For a span in JSON text: how many JSON strings enclose it. */
+  readonly depth?: number;
+  /** The span is a bare JSON value, so what replaces it has to be quoted. */
+  readonly bare?: true;
   /** The detector did not read this segment. It is remembered, since asking again gives the same. */
   readonly unscanned?: true;
 }

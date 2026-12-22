@@ -857,7 +857,7 @@ describe('bedrockGuardrail', () => {
       });
       const controller = new AbortController();
       const pending = detect([user('slow')], controller.signal);
-      await later(5);
+      await vi.waitFor(() => expect(signals).toHaveLength(1));
 
       controller.abort(new Error('timed out'));
 

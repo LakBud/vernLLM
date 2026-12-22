@@ -99,7 +99,7 @@ const guard = guardMiddleware({
 
 ### Checking answers and streams
 
-A check with `on: 'output'` runs on the answer, tool call arguments included. Streams go through the same steps as they arrive: text is released only after every check covering it passed, and a hold window catches a value split across chunks.
+A check with `on: 'output'` runs on the answer, tool call arguments, property names and class instances from a `schema` included. An answer holding a value that can't be read, such as bytes, is refused. A value that can be read but not rewritten, such as a `URL` or an `Error`, is refused only when it would have to be changed. Streams go through the same steps as they arrive: text is released only after every check covering it passed, and a hold window catches a value split across chunks.
 
 ### Slow classifiers without the latency
 

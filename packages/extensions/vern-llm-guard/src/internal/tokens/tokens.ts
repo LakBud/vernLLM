@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 
+import { isJsonText } from '../segments/jsonView.utils.js';
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { canonical, jsonSpelling, matchStarts, openEscape } from './jsonEscapes.utils.js';
 
@@ -9,6 +10,8 @@ import type { SpanReplacement } from '../segments/types.js';
 /** What a token stands for. */
 interface TokenEntry {
   value: string;
+  /** How JSON the value was found in spelled it, when that differs. */
+  written?: string;
   /** Set for a check with `restore: false`: the text that stands in for the value, always. */
   mask?: string;
 }
@@ -92,6 +95,7 @@ function remember(map: TokenMap, token: string, value: string, mask: string | un
  * token in a call and across turns, and no other process can tell what it stands for. An email
  * keeps the form of an address, on a domain reserved for what is not real, so validators that
  * expect one still pass. `mask` makes the token restore as that text instead of the value.
+ * `written` is how the JSON it was found in spelled it.
  */
 export function tokenFor(
   map: TokenMap,
@@ -99,6 +103,7 @@ export function tokenFor(
   label: string,
   value: string,
   mask?: string,
+  written: string = value,
 ): string {
   const lookup = `${label}\u0000${value}`;
   let token = map.byValue.get(lookup);
@@ -109,8 +114,11 @@ export function tokenFor(
   }
 
   remember(map, token, value, mask);
-  if (!map.values.has(value)) {
-    map.values.set(value, token);
+  if (written !== value) map.entries.get(token.toLowerCase())!.written ??= written;
+  // Both spellings can be echoed.
+  for (const spelling of [value, written]) {
+    if (map.values.has(spelling)) continue;
+    map.values.set(spelling, token);
     map.echo = undefined;
   }
   return token;
@@ -322,7 +330,8 @@ function maskedInside(value: string, map: TokenMap): string {
 /**
  * Turns tokens back into the values they stood for, or the mask text for a check that never lets
  * a value out, with any masked value inside a value masked too. Matching ignores case. Pass `json`
- * when `text` is inside a JSON string, so a value with a quote or a newline stays valid.
+ * when `text` is inside a JSON string, so a value with a quote or a newline stays valid. Without it,
+ * a text that is a whole JSON document gets each value as the JSON it came from spelled it.
  */
 export function restoreTokens(
   text: string,
@@ -331,6 +340,8 @@ export function restoreTokens(
 ): RestoreOutput {
   let restored = 0;
   let unrestored = 0;
+  let document: boolean | undefined;
+  const asWritten = () => options.json !== true && (document ??= isJsonText(text));
 
   const result = text.replace(TOKEN_PATTERN, (match) => {
     const entry = map.entries.get(match.toLowerCase());
@@ -339,7 +350,11 @@ export function restoreTokens(
       return match;
     }
     restored++;
-    const replacement = entry.mask ?? maskedInside(entry.value, map);
+    const replacement =
+      entry.mask ??
+      (entry.written !== undefined && asWritten()
+        ? maskedInside(entry.written, map)
+        : maskedInside(entry.value, map));
     return options.json ? jsonSpelling(replacement) : replacement;
   });
 

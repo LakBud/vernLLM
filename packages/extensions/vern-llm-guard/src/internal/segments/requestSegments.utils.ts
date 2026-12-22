@@ -1,4 +1,5 @@
 import { collector, type Collector } from './collector.utils.js';
+import { declareJson } from './jsonView.utils.js';
 
 import type { Extracted, InputSegment } from './types.js';
 import type { WireMessage } from 'vern-llm';
@@ -40,11 +41,18 @@ function user(
   });
 }
 
-function assistant(message: MessageOf<'assistant'>, at: number, { add }: Collector): void {
+function assistant(
+  message: MessageOf<'assistant'>,
+  at: number,
+  { add, extracted }: Collector,
+): void {
   if (typeof message.content === 'string') add('assistant', message.content, [at, 'content']);
   message.tool_calls?.forEach((call, callIndex) => {
     const path = [at, 'tool_calls', callIndex, 'function', 'arguments'];
+    const before = extracted.segments.length;
     add('assistant', call.function.arguments, path);
+    const added = extracted.segments[before];
+    if (added !== undefined) declareJson(added);
   });
 }
 

@@ -1,6 +1,6 @@
+import { cutJson, type JsonContext } from '../segments/jsonView.utils.js';
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { unmark } from '../spotlight/spotlight.js';
-import { outsideEscape } from '../tokens/jsonEscapes.utils.js';
 import {
   restoreTokens,
   tokenizeKnown,
@@ -8,7 +8,6 @@ import {
   unfinishedEcho,
   type TokenMap,
 } from '../tokens/tokens.js';
-import { advance, startState, stringAt } from './json.utils.js';
 import { boundaryBefore, commonPrefix, notInPair, tailStart } from './streamText.utils.js';
 
 import type { SpanReplacement } from '../segments/types.js';
@@ -53,8 +52,8 @@ export class TextWindow {
   private readonly lateAt = new Set<number>();
   /** Where redactions were made in text that was sent, by absolute position. */
   private readonly maskedAt = new Set<number>();
-  /** Where `buffer` starts, if the text is JSON: whether that is inside a string. */
-  private readonly jsonStart = startState();
+  /** Where `buffer` starts, if the text is JSON. */
+  context: JsonContext = [];
 
   constructor(
     private readonly options: WindowOptions,
@@ -134,12 +133,7 @@ export class TextWindow {
       .filter((piece) => piece.start >= sent && piece.end <= point)
       .map((piece) => {
         this.maskedAt.add(this.trimmed + piece.start);
-        // Outside a JSON string a mask has to be one, or the document stops being JSON.
-        const text =
-          json && !stringAt(this.jsonStart, buffer, piece.start)
-            ? JSON.stringify(piece.text)
-            : piece.text;
-        return { start: piece.start - sent, end: piece.end - sent, text };
+        return { start: piece.start - sent, end: piece.end - sent, text: piece.text };
       });
     this.counts.masked += inside.length;
 
@@ -175,11 +169,11 @@ export class TextWindow {
   /** Drops what is sent and further back than `holdChars`, moving every position with it. */
   private trim(): void {
     let cut = Math.max(0, this.sent - this.options.holdChars);
-    // Never inside an escape: the rest would be read as another escape, and could get shorter.
-    if (this.options.json) cut = outsideEscape(this.buffer, cut);
+    let { context } = this;
+    if (this.options.json && cut > 0) ({ at: cut, context } = cutJson(this.buffer, context, cut));
     if (cut === 0) return;
 
-    if (this.options.json) advance(this.jsonStart, this.buffer.slice(0, cut));
+    this.context = context;
     this.buffer = this.buffer.slice(cut);
     this.sent -= cut;
     this.trimmed += cut;

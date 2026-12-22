@@ -13,22 +13,39 @@ export function ibanValid(raw: string): boolean {
   return remainder === 1;
 }
 
-export function luhnValid(raw: string): boolean {
-  // The pattern already allows only thirteen to nineteen digits.
-  const digits = raw.replaceAll(/[ -]/g, '');
+/**
+ * A number written as cards are: a digit card networks start with, then one unbroken run, or groups
+ * of 4-4-4-4 and maybe 3, or of 4-6-5 or 4-6-4, with the same separator throughout.
+ */
+const CARD_SHAPE = /^[2-6](?:\d+|\d{3}([ -])(?:\d{4}\1\d{4}\1\d{4}(?:\1\d{3})?|\d{6}\1\d{4,5}))$/;
 
-  let sum = 0;
-  let double = false;
-  for (let index = digits.length - 1; index >= 0; index--) {
-    let digit = digits.charCodeAt(index) - 48;
-    if (double) {
-      digit *= 2;
-      if (digit > 9) digit -= 9;
+/**
+ * The card number a match starts with: all of it when the checksum holds, else the longest start
+ * that ends where a group of digits ends, since an expiry date or a security code may follow. A
+ * match holds thirteen to nineteen digits, and one pass keeps up the checksum of every start.
+ *
+ * A tenth of all numbers pass the checksum, so a guess, which is a start or a match from a `later`
+ * group, also has to be written as a card is. Otherwise many rows of numbers would hold one.
+ */
+export function cardNumber(raw: string, later: boolean): string | undefined {
+  // The Luhn sum with the last digit as it is, and with it doubled.
+  let plain = 0;
+  let doubled = 0;
+  let digits = 0;
+  let end = 0;
+  for (let index = 0; index < raw.length; index++) {
+    const digit = raw.charCodeAt(index) - 48;
+    // A space or a hyphen.
+    if (digit < 0) {
+      if (digits >= 13 && plain % 10 === 0 && CARD_SHAPE.test(raw.slice(0, index))) end = index;
+      continue;
     }
-    sum += digit;
-    double = !double;
+    const twice = digit > 4 ? digit * 2 - 9 : digit * 2;
+    [plain, doubled] = [doubled + digit, plain + twice];
+    digits++;
   }
-  return sum % 10 === 0;
+  if (plain % 10 === 0 && (!later || CARD_SHAPE.test(raw))) return raw;
+  return end === 0 ? undefined : raw.slice(0, end);
 }
 
 // A date, or a timestamp that starts with one.

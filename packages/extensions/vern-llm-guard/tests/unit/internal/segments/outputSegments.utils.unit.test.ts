@@ -7,7 +7,7 @@ describe('outputSegments', () => {
     expect(outputSegments('hello').segments).toEqual([{ text: 'hello', source: 'output' }]);
   });
 
-  it('reads the strings of a parsed JSON answer, nested, but not numbers or keys', () => {
+  it('reads the strings and names of a parsed JSON answer, nested, but not numbers', () => {
     const { segments, paths } = outputSegments({
       name: 'Jane',
       tags: ['a', { note: 'b' }],
@@ -15,14 +15,24 @@ describe('outputSegments', () => {
       ok: true,
       nothing: null,
     });
-    expect(segments.map((segment) => segment.text)).toEqual(['Jane', 'a', 'b']);
-    expect(paths[2]).toEqual(['tags', 1, 'note']);
+    expect(segments.map((segment) => segment.text)).toEqual([
+      'name',
+      'Jane',
+      'tags',
+      'a',
+      'note',
+      'b',
+      'age',
+      'ok',
+      'nothing',
+    ]);
+    expect(paths[5]).toEqual(['tags', 1, 'note']);
   });
 
   it('reads through a content wrapper', () => {
     const { segments, paths } = outputSegments({ type: 'content', content: { summary: 'hi' } });
-    expect(segments).toEqual([{ text: 'hi', source: 'output' }]);
-    expect(paths[0]).toEqual(['content', 'summary']);
+    expect(segments.map((segment) => segment.text)).toEqual(['summary', 'hi']);
+    expect(paths[1]).toEqual(['content', 'summary']);
   });
 
   it('reads the text and arguments of tool calls, never their ids, names or the wrapper type', () => {
@@ -33,7 +43,14 @@ describe('outputSegments', () => {
         { id: 'call-1', name: 'lookup', arguments: { who: 'jane', nested: { n: ['x'] } } },
       ],
     });
-    expect(segments.map((segment) => segment.text)).toEqual(['let me look', 'jane', 'x']);
+    expect(segments.map((segment) => segment.text)).toEqual([
+      'let me look',
+      'who',
+      'jane',
+      'nested',
+      'n',
+      'x',
+    ]);
   });
 
   it('scans reasoning blocks but marks them fixed, so they are never rewritten', () => {
@@ -75,11 +92,12 @@ describe('outputSegments', () => {
     let deep: unknown = 'bottom';
     for (let level = 0; level < 200; level++) deep = { next: deep };
     const { segments, unscanned } = outputSegments(deep);
-    expect(segments).toEqual([]);
+    expect(segments.map((segment) => segment.text)).not.toContain('bottom');
     expect(unscanned).toBe(1);
   });
 
   it('ignores values that are not plain data', () => {
-    expect(outputSegments({ when: new Date(), run: () => 'x' }).segments).toEqual([]);
+    const { segments } = outputSegments({ when: new Date(), run: () => 'x' });
+    expect(segments.map((segment) => segment.text)).toEqual(['when', 'run']);
   });
 });

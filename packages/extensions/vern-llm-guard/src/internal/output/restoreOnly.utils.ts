@@ -25,7 +25,7 @@ export function restoreOnly(
     const replacements: Replacement[] = [];
 
     extracted.segments.forEach((segment, index) => {
-      if (extracted.fixed[index]) return;
+      if (extracted.fixed[index] || extracted.readonly?.has(index)) return;
       const tokenized = tokenizeKnown(unmark(segment.text, marker), tokens, { json });
       const { text, restored, unrestored } = restoreTokens(tokenized, tokens, { json });
       counts.restored += restored;
@@ -34,6 +34,8 @@ export function restoreOnly(
         replacements.push({ segment: index, start: 0, end: segment.text.length, text });
       }
     });
+    // What leads back into itself can't be rewritten.
+    if (extracted.cyclic && replacements.length > 0) return { value, restored: 0, unrestored: 0 };
     const restored =
       replacements.length === 0 ? value : applyReplacements(value, extracted, replacements);
     return { value: restored, ...counts };

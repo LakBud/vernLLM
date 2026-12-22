@@ -26,4 +26,11 @@ describe('restoreOnly', () => {
     const value = { type: 'content', content: 'plain' };
     expect(restoreOnly(value, tokens, undefined).value).toBe(value);
   });
+
+  it('gives back a value that leads into itself as it was, since it cannot be rewritten', () => {
+    const value: { to: string; self?: unknown } = { to: token };
+    value.self = value;
+    expect(restoreOnly(value, tokens, undefined)).toEqual({ value, restored: 0, unrestored: 0 });
+    expect(value.to).toBe(token);
+  });
 });

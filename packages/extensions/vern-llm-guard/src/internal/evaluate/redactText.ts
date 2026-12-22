@@ -1,3 +1,4 @@
+import { encodeAt, jsonViewOf } from '../segments/jsonView.utils.js';
 import { replaceSpans } from '../segments/replaceSpans.utils.js';
 import { isThenable } from '../thenable.utils.js';
 
@@ -17,7 +18,9 @@ export function redactText(compiled: CompiledChecks, text: string): string {
   if (text === '') return text;
 
   const everything = compiled.mask('redacted');
-  const segments = [{ text, source: 'output' as const }];
+  const view = jsonViewOf({ text, source: 'output' });
+  const read = view?.text ?? text;
+  const segments = [{ text: read, source: 'output' as const }];
   const pieces: SpanReplacement[] = [];
 
   for (const check of compiled.checks) {
@@ -52,13 +55,16 @@ export function redactText(compiled: CompiledChecks, text: string): string {
         !Number.isInteger(end) ||
         start < 0 ||
         end <= start ||
-        end > text.length
+        end > read.length
       ) {
         // Something is there that cannot be located.
         if (entry?.segment === 0) return everything;
         continue;
       }
-      pieces.push({ start, end, text: compiled.mask(entry.label ?? check.label) });
+      const span = view === undefined ? { start, end } : view.locate(start, end);
+      if (span === undefined) return everything;
+      const mask = compiled.mask(entry.label ?? check.label);
+      pieces.push({ start: span.start!, end: span.end!, text: encodeAt(span, mask) });
     }
   }
 

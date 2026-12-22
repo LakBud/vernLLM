@@ -7,7 +7,7 @@ export function jsonSpelling(value: string): string {
 const LOW_HALF = /^\\(u([dD]([c-fC-F]([0-9a-fA-F]([0-9a-fA-F])?)?)?)?)?$/;
 
 /** The length of the escape at `at` in JSON text, or `undefined` while it is not finished. */
-function escapeLength(text: string, at: number): number | undefined {
+export function escapeLength(text: string, at: number): number | undefined {
   if (at + 1 >= text.length) return undefined;
   if (text[at + 1] !== 'u') return 2;
   const hex = text.slice(at + 2, at + 6);
@@ -66,6 +66,21 @@ export function matchStarts(text: string): Uint8Array {
     at += text[at] === '\\' ? (escapeLength(text, at) ?? text.length - at) : 1;
   }
   return starts;
+}
+
+/**
+ * Where the JSON string that is open at `from` ends: its closing quote, or the end of `text`. A
+ * regular expression for this overflows the stack on a few million escapes.
+ */
+export function quoteEnd(text: string, from: number): number {
+  let quote = text.indexOf('"', from);
+  let escape = text.indexOf('\\', from);
+  while (escape !== -1 && (quote === -1 || escape < quote)) {
+    const after = escape + 2;
+    if (quote !== -1 && quote < after) quote = text.indexOf('"', after);
+    escape = text.indexOf('\\', after);
+  }
+  return quote === -1 ? text.length : quote;
 }
 
 /** `at` in JSON text, moved back to where an escape starts if it falls inside one. */
