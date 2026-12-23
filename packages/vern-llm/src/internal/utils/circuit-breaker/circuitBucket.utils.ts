@@ -78,12 +78,17 @@ export function keyFor(model: string | undefined): string {
   return model ?? UNLABELED_MODEL;
 }
 
+/** What holds a trial slot. A context built outside VernLLM may carry no `claim`. */
+export function claimOf(context: CircuitBreakerCallContext): object {
+  return context.claim ?? context.state;
+}
+
 /** True if this outcome's call claimed a permit for `trial`, the bucket's current one. No `context` always counts, matching pre-permit-tracking behavior. */
 export function claimsCurrentTrial(
   trial: NonNullable<CircuitBucket['trial']>,
   context: CircuitBreakerCallContext | undefined,
 ): boolean {
-  return !context || trial.holders.has(context.state);
+  return !context || trial.holders.has(claimOf(context));
 }
 
 /** Records `code` (or `'unknown'` if omitted) against `bucket.failuresByReason`. */

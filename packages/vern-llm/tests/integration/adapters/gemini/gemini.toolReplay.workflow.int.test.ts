@@ -8,7 +8,7 @@ import {
 } from '../../../../src/adapters/index.js';
 import { defineTool, LLMError, type ToolCall } from '../../../../src/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
-import { at, drain } from '../../../helpers.js';
+import { at, drain, geminiStop } from '../../../helpers.js';
 
 type GenerateContent = GeminiClient['models']['generateContent'];
 type GeminiParams = Parameters<GenerateContent>[0];
@@ -102,8 +102,8 @@ describe('Gemini tool call replay through VernLLM', () => {
     });
   });
 
-  it('keeps each sequential step its own signature when names and synthesized ids repeat', async () => {
-    // Before Gemini 3 there is no native id, so both steps synthesize `weather#0`.
+  it('keeps each sequential step its own signature when names repeat', async () => {
+    // Before Gemini 3 there is no native id, so each step gets a synthesized one.
     const { client, generateContent } = fakeGemini(
       modelParts([
         { functionCall: { name: 'weather', args: { city: 'A' } }, thoughtSignature: 's1' },
@@ -118,7 +118,10 @@ describe('Gemini tool call replay through VernLLM', () => {
     if (step1.type !== 'tool_calls') throw new Error('expected tool calls');
     const history1 = [
       { role: 'assistant' as const, toolCalls: stored(step1.toolCalls) },
-      { role: 'tool' as const, toolResults: [{ toolCallId: 'weather#0', content: 'cold' }] },
+      {
+        role: 'tool' as const,
+        toolResults: [{ toolCallId: step1.toolCalls[0]!.id, content: 'cold' }],
+      },
     ];
 
     const step2 = await llm.call({
@@ -134,7 +137,7 @@ describe('Gemini tool call replay through VernLLM', () => {
       history: [
         ...history1,
         { role: 'assistant', toolCalls: stored(step2.toolCalls) },
-        { role: 'tool', toolResults: [{ toolCallId: 'weather#0', content: 'warm' }] },
+        { role: 'tool', toolResults: [{ toolCallId: step2.toolCalls[0]!.id, content: 'warm' }] },
       ],
     });
 
@@ -144,7 +147,7 @@ describe('Gemini tool call replay through VernLLM', () => {
         role: 'model',
         parts: [
           {
-            functionCall: { id: 'weather#0', name: 'weather', args: { city: 'A' } },
+            functionCall: { id: step1.toolCalls[0]!.id, name: 'weather', args: { city: 'A' } },
             thoughtSignature: 's1',
           },
         ],
@@ -153,7 +156,7 @@ describe('Gemini tool call replay through VernLLM', () => {
         role: 'model',
         parts: [
           {
-            functionCall: { id: 'weather#0', name: 'weather', args: { city: 'B' } },
+            functionCall: { id: step2.toolCalls[0]!.id, name: 'weather', args: { city: 'B' } },
             thoughtSignature: 's2',
           },
         ],
@@ -221,6 +224,7 @@ describe('Gemini tool call replay through VernLLM', () => {
             thoughtSignature: 's',
           },
         ]);
+        yield geminiStop;
       })();
     });
     const llm = new VernLLM({
@@ -341,4 +345,37 @@ describe('Gemini tool call replay through VernLLM', () => {
       thoughtSignature: 's',
     });
   });
+
+  it.each([false, true])(
+    'gives ids that Claude accepts and that stay unique across turns (stream %s)',
+    async (stream) => {
+      const call = modelParts([{ functionCall: { name: 'get.weather now', args: {} } }]);
+      const llm = new VernLLM({
+        client: fromGemini({
+          models: {
+            generateContent: async () => call,
+            generateContentStream: async () =>
+              (async function* () {
+                yield call;
+                yield geminiStop;
+              })(),
+          },
+        }),
+        model: 'gemini-2.5-flash',
+      });
+      const tools = [{ ...weatherTool, name: 'get.weather now' }];
+
+      const ids: string[] = [];
+      for (let turn = 0; turn < 2; turn++) {
+        const result = await llm.call({ userContent: 'hi', tools, stream });
+        const settled = stream
+          ? await (result as unknown as { finalResult: Promise<unknown> }).finalResult
+          : result;
+        ids.push(...(settled as { toolCalls: ToolCall[] }).toolCalls.map((c) => c.id));
+      }
+
+      expect(new Set(ids).size).toBe(2);
+      for (const id of ids) expect(id).toMatch(/^get_weather_now_[0-9a-f]{16}$/);
+    },
+  );
 });

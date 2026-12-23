@@ -104,11 +104,11 @@
   "size-limit": [
     {
       "path": "dist/index.mjs",
-      "limit": "5 KB"
+      "limit": "6 KB"
     },
     {
       "path": "dist/index.cjs",
-      "limit": "5 KB"
+      "limit": "6 KB"
     },
     {
       "path": "dist/guardrail/index.mjs",

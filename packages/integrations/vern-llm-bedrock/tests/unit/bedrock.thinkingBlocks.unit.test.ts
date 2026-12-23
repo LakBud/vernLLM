@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { fromBedrock } from '../../src/index.js';
-import { stubbedClient } from '../helpers.js';
+import { stubbedClient, bedrockStop } from '../helpers.js';
 
 import type { LLMClient, WireStreamChunk } from 'vern-llm';
 
@@ -169,6 +169,7 @@ describe('fromBedrock, thinking blocks', () => {
         { contentBlockStop: { contentBlockIndex: 1 } },
         { contentBlockDelta: { contentBlockIndex: 2, delta: { text: 'done' } } },
         { contentBlockStop: { contentBlockIndex: 2 } },
+        bedrockStop,
       ]),
     }));
     const client = stubbedClient({ converseStream });

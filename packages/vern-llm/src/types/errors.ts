@@ -68,6 +68,8 @@ export type LLMErrorCode =
   | 'empty_response'
   // Connectivity (network)
   | 'connection_failed'
+  /** A stream ended before the provider said its answer was complete, so the text may be cut off. */
+  | 'stream_incomplete'
   // Circuit breaker (circuit_open)
   | 'circuit_cooling_down'
   | 'circuit_trial_in_flight'

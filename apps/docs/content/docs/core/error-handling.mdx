@@ -49,8 +49,9 @@ try {
     `nonRetryableStatus` (default `400, 401, 402, 403, 404, 413, 422`).
   </Card>
   <Card title="network">
-    The request never reached the provider at all: DNS resolution failing, the connection being
-    refused, or the connection resetting mid-request. Retried like any other transient failure.
+    The connection failed: DNS resolution failing, the connection being refused or reset, or a
+    stream ending before the provider finished its answer. Retried like any other transient failure,
+    except that a stream is never retried after content reached you.
   </Card>
   <Card title="parse">
     A response body, SSE frame, or tool call argument string was not valid JSON. Never retried
@@ -216,11 +217,12 @@ The currently defined HTTP status codes are:
 These are derived purely from the HTTP status code, so they apply the same way regardless of which
 adapter or client raised the error.
 
-The currently defined connectivity code is:
+The currently defined connectivity codes are:
 
 | Code                | Error type | Meaning                                                                                                                                                                                                                                                                                     |
 | ------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `connection_failed` | `network`  | The request never reached the provider: a transport-level failure such as DNS resolution failing, the connection being refused, or the connection resetting mid-request. Detected via known libuv error codes or `fetch`'s own transport-failure wording, not just the absence of a status. |
+| `stream_incomplete` | `network`  | A stream ended before the provider said its answer was complete, so the text or tool call may be cut off. See [Cut streams](/docs/core/streaming#cut-streams).                                                                                                                              |
 
 The currently defined parsing code is:
 
