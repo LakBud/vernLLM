@@ -3,7 +3,7 @@ import { z } from 'zod';
 
 import { fromAnthropic, type AnthropicClient } from '../../../../src/adapters/claude/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
-import { at, makeFakeAnthropicClient } from '../../../helpers.js';
+import { anthropicStop, at, makeFakeAnthropicClient } from '../../../helpers.js';
 
 describe('Anthropic adapter integration', () => {
   it('maps Anthropic messages API into LLMClient format', async () => {
@@ -413,15 +413,19 @@ describe('Anthropic adapter integration', () => {
     expect(results).toEqual([...calls, 'orphan']);
   });
 
-  const sentIds = async (messages: unknown[]) => {
-    const create = vi.fn<AnthropicClient['messages']['create']>(async () => ({
-      content: [{ type: 'text', text: 'ok' }],
-    }));
-
-    await fromAnthropic({ messages: { create } }).chat.completions.create(
-      { model: 'claude-test', max_tokens: 10, messages: messages as never },
-      { signal: new AbortController().signal },
+  const sentIds = async (messages: unknown[], stream = false) => {
+    async function* events() {
+      yield anthropicStop;
+    }
+    const create = vi.fn<AnthropicClient['messages']['create']>(async () =>
+      stream ? (events() as never) : { content: [{ type: 'text', text: 'ok' }] },
     );
+    const { completions } = fromAnthropic({ messages: { create } }).chat;
+    const params = { model: 'claude-test', max_tokens: 10, messages: messages as never };
+    const options = { signal: new AbortController().signal };
+
+    if (stream) for await (const _ of completions.createStream!(params, options));
+    else await completions.create(params, options);
 
     const blocks = create.mock.calls[0]![0].messages.flatMap((m) =>
       Array.isArray(m.content) ? m.content : [],
@@ -464,6 +468,27 @@ describe('Anthropic adapter integration', () => {
       ['dup_6', 'second'],
     ]);
   });
+
+  it.each([false, true])(
+    'never rewrites a call to the id of a result without a call (stream: %s)',
+    async (stream) => {
+      const { calls, results } = await sentIds(
+        [
+          { role: 'user', content: 'q' },
+          turn('a#')[0],
+          { role: 'tool', tool_call_id: 'a_', content: 'unrelated' },
+          ...turn('b#'),
+        ],
+        stream,
+      );
+
+      expect(calls).toEqual(['a__2', 'b_']);
+      expect(results).toEqual([
+        ['a_', 'unrelated'],
+        ['b_', 'b#'],
+      ]);
+    },
+  );
 
   it('rewrites a long history that repeats one id in linear time', async () => {
     const messages = Array.from({ length: 2000 }, () => turn('get_time#0')).flat();

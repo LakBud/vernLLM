@@ -1381,6 +1381,13 @@ describe('OpenAI-compatible adapter integration (real SDK clients)', () => {
         status: 429,
         error: { type: 'insufficient_quota', code: 'insufficient_quota' },
       },
+      { sdk: 'openai', status: 429, error: { type: 'insufficient_quota' } },
+      {
+        sdk: 'openai',
+        status: 429,
+        error: { type: 'insufficient_quota', code: 'some_future_billing_code' },
+      },
+      { sdk: 'groq', status: 429, error: { type: 'insufficient_quota' } },
       { sdk: 'openai', status: 500, error: { type: 'server_error' } },
       { sdk: 'openai', status: 503, error: { type: 'service_unavailable_error' } },
       { sdk: 'groq', status: 429, error: { type: 'tokens', code: 'rate_limit_exceeded' } },

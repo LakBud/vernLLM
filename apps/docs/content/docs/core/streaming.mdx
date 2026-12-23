@@ -244,6 +244,9 @@ Bedrock. A stream that ends without it fails with `LLMError('network')` and code
 `stream_incomplete`. The split above applies: it is retried before the first content chunk, and
 surfaces on `chunks` and `finalResult` after it. `cachedCall()` never caches it.
 
+A cache hit is returned as stored, without this check. An entry written by a version from
+before the check can hold a cut answer, see [Migration Notes](/docs/migration-notes#330-cut-streams-fail).
+
 For a compatible provider that never sends a `finish_reason`, set
 [`sendsFinishReason: false`](/docs/adapters/openai-compatible#streaming). `fromFetch` and your own
 `createStream` can't be checked this way, see

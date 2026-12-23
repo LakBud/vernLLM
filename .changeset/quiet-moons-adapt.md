@@ -26,6 +26,8 @@ fromOpenAICompatible(client, { sendsFinishReason: false });
 
 `fromSnowflakeCortex` defaults it to `false`, since Cortex has been reported to leave it out.
 
+Entries cached by an older version can still hold a partial answer, so change the `cacheKey` of cached streamed calls. See [Migration Notes](https://vernllm.dev/docs/migration-notes#330-cut-streams-fail).
+
 Custom or test streams passed through those adapters must end with the provider's final event.
 `fromFetch` and your own `createStream` are not checked. An exhaustive `switch` over `LLMErrorCode`
 needs a case for the new code.

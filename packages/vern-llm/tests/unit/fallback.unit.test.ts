@@ -363,6 +363,41 @@ describe('VernLLM, fallback', () => {
         );
       },
     );
+
+    it.each([
+      { targets: 1, stream: false },
+      { targets: 1, stream: true },
+      { targets: 2, stream: false },
+      { targets: 2, stream: true },
+    ])(
+      'rejects as aborted when fallbackOn cancels on the last of $targets targets (stream: $stream)',
+      async ({ targets, stream }) => {
+        const controller = new AbortController();
+        const failing = () => {
+          const { client } = createMockClient([new FakeApiError('down', 503)]);
+          client.chat.completions.createStream = () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: () => Promise.reject(new FakeApiError('down', 503)),
+            }),
+          });
+          return client;
+        };
+        const llm = new VernLLM({
+          client: failing(),
+          model: 'm',
+          maxRetries: 0,
+          ...(targets === 2 ? { fallback: { client: failing(), model: 'm2' } } : {}),
+          fallbackOn: (_error, { isLastTarget }) => {
+            if (isLastTarget) controller.abort();
+            return 'next';
+          },
+        });
+
+        await expect(
+          llm.call({ userContent: 'hi', signal: controller.signal, stream }),
+        ).rejects.toMatchObject({ type: 'aborted' });
+      },
+    );
   });
 
   it('no fallback configured throws the plain error, identical to pre-fallback behavior', async () => {

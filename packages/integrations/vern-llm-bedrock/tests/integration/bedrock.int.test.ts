@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { fromBedrock } from '../../src/index.js';
 import {
+  bedrockStop,
   collect,
   fakeStream,
   stubbedClient,
@@ -459,80 +460,68 @@ describe('Bedrock adapter integration', () => {
     });
   });
 
-  it.each([
-    { added: 'SAFETY RULE', block: { text: 'SAFETY RULE' } },
-    { added: [{ cachePoint: { type: 'default' } }], block: { cachePoint: { type: 'default' } } },
-  ])('sends every system message as system blocks, in order', async ({ added, block }) => {
+  /** A client that answers both commands, and the input of the only one it was sent. */
+  const answeringClient = () => {
     const converse = vi.fn<ConverseHandler>(async () => ({
       output: { message: { content: [{ text: 'ok' }] } },
     }));
-    const llm = new VernLLM({
-      client: fromBedrock(stubbedClient({ converse })),
-      model: 'anthropic.claude-test',
-      middleware: [
-        {
-          name: 'safety',
-          transform: ({ messages }) => ({
-            messages: [
-              messages[0]!,
-              { role: 'system', content: added as string },
-              { role: 'system', content: '' },
-              ...messages.slice(1),
-            ],
-          }),
-        },
-      ],
-    });
-
-    await llm.call({ systemPrompt: 'You are a bot', userContent: 'hi' });
-
-    expect(converse.mock.calls[0]![0].system).toEqual([{ text: 'You are a bot' }, block]);
-  });
-
-  it('rewrites stored tool ids Converse rejects, within 64 characters', async () => {
-    const converse = vi.fn<ConverseHandler>(async () => ({
-      output: { message: { content: [{ text: 'ok' }] } },
+    const converseStream = vi.fn<ConverseStreamHandler>(async () => ({
+      stream: fakeStream([
+        { contentBlockDelta: { contentBlockIndex: 0, delta: { text: 'ok' } } },
+        bedrockStop,
+      ]),
     }));
-    const long = 'a'.repeat(70);
-    const turn = (id: string) => [
-      {
-        role: 'assistant' as const,
-        tool_calls: [
-          { id, type: 'function' as const, function: { name: 'get_time', arguments: '{}' } },
-        ],
+
+    return {
+      client: fromBedrock(stubbedClient({ converse, converseStream })),
+      sentInput: (stream: boolean) => {
+        expect([converse, converseStream].map((fn) => fn.mock.calls.length)).toEqual(
+          stream ? [0, 1] : [1, 0],
+        );
+        return stream ? converseStream.mock.calls[0]![0] : converse.mock.calls[0]![0];
       },
-      { role: 'tool' as const, tool_call_id: id, content: 'noon' },
-    ];
+    };
+  };
 
-    await fromBedrock(stubbedClient({ converse })).chat.completions.create(
-      {
+  it.each(
+    [
+      { added: 'SAFETY RULE', block: { text: 'SAFETY RULE' } },
+      { added: [{ cachePoint: { type: 'default' } }], block: { cachePoint: { type: 'default' } } },
+    ].flatMap((c) => [false, true].map((stream) => ({ ...c, stream }))),
+  )(
+    'sends every system message as system blocks, in order (stream: $stream)',
+    async ({ added, block, stream }) => {
+      const { client, sentInput } = answeringClient();
+      const llm = new VernLLM({
+        client,
         model: 'anthropic.claude-test',
-        max_tokens: 10,
-        messages: [
-          { role: 'user', content: 'q' },
-          ...turn('get_time#0'),
-          ...turn('get_time#0'),
-          ...turn('tooluse_Ab-1'),
-          ...turn(long),
-          ...turn(long),
+        middleware: [
+          {
+            name: 'safety',
+            transform: ({ messages }) => ({
+              messages: [
+                messages[0]!,
+                { role: 'system', content: added as string },
+                { role: 'system', content: '' },
+                ...messages.slice(1),
+              ],
+            }),
+          },
         ],
-      },
-      { signal: new AbortController().signal },
-    );
+      });
+      const params = { systemPrompt: 'You are a bot', userContent: 'hi' };
 
-    const blocks = converse.mock.calls[0]![0].messages!.flatMap((m) => m.content!);
-    const calls = blocks.flatMap((b) => (b.toolUse ? [b.toolUse.toolUseId] : []));
-    const results = blocks.flatMap((b) => (b.toolResult ? [b.toolResult.toolUseId] : []));
+      if (stream) {
+        const { chunks, finalResult } = await llm.call({ ...params, stream: true });
+        await collect(chunks);
+        await finalResult;
+      } else {
+        await llm.call(params);
+      }
 
-    expect(calls).toEqual([
-      'get_time_0',
-      'get_time_0_2',
-      'tooluse_Ab-1',
-      'a'.repeat(64),
-      `${'a'.repeat(62)}_2`,
-    ]);
-    expect(results).toEqual(calls);
-  });
+      expect(sentInput(stream).system).toEqual([{ text: 'You are a bot' }, block]);
+    },
+  );
 
   it.each([new Error('socket closed'), undefined])(
     'leaves a thrown %s that is no stream exception as it was',
@@ -573,17 +562,16 @@ describe('Bedrock adapter integration', () => {
     expect(id).toHaveLength(40);
   });
 
-  const sentIds = async (messages: unknown[]) => {
-    const converse = vi.fn<ConverseHandler>(async () => ({
-      output: { message: { content: [{ text: 'ok' }] } },
-    }));
+  const sentIds = async (messages: unknown[], stream = false) => {
+    const { client, sentInput } = answeringClient();
+    const { completions } = client.chat;
+    const params = { model: 'anthropic.claude-test', max_tokens: 10, messages: messages as never };
+    const options = { signal: new AbortController().signal };
 
-    await fromBedrock(stubbedClient({ converse })).chat.completions.create(
-      { model: 'anthropic.claude-test', max_tokens: 10, messages: messages as never },
-      { signal: new AbortController().signal },
-    );
+    if (stream) await collect(completions.createStream!(params, options));
+    else await completions.create(params, options);
 
-    const blocks = converse.mock.calls[0]![0].messages!.flatMap((m) => m.content!);
+    const blocks = sentInput(stream).messages!.flatMap((m) => m.content!);
     return {
       calls: blocks.flatMap((b) => (b.toolUse ? [b.toolUse.toolUseId] : [])),
       results: blocks.flatMap((b) =>
@@ -602,6 +590,49 @@ describe('Bedrock adapter integration', () => {
     },
     ...contents.map((content) => ({ role: 'tool', tool_call_id: id, content })),
   ];
+
+  it.each([false, true])(
+    'rewrites stored tool ids Converse rejects, within 64 characters (stream: %s)',
+    async (stream) => {
+      const long = 'a'.repeat(70);
+      const ids = ['get_time#0', 'get_time#0', 'tooluse_Ab-1', long, long];
+
+      const { calls, results } = await sentIds(
+        [{ role: 'user', content: 'q' }, ...ids.flatMap((id, i) => toolTurn(id, `result ${i}`))],
+        stream,
+      );
+
+      expect(calls).toEqual([
+        'get_time_0',
+        'get_time_0_2',
+        'tooluse_Ab-1',
+        'a'.repeat(64),
+        `${'a'.repeat(62)}_2`,
+      ]);
+      expect(results).toEqual(calls.map((id, i) => [id, `result ${i}`]));
+    },
+  );
+
+  it.each([false, true])(
+    'never rewrites a call to the id of a result without a call (stream: %s)',
+    async (stream) => {
+      const { calls, results } = await sentIds(
+        [
+          { role: 'user', content: 'q' },
+          toolTurn('a#', 'unanswered')[0],
+          { role: 'tool', tool_call_id: 'a_', content: 'unrelated' },
+          ...toolTurn('b#', 'noon'),
+        ],
+        stream,
+      );
+
+      expect(calls).toEqual(['a__2', 'b_']);
+      expect(results).toEqual([
+        ['a_', 'unrelated'],
+        ['b_', 'noon'],
+      ]);
+    },
+  );
 
   it('pairs each result with its own call when one turn repeats an id', async () => {
     const { calls, results } = await sentIds([

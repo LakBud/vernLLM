@@ -24,11 +24,15 @@ export function createToolCallId(name: string | undefined): string {
  */
 export function withClaudeToolCallIds(messages: WireMessage[]): WireMessage[] {
   const isSafe = (id: string) => id !== '' && id.search(UNSAFE_CHARS) === -1;
-  // Safe ids anywhere in the history, so a rewrite never takes one a later turn keeps.
+  // Safe ids anywhere in the history, so a rewrite never takes one a later turn keeps, or one a
+  // result without a call has.
   const reserved = new Set(
-    messages.flatMap((m) =>
-      m.role === 'assistant' ? (m.tool_calls ?? []).map((c) => c.id).filter(isSafe) : [],
-    ),
+    messages
+      .flatMap((m) => {
+        if (m.role === 'tool') return [m.tool_call_id];
+        return m.role === 'assistant' ? (m.tool_calls ?? []).map((c) => c.id) : [];
+      })
+      .filter(isSafe),
   );
   const used = new Set<string>();
   // The new ids of the latest turn that used each old id, in call order.
