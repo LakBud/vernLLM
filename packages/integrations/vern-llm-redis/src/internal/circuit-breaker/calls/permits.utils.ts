@@ -8,7 +8,10 @@ interface Permit {
   stopHeartbeat: () => void;
 }
 
-/** The trial slots this process's calls are spending, keyed by each call's state bag. */
+/** A core older than `claim` sends only the call's state bag. */
+const claimOf = (context: CircuitBreakerCallContext): object => context.claim ?? context.state;
+
+/** The trial slots this process's calls are spending, keyed by each admission's claim. */
 export interface Permits {
   /** Records the slot this call spends and renews its lease until the call ends. */
   grant(
@@ -31,10 +34,10 @@ export function createPermits(options: {
   const permits = new WeakMap<object, Permit>();
 
   function take(key: string, context: CircuitBreakerCallContext): Permit | undefined {
-    const permit = permits.get(context.state);
+    const permit = permits.get(claimOf(context));
     if (!permit || permit.key !== key) return undefined;
 
-    permits.delete(context.state);
+    permits.delete(claimOf(context));
     permit.stopHeartbeat();
     return permit;
   }
@@ -42,8 +45,8 @@ export function createPermits(options: {
   return {
     grant(context, key, model, token) {
       // A repeat grant replaces the entry, so its old renewal must stop first.
-      permits.get(context.state)?.stopHeartbeat();
-      permits.set(context.state, {
+      permits.get(claimOf(context))?.stopHeartbeat();
+      permits.set(claimOf(context), {
         key,
         token,
         stopHeartbeat: options.heartbeats.start(

@@ -22,6 +22,10 @@ function makeFakeBedrockToolClient(toolName: string, input: unknown) {
   return { client: stubbedClient({ converse }), converse };
 }
 
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
+
 describe('fromBedrock, tools', () => {
   const weatherTool = {
     type: 'function' as const,
@@ -98,7 +102,7 @@ describe('fromBedrock, tools', () => {
 
     expect(result.choices?.[0]?.message?.tool_calls).toEqual([
       {
-        id: 'get_weather_0',
+        id: madeId('get_weather'),
         type: 'function',
         function: { name: 'get_weather', arguments: JSON.stringify({ city: 'New York' }) },
       },

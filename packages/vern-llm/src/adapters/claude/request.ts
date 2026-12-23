@@ -2,6 +2,7 @@ import { LLMError, type ContentBlock, type LLMClient } from '../../types/index.j
 import { planClaudeStructuredOutput, resolveClaudeThinking } from '../internal/claudeRequest.js';
 import { assertSupportedImageMimeType } from '../internal/imageFormat.js';
 import { rejectsTemperature } from '../internal/temperatureSupport.js';
+import { withClaudeToolCallIds } from '../internal/toolCallIds.js';
 
 import type { ModelCapabilityOverride } from '../internal/nativeStructuredOutput.js';
 import type { EffortTokenTable } from '../internal/reasoningBudget.utils.js';
@@ -21,6 +22,26 @@ function toAnthropicContent(blocks: ContentBlock[]): AnthropicContentBlock[] {
         }
       : { type: 'text', text: block.text },
   );
+}
+
+/**
+ * Every system message in order, since a middleware may add its own and `system` is one field.
+ * Plain strings are joined. A block array is kept block for block, so cache control survives.
+ */
+function toAnthropicSystem(
+  messages: Parameters<LLMClient['chat']['completions']['create']>[0]['messages'],
+): AnthropicRequestBody['system'] {
+  const contents: unknown[] = messages.flatMap((m) =>
+    m.role === 'system' && m.content ? [m.content] : [],
+  );
+
+  if (contents.length <= 1) return contents[0] as AnthropicRequestBody['system'];
+
+  if (contents.every((c) => typeof c === 'string')) return contents.join('\n\n');
+
+  return contents.flatMap((c) =>
+    typeof c === 'string' ? [{ type: 'text', text: c }] : c,
+  ) as unknown as AnthropicRequestBody['system'];
 }
 
 /**
@@ -121,10 +142,8 @@ export function buildAnthropicRequestBody(
   forcedToolChoiceUnsupportedModels?: ModelCapabilityOverride,
   sendTemperature = false,
 ): { body: AnthropicRequestBody; toolName: string | undefined } {
-  const systemMessage = params.messages.find((m) => m.role === 'system');
-
   // Tool results travel as user turns, since Anthropic has no tool role.
-  const conversationMessages = params.messages.filter(
+  const conversationMessages = withClaudeToolCallIds(params.messages).filter(
     (m) => m.role === 'user' || m.role === 'assistant' || m.role === 'tool',
   );
 
@@ -165,7 +184,7 @@ export function buildAnthropicRequestBody(
     effortTokenTable,
   });
   const effort = resolved?.effort;
-  const system = systemMessage?.content;
+  const system = toAnthropicSystem(params.messages);
 
   // API version 2026-10-21, which every @anthropic-ai/sdk 1.x client sends, removes
   // temperature from all models and answers 400, and VernLLM always resolves one,
@@ -181,7 +200,7 @@ export function buildAnthropicRequestBody(
     model: params.model,
     max_tokens: params.max_tokens,
     ...(temperature !== undefined ? { temperature } : {}),
-    system: system || undefined,
+    system,
     messages: mergeConsecutiveToolResults(conversationMessages.map((m) => toAnthropicMessage(m))),
     ...(tools ? { tools, tool_choice: toolChoice } : {}),
     ...(outputFormat || effort

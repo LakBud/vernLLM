@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { fromGemini, type GeminiClient } from '../../../../src/adapters/index.js';
 import { type StreamChunk } from '../../../../src/types/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
+import { geminiStop } from '../../../helpers.js';
 
 /** A fake Gemini `generateContentStream` response: an async iterable of partial responses. */
 function fakeGeminiStream(chunks: unknown[]): AsyncIterable<unknown> {
@@ -27,6 +28,10 @@ async function drain(chunks: AsyncIterable<StreamChunk>): Promise<StreamChunk[]>
   return out;
 }
 
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
+
 describe('VernLLM.call(stream: true) through fromGemini, end to end', () => {
   it('streams live text-delta chunks and resolves finalResult to the same parsed/validated shape a non-streaming call would return', async () => {
     const generateContent = vi.fn<GeminiClient['models']['generateContent']>(async () => {
@@ -43,6 +48,7 @@ describe('VernLLM.call(stream: true) through fromGemini, end to end', () => {
             candidates: [{ content: { parts: [{ text: '"Denver"}' }] } }],
             usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 5, totalTokenCount: 13 },
           },
+          geminiStop,
         ]),
       ),
     );
@@ -88,6 +94,7 @@ describe('VernLLM.call(stream: true) through fromGemini, end to end', () => {
               },
             ],
           },
+          geminiStop,
         ]),
       ),
     );
@@ -119,7 +126,9 @@ describe('VernLLM.call(stream: true) through fromGemini, end to end', () => {
 
     await expect(finalResult).resolves.toEqual({
       type: 'tool_calls',
-      toolCalls: [{ id: 'get_weather#0', name: 'get_weather', arguments: { city: 'Denver' } }],
+      toolCalls: [
+        { id: madeId('get_weather'), name: 'get_weather', arguments: { city: 'Denver' } },
+      ],
     });
   });
 

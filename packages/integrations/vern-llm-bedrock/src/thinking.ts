@@ -1,6 +1,11 @@
 import { LLMError, type WireCallRequest } from 'vern-llm';
 
-import { matchesCapability, type ModelCapabilityOverride } from './capabilities.js';
+import {
+  matchesCapability,
+  rejectsTemperature,
+  unsupportedCapability,
+  type ModelCapabilityOverride,
+} from './capabilities.js';
 
 /**
  * Converts between `reasoningEffort` tiers and `budgetTokens`. The numbers
@@ -70,10 +75,14 @@ function parseOpusVersion(model: string): [major: number, minor: number] | null 
 
 /**
  * Built in rule for models that reject manual `budget_tokens` thinking:
- * Opus 4.7 and later, as a version threshold, and every Claude 5 tier
- * model. A new family name needs a change here or `adaptiveOnlyModels`.
+ * Claude 4.7 and later in any family, as a version threshold. The name
+ * checks cover ids without a `claude-` prefix or a version, and anything
+ * else needs `adaptiveOnlyModels`.
  */
 function isDefaultAdaptiveOnly(model: string): boolean {
+  // Those models reject `temperature` too, so the version rule is shared.
+  if (rejectsTemperature(model)) return true;
+
   const opusVersion = parseOpusVersion(model);
 
   if (opusVersion) {
@@ -97,23 +106,24 @@ function isAdaptiveOnlyModel(model: string, override?: ModelCapabilityOverride):
 /**
  * Claude needs `budget_tokens` of at least 1024 and below `max_tokens`, which
  * the reply shares. VernLLM's default `maxTokens` of 1000 fails this, so it
- * is checked locally instead of costing a round trip.
+ * is checked locally instead of costing a round trip. A Claude only limit, so
+ * the next target in a fallback chain may still serve the call.
  */
 function assertValidBudgetTokens(budgetTokens: number, maxTokens: number): void {
   if (budgetTokens < 1024) {
-    throw new LLMError(
+    throw unsupportedCapability(
       `budgetTokens (${budgetTokens}) is below Anthropic's minimum of 1024. Raise budgetTokens, ` +
         `or use a reasoningEffort tier of 'low' or above with the default conversion table.`,
-      'invalid_params',
+      'thinking_budget',
     );
   }
 
   if (budgetTokens >= maxTokens) {
-    throw new LLMError(
+    throw unsupportedCapability(
       `budgetTokens (${budgetTokens}) must be less than maxTokens (${maxTokens}); the thinking ` +
         `budget and the reply share the same max_tokens ceiling on Anthropic. Raise maxTokens, ` +
         `or lower budgetTokens/reasoningEffort.`,
-      'invalid_params',
+      'thinking_budget',
     );
   }
 }
@@ -126,12 +136,12 @@ function assertValidBudgetTokens(budgetTokens: number, maxTokens: number): void 
 function assertNoForcedToolChoiceWithThinking(forcedChoiceDescription: string | undefined): void {
   if (!forcedChoiceDescription) return;
 
-  throw new LLMError(
+  throw unsupportedCapability(
     `budgetTokens/reasoningEffort was set alongside ${forcedChoiceDescription}. Anthropic ` +
       'rejects thinking combined with a tool_choice that forces tool use, the model has to be ' +
       "able to reply with plain text for thinking to run. Use toolChoice: 'auto' (or omit " +
       'toolChoice) for this call, or drop budgetTokens/reasoningEffort for it.',
-    'invalid_params',
+    'thinking_with_forced_tool_choice',
   );
 }
 

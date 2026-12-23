@@ -5,6 +5,7 @@ import {
   assertForcedJsonSchemaToolInputIsObject,
   throwMissingForcedJsonSchemaTool,
 } from './structuredOutput.js';
+import { createToolCallId } from './toolCallIds.js';
 import { toWireUsage } from './usage.js';
 
 import type {
@@ -94,7 +95,7 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
         }
 
         return {
-          id: toolUse.toolUseId ?? `${toolUse.name}_${i}`,
+          id: toolUse.toolUseId ?? createToolCallId(toolUse.name),
           type: 'function' as const,
           function: { name: toolUse.name, arguments: JSON.stringify(toolUse.input ?? {}) },
         };

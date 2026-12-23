@@ -9,6 +9,10 @@ import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../../realSdk
 
 import type { CallMeta, ToolCall, VernLLMEvent } from '../../../../src/types/index.js';
 
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
+
 /**
  * `GeminiClient` matches the real `@google/genai` SDK's types precisely
  * enough that `fromGemini(ai)` type-checks against the real `GoogleGenAI`
@@ -141,7 +145,7 @@ describe('Gemini adapter integration (real @google/genai client)', () => {
 
     expect(result.choices?.[0]?.message?.tool_calls).toEqual([
       {
-        id: 'getWeather#0',
+        id: madeId('getWeather'),
         type: 'function',
         function: { name: 'getWeather', arguments: '{"city":"Paris"}' },
       },
@@ -203,7 +207,9 @@ describe('Gemini adapter integration (real @google/genai client)', () => {
           },
           {
             data: {
-              candidates: [{ content: { role: 'model', parts: [{ text: 'world!' }] } }],
+              candidates: [
+                { content: { role: 'model', parts: [{ text: 'world!' }] }, finishReason: 'STOP' },
+              ],
               usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
             },
           },
@@ -803,5 +809,107 @@ describe('Gemini RetryInfo (real @google/genai client)', () => {
       retryAfterHonored: true,
       error: { retryAfterMs: 30_000 },
     });
+  });
+});
+
+describe('Gemini stream that ends before a finishReason (real @google/genai client)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const candidate = (part: object) => ({ content: { role: 'model', parts: [part] } });
+  const usageMetadata = { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 };
+  const params = { userContent: 'hi', jsonMode: false, stream: true } as const;
+  const incomplete = { type: 'network', code: 'stream_incomplete' };
+  const llmFor = (url: string, options: Partial<ConstructorParameters<typeof VernLLM>[0]> = {}) =>
+    new VernLLM({
+      client: fromGemini(new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: url } })),
+      model: 'gemini-test',
+      maxRetries: 0,
+      ...options,
+    });
+
+  it.each([
+    { cutting: 'text', part: { text: 'Do NOT delete the' } },
+    { cutting: 'a tool call', part: { functionCall: { name: 'remove', args: {} } } },
+  ])('fails the chunks reader and finalResult when $cutting was cut', async ({ part }) => {
+    server = await startRealSdkServer([
+      { raw: sseRaw([{ data: { candidates: [candidate(part)] } }]) },
+    ]);
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      userContent: 'hi',
+      tools: [{ name: 'remove', description: 'removes', parameters: { type: 'object' } }],
+      stream: true,
+    });
+
+    await expect(drain(chunks)).rejects.toMatchObject(incomplete);
+    await expect(finalResult).rejects.toMatchObject(incomplete);
+  });
+
+  it('reports usage seen before the cut once, as a failure', async () => {
+    server = await startRealSdkServer([
+      {
+        raw: sseRaw([{ data: { candidates: [candidate({ text: 'half' })], usageMetadata } }]),
+      },
+    ]);
+    const onUsage = vi.fn();
+    const onUsageFailure = vi.fn();
+
+    const { chunks, finalResult } = await llmFor(server.url, { onUsage, onUsageFailure }).call(
+      params,
+    );
+
+    await expect(drain(chunks)).rejects.toMatchObject(incomplete);
+    await expect(finalResult).rejects.toMatchObject(incomplete);
+    expect(onUsage).not.toHaveBeenCalled();
+    expect(onUsageFailure).toHaveBeenCalledTimes(1);
+    expect(onUsageFailure.mock.calls[0]![0]).toMatchObject({
+      promptTokens: 10,
+      completionTokens: 4,
+    });
+  });
+
+  it('still reports a blocked prompt, which has no finishReason, as model_refused', async () => {
+    server = await startRealSdkServer([
+      { raw: sseRaw([{ data: { promptFeedback: { blockReason: 'SAFETY' } } }]) },
+    ]);
+
+    const run = async () => {
+      const { chunks, finalResult } = await llmFor(server!.url).call(params);
+      finalResult.catch(() => {});
+      await drain(chunks);
+      return finalResult;
+    };
+
+    await expect(run()).rejects.toMatchObject({ code: 'model_refused' });
+  });
+
+  it('reports aborted, not stream_incomplete, when the caller aborts', async () => {
+    server = await startRealSdkServer([
+      {
+        raw: (res) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({ candidates: [candidate({ text: 'partial' })] })}\n\n`,
+          );
+        },
+      },
+    ]);
+    const controller = new AbortController();
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      ...params,
+      signal: controller.signal,
+    });
+    const read = async () => {
+      for await (const _chunk of chunks) controller.abort();
+    };
+
+    await expect(read()).rejects.toMatchObject({ type: 'aborted' });
+    await expect(finalResult).rejects.toMatchObject({ type: 'aborted' });
   });
 });

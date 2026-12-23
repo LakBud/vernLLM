@@ -175,6 +175,10 @@ dispatch), `recordSuccess` and `recordFailure` never run, and the slot would sta
 `releaseTrial` so `VernLLM` can hand it back: the next call then becomes the trial. It must be
 idempotent, and a no-op for a call that holds no slot or whose outcome was already recorded.
 
+Track who holds a slot by `context.claim`, the same object on `assertClosed` and on the outcome or
+release that follows. A call that hedges or falls back has several claims under one `context.state`,
+so a slot keyed by `state` can be settled by the wrong one.
+
 ### Preparing before a check
 
 `assertClosed` must answer synchronously, so an adapter whose state lives in a remote store decides

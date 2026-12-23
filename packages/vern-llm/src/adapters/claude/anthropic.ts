@@ -8,6 +8,7 @@ import {
   type EffortTokenTable,
 } from '../internal/reasoningBudget.utils.js';
 import { readMaxRetries, sdkRetryWarning } from '../internal/sdkRetries.js';
+import { ANTHROPIC_ERROR_STATUSES, withStreamErrorStatus } from '../internal/streamErrors.js';
 import { buildAnthropicRequestBody } from './request.js';
 import { toWireResponse } from './response.js';
 import { toWireStreamChunks } from './stream.js';
@@ -33,7 +34,7 @@ export interface AnthropicAdapterOptions {
   reasoningEffortTokens?: Partial<EffortTokenTable>;
   /**
    * Adds models that only accept adaptive thinking, on top of the built in
-   * rule (Claude Opus 4.7 and later, every Claude 5 tier model).
+   * rule (Claude 4.7 and later, in any family).
    */
   adaptiveOnlyModels?: ModelCapabilityOverride;
   /**
@@ -128,7 +129,10 @@ export function fromAnthropic(
             if (hint) yield hint;
           }
 
-          yield* toWireStreamChunks(stream, toolName);
+          yield* toWireStreamChunks(
+            withStreamErrorStatus(stream, ANTHROPIC_ERROR_STATUSES),
+            toolName,
+          );
         },
       },
     },

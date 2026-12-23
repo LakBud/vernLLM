@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { fromMistral, fromOpenAICompatible } from '../../../../src/adapters/index.js';
 import { type StreamChunk, VernLLM } from '../../../../src/index.js';
+import { openAIStop } from '../../../helpers.js';
 
 /** A fake OpenAI-shaped SSE stream, as `chat.completions.create({ stream: true })` returns. */
 function fakeOpenAIStream(chunks: unknown[]): AsyncIterable<unknown> {
@@ -26,6 +27,10 @@ async function drain(chunks: AsyncIterable<StreamChunk>): Promise<StreamChunk[]>
   return out;
 }
 
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
+
 describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', () => {
   it('streams live text-delta chunks and resolves finalResult to the same parsed/validated shape a non-streaming call would return', async () => {
     const create = vi.fn(async (params: Record<string, unknown>) => {
@@ -37,6 +42,7 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
             choices: [{ delta: {} }],
             usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
           },
+          openAIStop,
         ]);
       }
       throw new Error('non-streaming create() should not be called for stream: true');
@@ -90,6 +96,7 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
             { delta: { tool_calls: [{ index: 0, function: { arguments: '"Denver"}' } }] } },
           ],
         },
+        openAIStop,
       ]),
     );
 
@@ -141,7 +148,7 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
     }
 
     async function streamToolCalls(chunks: unknown[]) {
-      const create = vi.fn(async () => fakeOpenAIStream(chunks));
+      const create = vi.fn(async () => fakeOpenAIStream([...chunks, openAIStop]));
       const llm = new VernLLM({
         client: fromOpenAICompatible({ chat: { completions: { create } } }),
         model: 'test-model',
@@ -185,9 +192,9 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
         deltas: [
           [0, 'call_a'],
           [1, undefined],
-          [1, 'get_time#1'],
+          [1, madeId('get_time')],
         ],
-        toolCalls: [weather, { ...time, id: 'get_time#1' }],
+        toolCalls: [weather, { ...time, id: madeId('get_time') }],
       },
       {
         shape: 'each call whole with an empty id, given its name and position once the stream ends',
@@ -198,12 +205,12 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
         deltas: [
           [0, undefined],
           [1, undefined],
-          [0, 'get_weather#0'],
-          [1, 'get_time#1'],
+          [0, madeId('get_weather')],
+          [1, madeId('get_time')],
         ],
         toolCalls: [
-          { ...weather, id: 'get_weather#0' },
-          { ...time, id: 'get_time#1' },
+          { ...weather, id: madeId('get_weather') },
+          { ...time, id: madeId('get_time') },
         ],
       },
       {
@@ -215,16 +222,16 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
         deltas: [
           [0, undefined],
           [1, undefined],
-          [0, 'get_weather#0'],
-          [1, 'get_weather#1'],
+          [0, madeId('get_weather')],
+          [1, madeId('get_weather')],
         ],
         toolCalls: [
-          { ...weather, id: 'get_weather#0' },
-          { ...weather, id: 'get_weather#1', arguments: { city: 'Paris' } },
+          { ...weather, id: madeId('get_weather') },
+          { ...weather, id: madeId('get_weather'), arguments: { city: 'Paris' } },
         ],
       },
       {
-        shape: 'an empty id whose fallback another call already uses as its id',
+        shape: 'an empty id next to a provider id for the same tool',
         chunks: [
           toolChunk(call('get_time#1', 'get_time', '{"tz":"UTC"}')),
           toolChunk(call('', 'get_time', '{"tz":"CET"}')),
@@ -232,11 +239,11 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
         deltas: [
           [0, 'get_time#1'],
           [1, undefined],
-          [1, 'get_time#1_2'],
+          [1, madeId('get_time')],
         ],
         toolCalls: [
           { ...time, id: 'get_time#1' },
-          { ...time, id: 'get_time#1_2', arguments: { tz: 'CET' } },
+          { ...time, id: madeId('get_time'), arguments: { tz: 'CET' } },
         ],
       },
       {
@@ -336,9 +343,9 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
         deltas: [
           [0, undefined],
           [0, undefined],
-          [0, 'get_weather#0'],
+          [0, madeId('get_weather')],
         ],
-        id: 'get_weather#0',
+        id: madeId('get_weather'),
       },
       {
         shape: 'an indexed call whose id arrives on a later delta',
@@ -361,9 +368,9 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
         deltas: [
           [0, undefined],
           [0, undefined],
-          [0, 'get_weather#0'],
+          [0, madeId('get_weather')],
         ],
-        id: 'get_weather#0',
+        id: madeId('get_weather'),
       },
       {
         shape: 'a first delta without an index, then index 0 with the same id',
@@ -389,7 +396,7 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
     let receivedParams: Record<string, unknown> | undefined;
     const create = vi.fn(async (params: Record<string, unknown>) => {
       receivedParams = params;
-      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }]);
+      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }, openAIStop]);
     });
 
     const llm = new VernLLM({
@@ -412,7 +419,7 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
     let receivedParams: Record<string, unknown> | undefined;
     const create = vi.fn(async (params: Record<string, unknown>) => {
       receivedParams = params;
-      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }]);
+      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }, openAIStop]);
     });
 
     const llm = new VernLLM({
@@ -439,7 +446,7 @@ describe('VernLLM.call(stream: true) through fromOpenAICompatible, end to end', 
     let receivedParams: Record<string, unknown> | undefined;
     const create = vi.fn(async (params: Record<string, unknown>) => {
       receivedParams = params;
-      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }]);
+      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }, openAIStop]);
     });
 
     const llm = new VernLLM({

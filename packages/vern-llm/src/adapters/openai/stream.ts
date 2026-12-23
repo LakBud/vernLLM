@@ -114,10 +114,8 @@ function recordDelta(
 }
 
 /**
- * One closing delta per streamed call the provider sent no id for, carrying the
- * same fallback id a plain response would give it. Sent once the stream ends,
- * since a provider can send a call's id on any of its deltas and every id in
- * the response must be known to keep the fallback unique.
+ * One closing delta per streamed call the provider sent no id for. Sent once the
+ * stream ends, since a provider can send a call's id on any of its deltas.
  */
 export function* finishToolCallIds(state: ToolCallIndexState): Generator<WireStreamChunk> {
   const calls = [...state.calls.values()].sort((a, b) => a.index - b.index);

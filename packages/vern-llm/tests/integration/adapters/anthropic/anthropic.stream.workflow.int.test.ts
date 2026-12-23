@@ -48,7 +48,11 @@ describe('VernLLM.call(stream: true) through fromAnthropic, end to end', () => {
             delta: { type: 'input_json_delta', partial_json: '"Denver"}' },
           },
           { type: 'content_block_stop', index: 0 },
-          { type: 'message_delta', usage: { output_tokens: 5 } },
+          {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: 5 },
+          },
           { type: 'message_stop' },
         ]);
       }
@@ -109,7 +113,7 @@ describe('VernLLM.call(stream: true) through fromAnthropic, end to end', () => {
           delta: { type: 'input_json_delta', partial_json: '"Denver"}' },
         },
         { type: 'content_block_stop', index: 0 },
-        { type: 'message_delta', usage: { output_tokens: 8 } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 8 } },
       ]),
     );
 
@@ -185,7 +189,7 @@ describe('VernLLM.call(stream: true) through fromAnthropic, end to end', () => {
           index: 0,
           delta: { type: 'input_json_delta', partial_json: '"42"}' },
         },
-        { type: 'message_delta', usage: { output_tokens: 3 } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
       ]),
     );
 

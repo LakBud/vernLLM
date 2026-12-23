@@ -6,7 +6,7 @@ import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { VernLLM } from 'vern-llm';
+import { VernLLM, type LLMError } from 'vern-llm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { fromBedrock } from '../../src/index.js';
@@ -628,6 +628,62 @@ describe('Bedrock adapter integration (real @aws-sdk/client-bedrock-runtime clie
     expect(at(server.requests, 0).url).toBe('/model/anthropic.claude-test/converse');
   });
 
+  // The real SDK throws these from the stream instead of yielding them as events.
+  it.each([
+    {
+      name: 'throttlingException',
+      expected: { type: 'api', status: 429, code: 'provider_rate_limited' },
+      requests: 2,
+    },
+    {
+      name: 'serviceUnavailableException',
+      expected: { type: 'api', status: 503, code: 'server_error' },
+      requests: 2,
+    },
+    {
+      name: 'internalServerException',
+      expected: { type: 'api', status: 500, code: 'server_error' },
+      requests: 2,
+    },
+    {
+      name: 'modelStreamErrorException',
+      expected: { type: 'api', status: 424, code: undefined },
+      requests: 2,
+    },
+    {
+      name: 'validationException',
+      expected: { type: 'api', status: 400, code: undefined },
+      requests: 1,
+    },
+  ])('keeps what a thrown $name says', async ({ name, expected, requests }) => {
+    server = await startRealSdkServer([
+      {
+        raw: await bedrockEventStreamRaw([
+          { eventType: 'messageStart', payload: { role: 'assistant' } },
+          {
+            eventType: name,
+            payload: { message: 'boom', originalStatusCode: 424 },
+            exception: true,
+          },
+        ]),
+      },
+    ]);
+    const llm = new VernLLM({
+      client: fromBedrock(makeClient()),
+      model: 'anthropic.claude-test',
+      maxRetries: 1,
+      baseDelayMs: 1,
+      logger: 'silent',
+    });
+
+    const call = llm
+      .call({ userContent: 'hi', stream: true })
+      .then(({ finalResult }) => finalResult);
+
+    await expect(call).rejects.toMatchObject({ ...expected, message: 'boom' });
+    expect(server.requests).toHaveLength(requests);
+  });
+
   it('drops a real, wire-marshalled unrecognized ($unknown) stream event instead of misrouting or crashing on it', async () => {
     // Exercises the ConverseStreamOutput union gap against the real SDK's
     // own event-stream unmarshaller: 'someFutureEventType' isn't a member
@@ -951,5 +1007,184 @@ describe('Bedrock adapter, SDK retry warning (real BedrockRuntimeClient)', () =>
 
     expect(logger.warn).not.toHaveBeenCalled();
     expect(logger.error).not.toHaveBeenCalled();
+  });
+});
+
+describe('Bedrock stream that ends before messageStop (real @aws-sdk/client-bedrock-runtime client)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const incomplete = { type: 'network', code: 'stream_incomplete' };
+  const tools = [{ name: 'remove', description: 'removes', parameters: { type: 'object' } }];
+
+  const llmFor = (url: string) =>
+    new VernLLM({
+      client: fromBedrock(
+        new BedrockRuntimeClient({
+          region: 'us-east-1',
+          endpoint: url,
+          credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+          requestHandler: new NodeHttpHandler(),
+          maxAttempts: 1,
+        }),
+      ),
+      model: 'anthropic.claude-test',
+      maxRetries: 0,
+    });
+
+  const delta = (part: object) => ({
+    eventType: 'contentBlockDelta',
+    payload: { contentBlockIndex: 0, delta: part },
+  });
+
+  it.each([
+    { cutting: 'text', events: [delta({ text: 'Do NOT delete the' })] },
+    {
+      cutting: 'a tool call',
+      events: [
+        {
+          eventType: 'contentBlockStart',
+          payload: {
+            contentBlockIndex: 0,
+            start: { toolUse: { toolUseId: 'tool_1', name: 'remove' } },
+          },
+        },
+        delta({ toolUse: { input: '{"path":"/' } }),
+      ],
+    },
+  ])('fails the chunks reader and finalResult when $cutting was cut', async ({ events }) => {
+    server = await startRealSdkServer([{ raw: await bedrockEventStreamRaw(events) }]);
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      userContent: 'hi',
+      tools,
+      stream: true,
+    });
+    finalResult.catch(() => {});
+
+    await expect(collect(chunks)).rejects.toMatchObject(incomplete);
+    await expect(finalResult).rejects.toMatchObject(incomplete);
+  });
+
+  it('reports aborted, not stream_incomplete, when the caller aborts', async () => {
+    const write = await bedrockEventStreamRaw([delta({ text: 'partial' })]);
+    server = await startRealSdkServer([
+      {
+        raw: async (res) => {
+          // Keeps the response open after the event, so only the abort ends it.
+          const end = res.end.bind(res);
+          res.end = (() => res) as typeof res.end;
+          await write(res);
+          res.end = end;
+        },
+      },
+    ]);
+    const controller = new AbortController();
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      userContent: 'hi',
+      jsonMode: false,
+      stream: true,
+      signal: controller.signal,
+    });
+    finalResult.catch(() => {});
+    const read = async () => {
+      for await (const _chunk of chunks) controller.abort();
+    };
+
+    await expect(read()).rejects.toMatchObject({ type: 'aborted' });
+    await expect(finalResult).rejects.toMatchObject({ type: 'aborted' });
+  });
+});
+
+describe('Bedrock ValidationException and fallback (real @aws-sdk/client-bedrock-runtime client)', () => {
+  let server: RealSdkServer | undefined;
+
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  const llmFor = (url: string, fallback = true) => {
+    const client = fromBedrock(
+      new BedrockRuntimeClient({
+        region: 'us-east-1',
+        endpoint: url,
+        credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+        requestHandler: new NodeHttpHandler(),
+        maxAttempts: 1,
+      }),
+    );
+    return new VernLLM({
+      client,
+      model: 'anthropic.claude-test',
+      maxRetries: 1,
+      baseDelayMs: 1,
+      logger: 'silent',
+      ...(fallback ? { fallback: { client, model: 'anthropic.claude-backup' } } : {}),
+    });
+  };
+  const thrown = async () => ({
+    raw: await bedrockEventStreamRaw([
+      { eventType: 'messageStart', payload: { role: 'assistant' } },
+      { eventType: 'validationException', payload: { message: 'too long' }, exception: true },
+    ]),
+  });
+  const answer = async () => ({
+    raw: await bedrockEventStreamRaw([
+      { eventType: 'contentBlockDelta', payload: { contentBlockIndex: 0, delta: { text: 'ok' } } },
+      { eventType: 'messageStop', payload: { stopReason: 'end_turn' } },
+    ]),
+  });
+
+  it('falls back from a validation error thrown mid stream', async () => {
+    server = await startRealSdkServer([await thrown(), await answer()]);
+
+    const { chunks, finalResult } = await llmFor(server.url).call({
+      userContent: 'hi',
+      stream: true,
+      jsonMode: false,
+    });
+    await collect(chunks);
+
+    await expect(finalResult).resolves.toBe('ok');
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it('classifies it the same as the 400 of a plain call', async () => {
+    const outcome = async (stream: boolean) => {
+      await server?.close();
+      server = await startRealSdkServer([
+        stream
+          ? await thrown()
+          : {
+              status: 400,
+              headers: { 'x-amzn-errortype': 'ValidationException' },
+              body: { message: 'too long' },
+            },
+      ]);
+      const error = await llmFor(server.url, false)
+        .call({ userContent: 'hi', stream, jsonMode: false })
+        .then((r) => (stream ? (r as unknown as { finalResult: Promise<unknown> }).finalResult : r))
+        .catch((e: unknown) => e);
+      const { type, status, code, retryable, countsTowardBreaker } = error as LLMError;
+      return {
+        type,
+        status,
+        code,
+        retryable,
+        countsTowardBreaker,
+        requests: server.requests.length,
+      };
+    };
+
+    const plain = await outcome(false);
+
+    expect(plain).toMatchObject({ type: 'api', status: 400, requests: 1 });
+    expect(await outcome(true)).toEqual(plain);
   });
 });
