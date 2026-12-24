@@ -123,12 +123,12 @@ See [Tool Calling](/docs/core/tool-calling) for the complete workflow and [Error
 
 <Callout type="warn">
   Anthropic rejects `budgetTokens`/`reasoningEffort` combined with a `toolChoice` that forces tool
-  use (a specific tool, or `'required'`), a call that tries throws `LLMError('invalid_params')`
-  before any request is sent, both on `fromAnthropic` and on Claude models called through
-  `fromBedrock`. This also applies implicitly whenever `jsonSchema` forces a single synthetic tool
-  call to emulate structured output on a model without native support, even with no `toolChoice` of
-  your own set. Use `toolChoice: 'auto'` (or omit it), or pass `budgetTokens: null`/
-  `reasoningEffort: null` for that specific call.
+  use (a specific tool, or `'required'`), a call that tries throws `LLMError('invalid_params')`,
+  code `unsupported_capability`, before any request is sent, both on `fromAnthropic` and on Claude
+  models called through `fromBedrock`. This also applies implicitly whenever `jsonSchema` forces a
+  single synthetic tool call to emulate structured output on a model without native support, even
+  with no `toolChoice` of your own set. Use `toolChoice: 'auto'` (or omit it), or pass
+  `budgetTokens: null`/ `reasoningEffort: null` for that specific call.
 </Callout>
 
 <Callout type="warn">
@@ -154,8 +154,12 @@ When only the other field is set, it is converted using a shared table: `minimal
 the next tier it's still `<=`, e.g. 4097 lands in `medium`, not `low`. This is a reasonable guess,
 not a provider guarantee. Set `budgetTokens` directly for a precise number on a specific model.
 
+A Claude model that takes a manual budget needs at least 1024 and less than `maxTokens`. Anything
+else throws `LLMError('invalid_params')`, code `unsupported_capability`, so a fallback chain moves
+on to its next target.
+
 <Callout type="info">
-  Claude Opus 4.7 and later, and every Claude 5 tier model, also reject *manual*, budget-based
+  Claude 4.7 and later models, in any family, also reject *manual*, budget-based
   thinking (`thinking: { type: 'enabled', budget_tokens }`) outright, with a 400 error, separate
   from the temperature restriction above. `fromAnthropic` and `fromBedrock` detect these models and
   send adaptive thinking plus Anthropic's own `effort` parameter (`low`/`medium`/`high`/`xhigh`/

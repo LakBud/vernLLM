@@ -38,6 +38,17 @@ What to update:
 
 See [Structured Output](/docs/core/structured-output#what-is-checked-up-front).
 
+## 3.3.0: Cut streams fail
+
+A stream that ends before the provider says its answer is complete now fails with
+`stream_incomplete`, see [Cut streams](/docs/core/streaming#cut-streams). Older versions returned the
+partial answer, and `cachedCall()` could store it.
+
+Stored entries don't say which version wrote them, so a hit on an old one still returns it as a full
+answer. If you cache streamed calls in a store that outlives a deploy, such as Redis, change their
+`cacheKey` as you upgrade. Clearing the store works too, but only once no older version still writes
+to it. Otherwise old entries go away when their `ttl` ends.
+
 ## 3.1.0: Provider refusals no longer retry or fall back
 
 A response where the provider declined and returned no content used to throw `empty_response`.

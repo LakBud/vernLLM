@@ -20,6 +20,9 @@ export interface CallScope {
   /** The call facts exposed on `ctx`. See `CallFacts`. */
   facts?: CallFacts;
 
+  /** Set by `cachedCall` when this call starts the shared work. Backs `ctx.sharedCall`. */
+  sharedCall?: () => Promise<unknown> | undefined;
+
   /** Reports a `custom` event. Never throws. See `createCallScope`. */
   emitCustom: (
     name: string,

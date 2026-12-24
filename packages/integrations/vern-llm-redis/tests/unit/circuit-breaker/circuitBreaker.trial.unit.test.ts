@@ -370,7 +370,7 @@ describe('redisCircuitBreaker startup seeding race', () => {
       'cb:events',
       transitionMessage({ key: 'cb', state: 'closed', failures: 0, openedAt: 0 }),
     );
-    releaseSnapshot(['cb', 'open', '5', '123']);
+    releaseSnapshot(['cb', 'open', '5', String(Date.now())]);
     await new Promise((r) => setTimeout(r, 20));
 
     expect(breaker.getState?.()).toBe('closed');
@@ -379,7 +379,7 @@ describe('redisCircuitBreaker startup seeding race', () => {
   it('still seeds a key this process has never heard about', async () => {
     const redis = fakeRedisClient();
     redis.scan.mockResolvedValueOnce(['0', ['cb']]);
-    redis.eval.mockResolvedValue(['cb', 'open', '5', '123']);
+    redis.eval.mockResolvedValue(['cb', 'open', '5', String(Date.now())]);
 
     const breaker = redisCircuitBreaker(redis, { keyPrefix: 'cb', pollIntervalMs: 0 });
 
@@ -437,7 +437,9 @@ describe('redisCircuitBreaker startup scan edge cases', () => {
   it('skips a key that vanished between the scan and the read', async () => {
     const redis = fakeRedisClient();
     redis.scan.mockResolvedValueOnce(['0', ['cb:gone', 'cb']]);
-    redis.eval.mockResolvedValueOnce(null).mockResolvedValueOnce(['cb', 'open', '5', '123']);
+    redis.eval
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(['cb', 'open', '5', String(Date.now())]);
 
     const breaker = redisCircuitBreaker(redis, { keyPrefix: 'cb', pollIntervalMs: 0 });
 

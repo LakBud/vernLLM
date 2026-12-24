@@ -10,6 +10,7 @@ import { fromOpenAICompatible } from '../../../src/adapters/openai/index.js';
 import {
   defaultFallbackOn,
   FallbackExhaustedError,
+  type LLMError,
   type VernLLMEvent,
 } from '../../../src/types/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
@@ -328,7 +329,14 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
           },
         },
         { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
-        { event: 'message_delta', data: { type: 'message_delta', usage: { output_tokens: 4 } } },
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: 4 },
+          },
+        },
         { event: 'message_stop', data: { type: 'message_stop' } },
       ]),
     });
@@ -730,10 +738,9 @@ describe('VernLLM fallback, real SDK clients across providers', () => {
 
       const error = (await llm
         .call({ userContent: 'hi', jsonMode: false, signal: controller.signal })
-        .catch((err: unknown) => err)) as FallbackExhaustedError;
+        .catch((err: unknown) => err)) as LLMError;
 
-      expect(error.code).toBe('fallback_exhausted');
-      expect(error.attempts.at(-1)?.error.type).toBe('aborted');
+      expect(error.type).toBe('aborted');
       // Not offline, so both connection failures are counted as before.
       expect(circuitOpens(events)).toEqual(['openai', 'anthropic']);
     });

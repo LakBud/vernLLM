@@ -30,7 +30,7 @@ const httpError = (retryDelay?: string) =>
 const streamError = () =>
   new ApiError({ message: `got status: RESOURCE_EXHAUSTED. ${retryBody()}`, status: 429 });
 
-const ok = { candidates: [{ content: { parts: [{ text: 'ok' }] } }] };
+const ok = { candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] };
 
 function geminiStream(...steps: Array<unknown | Error>) {
   return (async function* () {

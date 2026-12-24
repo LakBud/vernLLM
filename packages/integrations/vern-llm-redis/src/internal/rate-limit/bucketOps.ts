@@ -1,4 +1,6 @@
 import { amountFor, keysFor, type Bucket } from './buckets.utils.js';
+import { queueTimeout, type GiveUp } from './giveUp.utils.js';
+import { createRollbacks } from './rollbacks.utils.js';
 import {
   GIVE_LEASE_SCRIPT,
   GIVE_SCRIPT,
@@ -6,6 +8,7 @@ import {
   STATE_SCRIPT,
   TAKE_LEASE_SCRIPT,
   TAKE_SCRIPT,
+  UNDO_TAKE_SCRIPT,
   parseStateResult,
   parseTakeResult,
 } from './scripts.js';
@@ -22,10 +25,15 @@ export interface BucketOps {
   /** Ends a concurrency lease and wakes waiters. */
   giveLease(bucket: Bucket, leaseId: string): Promise<void>;
   renewLease(bucket: Bucket, leaseId: string): Promise<void>;
-  /** Takes one call's share from every bucket, or none of them. */
-  tryTakeAll(estimatedTokens: number, leaseId: string): Promise<TakeAttempt>;
+  /**
+   * Takes one call's share from every bucket, or none of them. Also none once `giveUp` aborts, which
+   * ends the wait at once. `leaseId` names this attempt alone, since a rollback of it may run late.
+   */
+  tryTakeAll(estimatedTokens: number, leaseId: string, giveUp: GiveUp): Promise<TakeAttempt>;
   /** Reads one bucket without writing. */
   read(bucket: Bucket): Promise<{ avail: number; cap: number }>;
+  /** Drops rollbacks still being retried. */
+  dispose(): void;
 }
 
 export function createBucketOps(deps: {
@@ -47,18 +55,19 @@ export function createBucketOps(deps: {
     await redis.eval(GIVE_LEASE_SCRIPT, 1, bucket.key, leaseId, wakeChannel);
   }
 
-  /** Best effort undo: a failure never masks the miss behind it. */
-  async function undo(bucket: Bucket, estimatedTokens: number, leaseId: string): Promise<void> {
-    try {
-      if (bucket.rateMode === 'lease') await giveLease(bucket, leaseId);
-      else await give(bucket, amountFor(bucket, estimatedTokens));
-    } catch (error) {
-      log.failure('rollback', error);
-    }
-  }
+  const rollbacks = createRollbacks({
+    log,
+    async undo(bucket, leaseId) {
+      if (bucket.rateMode === 'lease') return giveLease(bucket, leaseId);
 
-  async function undoAll(taken: Bucket[], estimatedTokens: number, leaseId: string): Promise<void> {
-    for (const entry of taken) await undo(entry, estimatedTokens, leaseId);
+      const keys = keysFor(bucket);
+      await redis.eval(UNDO_TAKE_SCRIPT, keys.length, ...keys, bucket.initialCapacity, leaseId);
+    },
+  });
+
+  /** At once rather than in turn, so one that stalls does not hold back the others. */
+  async function undoAll(taken: Bucket[], leaseId: string): Promise<void> {
+    await Promise.all(taken.map((bucket) => rollbacks.run(bucket, leaseId)));
   }
 
   /** Takes from one bucket and records the reply. */
@@ -79,6 +88,7 @@ export function createBucketOps(deps: {
             ...keysFor(bucket),
             bucket.initialCapacity,
             amountFor(bucket, estimatedTokens),
+            leaseId,
           );
 
     const result = parseTakeResult(await raw);
@@ -94,30 +104,36 @@ export function createBucketOps(deps: {
       await redis.eval(RENEW_LEASE_SCRIPT, 1, bucket.key, leaseId, concurrencyLeaseMs);
     },
 
-    async tryTakeAll(estimatedTokens, leaseId) {
-      const taken: Bucket[] = [];
-      let missed: { bucket: Bucket; waitMs: number } | undefined;
+    async tryTakeAll(estimatedTokens, leaseId, giveUp) {
+      const sent: Bucket[] = [];
 
       try {
         for (const bucket of buckets) {
-          const result = await takeFrom(bucket, estimatedTokens, leaseId);
+          giveUp.signal.throwIfAborted();
+          sent.push(bucket);
+          const take = giveUp.timed(takeFrom(bucket, estimatedTokens, leaseId));
 
+          // The rollback below may reach Redis first when the client resends or reroutes a take, so
+          // one that settles after the call gave up is undone again.
+          const undoIfGivenUp = () => {
+            if (giveUp.signal.aborted) void rollbacks.run(bucket, leaseId);
+          };
+          void take.then(undoIfGivenUp, undoIfGivenUp);
+
+          const result = await giveUp.within(take);
           if (!result.ok) {
-            missed = { bucket, waitMs: result.waitMs };
-            break;
+            // Redis did say there is no room, so a rollback that stalls is still a queue timeout.
+            const undone = undoAll(sent.slice(0, -1), leaseId);
+            await giveUp.within(giveUp.timed(undone, queueTimeout));
+            return { ok: false, bucket, waitMs: result.waitMs };
           }
-
-          taken.push(bucket);
         }
+        giveUp.signal.throwIfAborted();
       } catch (error) {
-        // Undo what was taken, or it stays held by no call.
-        await undoAll(taken, estimatedTokens, leaseId);
+        // Every take sent, answered or not: a lost reply says nothing about what Redis did. Not
+        // waited for, since the call already has its error.
+        void undoAll(sent, leaseId);
         throw error;
-      }
-
-      if (missed) {
-        await undoAll(taken, estimatedTokens, leaseId);
-        return { ok: false, ...missed };
       }
 
       return { ok: true };
@@ -135,5 +151,7 @@ export function createBucketOps(deps: {
         ),
       );
     },
+
+    dispose: rollbacks.stop,
   };
 }

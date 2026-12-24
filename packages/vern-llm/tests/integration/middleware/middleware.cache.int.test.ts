@@ -579,3 +579,92 @@ describe('next.again() with cachedCall', () => {
     });
   });
 });
+
+describe('ctx.sharedCall', () => {
+  /** Records what `sharedCall` gives each caller right after its `next()` settled. */
+  const probe = () => {
+    const seen: Array<Promise<unknown> | undefined> = [];
+    const middleware: VernLLMMiddleware = {
+      name: 'probe',
+      wrap: async (_request, next, ctx) => {
+        try {
+          return await next();
+        } finally {
+          seen.push(ctx.stage === 'pre-dispatch' ? ctx.sharedCall?.() : undefined);
+        }
+      },
+    };
+    return { seen, middleware };
+  };
+  const params = { cacheKey: 'k', ttl: 1000, call: CALL };
+
+  const setup = () => {
+    let resolveCall!: (value: unknown) => void;
+    const pending = new Promise((resolve) => (resolveCall = resolve));
+    const { client } = createMockClient([() => pending as Promise<never>]);
+    const { seen, middleware } = probe();
+    const llm = new VernLLM({ client, model: 'test-model', middleware: [middleware] });
+    return { llm, seen, answer: () => resolveCall(textResponse('a')) };
+  };
+
+  it('is the shared request for a starter that left while a joiner waits', async () => {
+    const { llm, seen, answer } = setup();
+    const leaver = new AbortController();
+    const leader = llm.cachedCall({ ...params, signal: leaver.signal });
+    // Only once the leader has started the request, so it is the one that did.
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    const joiner = llm.cachedCall(params);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    leaver.abort();
+    await expect(leader).rejects.toMatchObject({ type: 'aborted' });
+
+    answer();
+    await expect(seen[0]).resolves.toBe('a');
+    await joiner;
+    // The joiner started nothing.
+    expect(seen[1]).toBeUndefined();
+  });
+
+  it('is unset once the request is cancelled or has ended, and on a plain call', async () => {
+    const { llm, seen, answer } = setup();
+    const leaver = new AbortController();
+    const alone = llm.cachedCall({ ...params, signal: leaver.signal });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    leaver.abort();
+    await expect(alone).rejects.toMatchObject({ type: 'aborted' });
+
+    answer();
+    await llm.cachedCall({ ...params, cacheKey: 'other' });
+    await llm.call(CALL);
+
+    expect(seen).toEqual([undefined, undefined, undefined]);
+  });
+
+  it.each([
+    ['still runs for a joiner', false],
+    ['has ended', true],
+  ])('follows a shared stream that %s', async (_label, ended) => {
+    const { client, signals } = streamClient([{ text: 'a', hold: !ended }]);
+    const { seen, middleware } = probe();
+    let later: (() => Promise<unknown> | undefined) | undefined;
+    const keep: VernLLMMiddleware = {
+      name: 'keep',
+      wrap: async (_request, next, ctx) => {
+        later ??= () => (ctx.stage === 'pre-dispatch' ? ctx.sharedCall?.() : undefined);
+        return next();
+      },
+    };
+    const llm = new VernLLM({ client, model: 'test-model', middleware: [middleware, keep] });
+    const stream = { ...params, call: { ...CALL, stream: true as const } };
+
+    const result = await llm.cachedCall(stream);
+    if (ended) {
+      await result.finalResult;
+      expect(later!()).toBeUndefined();
+    } else {
+      expect(later!()).toBeInstanceOf(Promise);
+      expect(signals[0]!.aborted).toBe(false);
+    }
+    expect(seen).toHaveLength(1);
+  });
+});

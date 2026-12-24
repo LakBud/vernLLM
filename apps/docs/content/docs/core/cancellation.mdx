@@ -80,7 +80,7 @@ toward the circuit breaker.
 
 Each coalesced caller has its own signal and cancellation lifecycle. Aborting one coalesced caller does not cancel the shared in-flight operation for other callers.
 
-This covers the top level `signal`, `call.signal`, and `call.deadlineMs`. Each only ends that caller's wait, and takes effect right away. The shared provider request is aborted once every coalesced caller has left.
+This covers the top level `signal`, `call.signal`, and `call.deadlineMs`. Each only ends that caller's wait, and takes effect right away, also while the cache is being read. The read itself is not cancelled. The shared provider request is aborted once every coalesced caller has left.
 
 ```ts title="cached-abort.ts"
 const controller = new AbortController();

@@ -1,5 +1,6 @@
 import { type RetryBudgetAdapter } from '../../retryBudget.js';
 import { resolveAdapterInfo } from '../utils/adapterInfo.utils.js';
+import { createBreakerClaims } from '../utils/circuit-breaker/breakerClaims.utils.js';
 import {
   makeEventReporter,
   reportRejection,
@@ -101,6 +102,7 @@ export class CallExecutor {
   private readonly nonRetryableStatus: number[];
   private readonly logger: Logger;
   private readonly breaker?: CircuitBreakerAdapter;
+  private readonly claims = createBreakerClaims();
   private readonly budget?: RetryBudgetAdapter;
   private readonly limiter?: RateLimiterAdapter;
   private readonly isFallback: boolean;
@@ -264,8 +266,12 @@ export class CallExecutor {
    * `run`. Returns a promise only when the breaker has a `prepare`, so a plain
    * breaker adds no tick.
    */
-  assertBreakerClosed(model?: string, context?: CircuitBreakerCallContext): void | Promise<void> {
+  assertBreakerClosed(
+    model?: string,
+    callContext?: CircuitBreakerCallContext,
+  ): void | Promise<void> {
     const breaker = this.breaker;
+    const context = this.withClaim(callContext);
     const resolvedModel = model ?? this.model;
 
     if (!breaker?.prepare) {
@@ -281,7 +287,7 @@ export class CallExecutor {
   /** Gives back a trial `assertBreakerClosed` may have claimed. Idempotent. */
   releaseBreakerTrial(model?: string, context?: CircuitBreakerCallContext): void {
     this.settleBreaker('releaseTrial', () =>
-      this.breaker?.releaseTrial?.(model ?? this.model, context),
+      this.breaker?.releaseTrial?.(model ?? this.model, this.withClaim(context)),
     );
   }
 
@@ -292,7 +298,7 @@ export class CallExecutor {
     code: LLMErrorCode,
   ): void {
     this.settleBreaker('recordFailure', () =>
-      this.breaker?.recordFailure(model ?? this.model, context, code),
+      this.breaker?.recordFailure(model ?? this.model, this.withClaim(context), code),
     );
   }
 
@@ -307,6 +313,13 @@ export class CallExecutor {
     } catch (error) {
       logError(this.logger, `[VernLLM] circuitBreaker.${operation} threw`, error);
     }
+  }
+
+  /** `context` with the claim of its call and chain on this target. */
+  private withClaim(
+    context: CircuitBreakerCallContext | undefined,
+  ): CircuitBreakerCallContext | undefined {
+    return context && { ...context, claim: this.claims.of(context.state, context.signal) };
   }
 
   /** One logical call against this target, with retries. The breaker check stays with the caller. */
@@ -387,6 +400,7 @@ export class CallExecutor {
       supportsJsonObjectMode: this.supportsJsonObjectMode,
       adapter: this.adapter,
       breaker: this.breaker,
+      claims: this.claims,
       budget: this.budget,
       maxRetries: this.maxRetries,
       baseDelayMs: this.baseDelayMs,

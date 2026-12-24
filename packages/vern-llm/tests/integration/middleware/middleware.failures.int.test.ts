@@ -4,7 +4,7 @@ import { LLMError } from '../../../src/types/errors.js';
 import { FallbackExhaustedError } from '../../../src/types/fallback.js';
 import { type VernLLMMiddleware } from '../../../src/types/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
-import { createMockClient, textResponse } from '../../helpers.js';
+import { createMockClient, createMockStreamingClient, textResponse } from '../../helpers.js';
 import { CALL, fallbackChain } from './middleware.int.helpers.js';
 
 describe('middleware failures', () => {
@@ -190,6 +190,175 @@ describe('middleware failures', () => {
     expect(logger.error).toHaveBeenCalledWith(
       '[VernLLM] middleware "slow-flag-check".enabled threw or timed out, treating as disabled',
       expect.objectContaining({ message: expect.any(String) }),
+    );
+  });
+
+  const passThrough: VernLLMMiddleware = {
+    name: 'trace',
+    wrap: (_request, next) => next(),
+  };
+
+  const layers: Record<string, VernLLMMiddleware[]> = {
+    'a wrap': [passThrough],
+    'a rerunning wrap': [{ ...passThrough, reruns: true }],
+    'nested wraps': [passThrough, { ...passThrough, name: 'inner' }],
+    'a dispatch and a transform': [
+      {
+        name: 'observer',
+        transform: () => ({}),
+        dispatch: (_request, next) => next(),
+      },
+    ],
+  };
+
+  const paths: Record<string, (llm: VernLLM) => Promise<unknown>> = {
+    call: (llm) => llm.call(CALL),
+    cachedCall: (llm) => llm.cachedCall({ cacheKey: 'key', ttl: 60, call: CALL }),
+    'a stream': (llm) => llm.call({ ...CALL, stream: true }),
+    'a cached stream': (llm) =>
+      llm.cachedCall({ cacheKey: 'key', ttl: 60, call: { ...CALL, stream: true } }),
+  };
+
+  const failureOf = async (
+    run: (llm: VernLLM) => Promise<unknown>,
+    middleware: VernLLMMiddleware[],
+  ) => {
+    const { client } = createMockClient([new Error('Premature close')]);
+    client.chat.completions.createStream = createMockStreamingClient([
+      new Error('Premature close'),
+    ]).client.chat.completions.createStream;
+    const llm = new VernLLM({
+      client,
+      model: 'test-model',
+      maxRetries: 2,
+      baseDelayMs: 1,
+      logger: 'silent',
+      middleware,
+    });
+    const error = (await run(llm).catch((thrown: unknown) => thrown)) as LLMError;
+    const { type, code, retryable, countsTowardBreaker, message } = error;
+
+    return {
+      type,
+      code,
+      retryable,
+      countsTowardBreaker,
+      message,
+      attempts: error.attempts?.length,
+    };
+  };
+
+  describe.each(Object.entries(paths))(
+    'an unclassified provider failure through %s',
+    (_path, run) => {
+      it.each(Object.entries(layers))('is unchanged by %s', async (_layer, middleware) => {
+        const bare = await failureOf(run, []);
+
+        expect(bare).toMatchObject({
+          type: 'unknown',
+          retryable: true,
+          countsTowardBreaker: true,
+        });
+        await expect(failureOf(run, middleware)).resolves.toEqual(bare);
+      });
+    },
+  );
+
+  it.each(['transform', 'wrap', 'dispatch'] as const)(
+    'an unknown LLMError thrown by %s itself passes through as it is',
+    async (hook) => {
+      const own = new LLMError('mine', 'unknown');
+      const thrower = () => {
+        throw own;
+      };
+      const { client, create } = createMockClient([textResponse('unused')]);
+      const llm = new VernLLM({
+        client,
+        model: 'test-model',
+        logger: 'silent',
+        middleware: [{ name: 'thrower', [hook]: thrower }],
+      });
+
+      await expect(llm.call(CALL)).rejects.toBe(own);
+      expect(own).toMatchObject({
+        type: 'unknown',
+        code: undefined,
+        retryable: true,
+      });
+      expect(create).not.toHaveBeenCalled();
+    },
+  );
+
+  it('an abort seen through a wrap is still reported as aborted', async () => {
+    const controller = new AbortController();
+    const { client } = createMockClient([
+      () => {
+        controller.abort();
+        throw new Error('Premature close');
+      },
+    ]);
+    const llm = new VernLLM({
+      client,
+      model: 'test-model',
+      logger: 'silent',
+      middleware: [passThrough],
+    });
+
+    await expect(llm.call({ ...CALL, signal: controller.signal })).rejects.toMatchObject({
+      type: 'aborted',
+    });
+  });
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const slowRule = (timeoutMs?: number): VernLLMMiddleware => ({
+    name: 'rule',
+    timeoutMs,
+    enabled: async () => {
+      await sleep(10);
+      return true;
+    },
+    transform: async () => {
+      await sleep(10);
+      return { messages: [{ role: 'system', content: 'SAFETY RULE' }] };
+    },
+  });
+
+  // `setTimeout` runs anything it can't hold after about 1ms.
+  it.each([Number.POSITIVE_INFINITY, 2_147_483_648, Number.MAX_SAFE_INTEGER])(
+    'a middleware timeout of %s never cuts a slow middleware off',
+    async (timeoutMs) => {
+      for (const [instance, entry] of [
+        [timeoutMs, undefined],
+        [1, timeoutMs],
+      ] as const) {
+        const { client, calls } = createMockClient([textResponse('ok')]);
+        const llm = new VernLLM({
+          client,
+          model: 'test-model',
+          logger: 'silent',
+          middlewareTimeoutMs: instance,
+          middleware: [slowRule(entry)],
+        });
+
+        await expect(llm.call(CALL)).resolves.toBe('ok');
+        expect(calls[0]!.messages[0]!.content).toBe('SAFETY RULE');
+      }
+    },
+  );
+
+  it('rejects a NaN middleware timeout at construction, naming where it is', () => {
+    const { client } = createMockClient([textResponse('unused')]);
+    const options = { client, model: 'test-model' };
+
+    expect(() => new VernLLM({ ...options, middlewareTimeoutMs: Number.NaN })).toThrow(
+      new RangeError('middlewareTimeoutMs must be a number, got NaN'),
+    );
+    expect(() => new VernLLM({ ...options, middleware: [slowRule(Number.NaN)] })).toThrow(
+      new RangeError('middleware "rule" timeoutMs must be a number, got NaN'),
+    );
+    expect(() => new VernLLM({ ...options, middleware: [{ timeoutMs: Number.NaN }] })).toThrow(
+      'middleware "[0]" timeoutMs must be a number, got NaN',
     );
   });
 });

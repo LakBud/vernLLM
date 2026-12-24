@@ -1,10 +1,6 @@
-import {
-  geminiFinishReason,
-  geminiRefusal,
-  geminiReplayFields,
-  synthesizeToolCallId,
-  toWireUsage,
-} from './response.js';
+import { assertStreamFinished } from '../internal/streamEnd.js';
+import { createToolCallId } from '../internal/toolCallIds.js';
+import { geminiFinishReason, geminiRefusal, geminiReplayFields, toWireUsage } from './response.js';
 
 import type { WireStreamChunk } from '../../types/index.js';
 import type { GeminiStream, GeminiUsage } from './types.js';
@@ -15,8 +11,8 @@ import type { GeminiStream, GeminiUsage } from './types.js';
  */
 export async function* toWireStreamChunks(stream: GeminiStream): AsyncGenerator<WireStreamChunk> {
   let toolCallIndex = 0;
-  const nameOccurrence = new Map<string, number>();
   let lastUsage: GeminiUsage | undefined;
+  let finished = false;
 
   for await (const chunk of stream) {
     const parts = chunk.candidates?.[0]?.content?.parts ?? [];
@@ -29,13 +25,11 @@ export async function* toWireStreamChunks(stream: GeminiStream): AsyncGenerator<
       if (part.functionCall) {
         const name = part.functionCall.name;
         const nativeId = part.functionCall.id;
-        const occurrenceIndex = name ? (nameOccurrence.get(name) ?? 0) : 0;
-        if (name) nameOccurrence.set(name, occurrenceIndex + 1);
 
         yield {
           type: 'tool_call_delta',
           index: toolCallIndex,
-          id: nativeId ?? (name ? synthesizeToolCallId(name, occurrenceIndex) : undefined),
+          id: nativeId ?? (name ? createToolCallId(name) : undefined),
           name: part.functionCall.name,
           argumentsDelta: JSON.stringify(part.functionCall.args ?? {}),
           // INVARIANT: Gemini sends each call's args whole, never
@@ -50,11 +44,16 @@ export async function* toWireStreamChunks(stream: GeminiStream): AsyncGenerator<
 
     // After the parts, so content in the same chunk still counts.
     if (geminiRefusal(chunk.candidates?.[0], chunk.promptFeedback).refusal) {
+      // A blocked prompt has no candidate, so no finish reason either.
+      finished = true;
       yield { type: 'refusal' };
     }
 
     const finish = geminiFinishReason(chunk.candidates?.[0]?.finishReason);
-    if (finish) yield { type: 'finish', reason: finish };
+    if (finish) {
+      finished = true;
+      yield { type: 'finish', reason: finish };
+    }
 
     if (chunk.usageMetadata) {
       lastUsage = chunk.usageMetadata;
@@ -65,4 +64,6 @@ export async function* toWireStreamChunks(stream: GeminiStream): AsyncGenerator<
   if (lastUsage) {
     yield { type: 'usage', usage: toWireUsage(lastUsage) };
   }
+
+  assertStreamFinished(finished);
 }

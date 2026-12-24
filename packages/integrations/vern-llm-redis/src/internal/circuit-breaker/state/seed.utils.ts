@@ -46,9 +46,9 @@ export async function seedFromScan(
         trialsHeld: 0,
         trialToken: '',
         breakdown: {},
-        // No clock or cooldown in a snapshot: `prepare` asks before trusting it.
-        serverOffset: 0,
-        cooldownMs: 0,
+        serverOffset: entry.timing ? entry.timing.serverNow - Date.now() : 0,
+        // 0 when unknown: `prepare` then asks before trusting it.
+        cooldownMs: entry.timing?.cooldownMs ?? 0,
         slots: 0,
         grantAt: 0,
         version: entry.version,

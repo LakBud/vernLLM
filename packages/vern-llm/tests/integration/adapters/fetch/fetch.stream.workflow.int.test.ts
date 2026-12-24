@@ -1,7 +1,9 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 
 import { fromFetch, type StreamRequestLike } from '../../../../src/adapters/index.js';
+import { parseSseStream } from '../../../../src/adapters/internal/sse.js';
 import {
+  LLMError,
   type CallMeta,
   type StreamChunk,
   type WireStreamChunk,
@@ -430,5 +432,34 @@ describe('VernLLM.call(stream: true) through fromFetch, end to end', () => {
       expect(meta.current?.usedFallback).toBe(true);
       expect(meta.current).not.toHaveProperty('finishReason');
     });
+  });
+});
+
+describe('a cut stream through fromFetch', () => {
+  it('fails with stream_incomplete when parseStreamFrames sees no end marker', async () => {
+    const llm = new VernLLM({
+      client: fromFetch({
+        url: 'https://api.example.com/stream',
+        mapRequest: (params) => ({ model: params.model }),
+        mapResponse: () => ({ content: '' }),
+        requestStream: async () => fakeReadableStream(['data: {"delta":"half"}\n\n']),
+        parseStreamFrames: async function* (chunks) {
+          yield* parseSseStream(chunks);
+          throw new LLMError('The stream was cut off', 'network', { code: 'stream_incomplete' });
+        },
+        mapStreamEvent: mapEvent,
+      }),
+      model: 'custom-model',
+      maxRetries: 0,
+    });
+
+    const { chunks, finalResult } = await llm.call({
+      userContent: 'hi',
+      jsonMode: false,
+      stream: true,
+    });
+
+    await expect(drain(chunks)).rejects.toMatchObject({ code: 'stream_incomplete' });
+    await expect(finalResult).rejects.toMatchObject({ type: 'network', code: 'stream_incomplete' });
   });
 });

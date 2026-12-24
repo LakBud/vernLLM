@@ -1,4 +1,5 @@
 import { throwMissingForcedJsonSchemaTool } from '../internal/forcedJsonSchemaTool.js';
+import { assertStreamFinished } from '../internal/streamEnd.js';
 import {
   claudeFinishReason,
   promptTokens,
@@ -31,6 +32,8 @@ interface StreamState {
   sawJsonTool: boolean;
   /** A refusal stop was seen. */
   refused: boolean;
+  /** Any stop reason was seen, so the answer is complete. */
+  finished: boolean;
 }
 
 function* onBlockStart(
@@ -175,6 +178,7 @@ export async function* toWireStreamChunks(
     startUsage: undefined,
     sawJsonTool: false,
     refused: false,
+    finished: false,
   };
 
   for await (const event of stream) {
@@ -197,6 +201,7 @@ export async function* toWireStreamChunks(
           yield { type: 'refusal' };
         }
         if (event.delta?.stop_reason) {
+          state.finished = true;
           yield { type: 'finish', reason: claudeFinishReason(event.delta.stop_reason)! };
         }
         yield usageChunk(state, event);
@@ -206,6 +211,8 @@ export async function* toWireStreamChunks(
         yield { type: 'ping' };
     }
   }
+
+  assertStreamFinished(state.finished);
 
   // A refusal never calls the tool; core fails it as model_refused.
   if (toolName && !state.sawJsonTool && !state.refused) {

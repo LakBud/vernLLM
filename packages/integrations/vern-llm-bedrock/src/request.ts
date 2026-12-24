@@ -8,6 +8,7 @@ import {
 } from './capabilities.js';
 import { planStructuredOutput } from './structuredOutput.js';
 import { resolveClaudeThinking } from './thinking.js';
+import { withSafeToolCallIds } from './toolCallIds.js';
 
 import type { DocumentType, ResolvedOptions, WireMessage } from './types.js';
 import type {
@@ -15,6 +16,7 @@ import type {
   ConverseRequest,
   ImageFormat,
   Message,
+  SystemContentBlock,
   ToolChoice,
   ToolConfiguration,
 } from '@aws-sdk/client-bedrock-runtime';
@@ -241,8 +243,14 @@ export function buildBedrockRequest(
   params: WireCallRequest,
   options: ResolvedOptions,
 ): { request: ConverseRequest; toolName: string | undefined } {
-  const systemMessage = params.messages.find((m) => m.role === 'system');
-  const conversationMessages = params.messages.filter(
+  // Every system message in order, since a middleware may add its own. A block array is kept
+  // as is, so cache points survive.
+  const system = params.messages.flatMap((m) => {
+    if (m.role !== 'system' || !m.content) return [];
+    const content: unknown = m.content;
+    return Array.isArray(content) ? (content as SystemContentBlock[]) : [{ text: m.content }];
+  });
+  const conversationMessages = withSafeToolCallIds(params.messages).filter(
     (m): m is Extract<WireMessage, { role: 'user' | 'assistant' | 'tool' }> =>
       m.role === 'user' || m.role === 'assistant' || m.role === 'tool',
   );
@@ -322,7 +330,7 @@ export function buildBedrockRequest(
   const request: ConverseRequest = {
     modelId: params.model,
     messages: mergeConsecutiveSameRole(conversationMessages.map((m) => toBedrockMessage(m))),
-    system: systemMessage?.content ? [{ text: systemMessage.content }] : undefined,
+    system: system.length ? system : undefined,
     inferenceConfig: {
       ...(temperature !== undefined ? { temperature } : {}),
       maxTokens: params.max_tokens,

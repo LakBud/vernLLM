@@ -1,9 +1,9 @@
 import { VernLLM, type Logger } from 'vern-llm';
-import { describe, expect, vi } from 'vitest';
+import { describe, expect, onTestFinished, vi } from 'vitest';
 
 import { redisCircuitBreaker } from '../../../src/circuitBreaker.js';
 import { fromIoredis } from '../../../src/clients/ioredis.js';
-import { callContext, sleep, trip } from '../../breakerHelpers.js';
+import { callContext, claimTrial, sleep, trip } from '../../breakerHelpers.js';
 import { it } from '../../fixtures.js';
 import { spyOnScripts, uniquePrefix, waitUntil } from '../../helpers.js';
 
@@ -144,6 +144,25 @@ describe.concurrent('redisCircuitBreaker prepare and readState, real Redis', () 
     await waitUntil(async () => (await b.readState?.('m')) === 'closed');
   });
 
+  it('getState and readState report half-open once the cooldown has passed, before any call asks', async ({
+    makeBreaker,
+    newConnection,
+  }) => {
+    const prefix = uniquePrefix('cb');
+    const a = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 300 });
+    const b = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 300 }, newConnection());
+
+    await trip(a);
+    expect(await b.readState?.('m')).toBe('open');
+
+    await waitUntil(() => a.getState?.('m') === 'half-open' && b.getState?.('m') === 'half-open');
+    expect(await b.readState?.('m')).toBe('half-open');
+
+    // Reporting it claims nothing: the trial is still there for the next call.
+    a.recordSuccess('m', await claimTrial(a));
+    await waitUntil(() => a.getState?.('m') === 'closed');
+  });
+
   describe('through VernLLM', () => {
     it('a fresh process rejects on its first call when another process tripped the circuit', async ({
       makeBreaker,
@@ -263,5 +282,76 @@ describe('redisCircuitBreaker prepare with a slow Redis', () => {
     for (let i = 0; i < 20; i++) await llm.call({ userContent: `later ${i}` });
 
     expect(Date.now() - started).toBeLessThan(400);
+  });
+});
+
+// Not concurrent: each test moves Date.now, which every test in the file reads.
+describe('redisCircuitBreaker seeded at startup, with a clock that disagrees with Redis', () => {
+  const HOUR = 3_600_000;
+
+  function skewClock(ms: number) {
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + ms);
+    onTestFinished(() => clock.mockRestore());
+  }
+
+  it.for([
+    ['behind', -HOUR],
+    ['ahead', HOUR],
+  ] as const)(
+    'a clock an hour %s still follows the cooldown in Redis',
+    async ([, skew], { makeBreaker, newConnection }) => {
+      const prefix = uniquePrefix('cb');
+      const a = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 1000 });
+      await trip(a);
+
+      skewClock(skew);
+      // Its own cooldown is much longer: the one that opened the circuit counts.
+      const seeded = makeBreaker(
+        { keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 },
+        newConnection(),
+      );
+      await waitUntil(() => seeded.getState?.('m') === 'open');
+      const live = makeBreaker(
+        { keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 },
+        newConnection(),
+      );
+      expect(await live.readState?.('m')).toBe('open');
+
+      await waitUntil(
+        () => seeded.getState?.('m') === 'half-open' && live.getState?.('m') === 'half-open',
+      );
+      expect(await live.readState?.('m')).toBe('half-open');
+    },
+  );
+
+  it('falls back to its own cooldown for a circuit stored without one', async ({
+    redis,
+    makeBreaker,
+  }) => {
+    const prefix = uniquePrefix('cb');
+    const [seconds] = await redis.time();
+    await redis.hset(`${prefix}:m`, 'state', 'open', 'openedAt', Number(seconds) * 1000 - 5000);
+    const breaker = makeBreaker({
+      keyPrefix: prefix,
+      isolateByModel: true,
+      cooldownMs: 600_000,
+    });
+
+    expect(await breaker.readState?.('m')).toBe('open');
+  });
+
+  it('forgets a cooldown it had cached once Redis stores the circuit without one', async ({
+    redis,
+    makeBreaker,
+  }) => {
+    const prefix = uniquePrefix('cb');
+    const opener = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 });
+    const reader = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 1 });
+    await trip(opener);
+    expect(await reader.readState?.('m')).toBe('open');
+
+    await redis.hdel(prefix, 'cooldown');
+    await waitUntil(async () => (await reader.readState?.('m')) === 'half-open');
   });
 });

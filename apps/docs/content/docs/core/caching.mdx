@@ -97,6 +97,27 @@ still receive the same resolved value or error from the shared operation.
   `null`." `{ hit: false, value: null }` means "nothing is cached for this key."
 </Callout>
 
+## Slow or failing caches
+
+A `get` that errors is treated as a miss, and a failed write is logged. A `resolveKey` that rejects
+fails the call.
+
+A cache that is slow to read, in `resolveKey` or `get`, is waited on until the caller's `signal` or
+`deadlineMs` ends that caller's wait. Without either, a read that never settles never returns, so
+set one when the cache is across a network.
+
+Writes are not waited for: the answer returns at once, and a write that fails later is logged. While
+a write is pending, the same instance serves a copy of that answer as a hit, for up to 5 seconds or
+the `ttl` if shorter. A value that can't be copied, such as a class instance, is not served this way.
+A newer write for a key waits for the one before it, and `deleteCache` waits for them before
+deleting, each for at most 5 seconds after it starts. If a write slower than that lands after its key
+was deleted or written again, the key is deleted once more, where the adapter has `delete`. Until that
+old answer is removed, replaced or expired, the same instance treats a cached value for the key as a
+miss, so it never serves it. If the old write never settles, that lasts for the life of the instance.
+Other processes can still read the old answer until then, and a delete from another process can't stop
+a write still pending here. Where the process is frozen or exits right after the answer,
+such as some serverless runtimes, a pending write can be lost.
+
 ## Non-exact matching with `resolveKey`
 
 By default, `cacheKey` is matched exactly, `get`/`set` receive whatever string you pass in, and

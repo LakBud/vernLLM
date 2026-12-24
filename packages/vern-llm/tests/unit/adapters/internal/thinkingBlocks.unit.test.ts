@@ -5,6 +5,7 @@ import {
   fromOpenAICompatible,
   type AnthropicClient,
 } from '../../../../src/adapters/index.js';
+import { anthropicStop } from '../../../helpers.js';
 
 import type { LLMClient, WireStreamChunk } from '../../../../src/types/index.js';
 
@@ -174,6 +175,7 @@ describe('fromAnthropic, thinking blocks', () => {
         { type: 'content_block_delta', index: 4, delta: { type: 'citations_delta' } },
         { type: 'content_block_stop', index: 4 },
         { type: 'message_stop' },
+        anthropicStop,
       ]),
     );
     const client = { messages: { create } } as unknown as AnthropicClient;

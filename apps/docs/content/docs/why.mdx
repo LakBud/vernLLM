@@ -175,9 +175,10 @@ queue](https://docs.litellm.ai/docs/routing): a request over it gets a 429 at on
 
 [`cachedCall`](/docs/core/caching) is built to stay out of the failure path. When many callers miss
 the same key at once, one provider call serves all of them, streaming and plain calls alike, so a
-cold cache can't stampede a struggling provider. A cache that errors is treated as a miss on read and
-logged on write, so a Redis outage slows calls down instead of failing them. One caller aborting
-never cancels the shared call for the others, and a hit never touches the provider or its breaker.
+cold cache can't stampede a struggling provider. A `get` that errors is treated as a miss, a failed
+write is logged, and writes are never waited for. A read that hangs ends at the caller's `signal` or
+`deadlineMs`. Without either it can wait forever, so set one of them. One caller aborting never
+cancels the shared call for the others, and a hit never touches the provider or its breaker.
 
 The cache also refuses to serve wrong answers: the in memory adapter copies values on write and read, a cached `null`
 is a real hit, failed calls are never cached, and a missing or NaN `ttl` stores nothing instead of

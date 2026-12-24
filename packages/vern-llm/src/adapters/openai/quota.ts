@@ -1,7 +1,7 @@
 import { LLMError } from '../../types/index.js';
 
 /** OpenAI's 429 codes for a billing limit rather than a rate limit. Retrying can't clear them. */
-const BILLING_CODES: ReadonlySet<unknown> = new Set([
+export const BILLING_CODES: ReadonlySet<unknown> = new Set([
   'insufficient_quota',
   'credit_balance_exhausted',
   'organization_spend_limit_exceeded',

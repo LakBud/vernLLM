@@ -16,7 +16,7 @@ export interface Observation {
   failures: number;
   openedAt: number;
   version: number;
-  timing?: { serverNow: number; cooldownMs: number; slots: number; grantAt: number };
+  timing?: { serverNow: number; cooldownMs?: number; slots?: number; grantAt?: number };
   breakdown?: Record<string, number>;
   /** The half-open epoch, if carried. */
   epoch?: string;
