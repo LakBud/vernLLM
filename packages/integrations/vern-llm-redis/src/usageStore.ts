@@ -105,7 +105,6 @@ export function redisUsageStore(
       checkAmount('reserve', amount);
       const id = globalThis.crypto.randomUUID();
       const args: (string | number)[] = [
-        prefix,
         Math.max(1, Math.ceil(ttlMs)),
         GRACE_MS,
         amount.nanoUsd,
@@ -142,7 +141,6 @@ export function redisUsageStore(
             2,
             expKey,
             reservationKey(id),
-            prefix,
             id,
             '1',
             actual.nanoUsd,
@@ -155,7 +153,7 @@ export function redisUsageStore(
     async release(id) {
       await run(
         'release',
-        () => redis.eval(SETTLE_SCRIPT, 2, expKey, reservationKey(id), prefix, id, '0', 0, 0),
+        () => redis.eval(SETTLE_SCRIPT, 2, expKey, reservationKey(id), id, '0', 0, 0),
         ignore,
       );
     },
@@ -163,7 +161,7 @@ export function redisUsageStore(
     async read(scope) {
       const [su, st, ru, rt] = await run(
         'read',
-        () => redis.eval(READ_SCRIPT, 2, expKey, scopeKey(scope), prefix),
+        () => redis.eval(READ_SCRIPT, 2, expKey, scopeKey(scope)),
         parseFour,
       );
       return { spent: { nanoUsd: su, tokens: st }, reserved: { nanoUsd: ru, tokens: rt } };

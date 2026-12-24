@@ -34,19 +34,7 @@ describe('redisUsageStore', () => {
       '{app}:s:k',
       '{app}:s:j',
     ]);
-    expect(rest.slice(4)).toEqual([
-      '{app}:',
-      2501,
-      86_400_000,
-      5,
-      6,
-      'u',
-      100,
-      1_000_000,
-      't',
-      9,
-      1_000_000,
-    ]);
+    expect(rest.slice(4)).toEqual([2501, 86_400_000, 5, 6, 'u', 100, 1_000_000, 't', 9, 1_000_000]);
   });
 
   it('maps a refusal back to the scope that had no room', async () => {

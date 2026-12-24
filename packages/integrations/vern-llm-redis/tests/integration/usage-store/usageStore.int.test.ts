@@ -43,6 +43,52 @@ describe.concurrent('redisUsageStore, real Redis', () => {
     });
   });
 
+  it('holds once when the client sends the same reserve again, as ioredis does on a reconnect', async ({
+    redis,
+  }) => {
+    const resending: RedisClient = {
+      get: (key) => redis.get(key),
+      set: (key, value, mode, ms) => redis.set(key, value, mode, ms),
+      del: (...keys) => redis.del(...keys),
+      eval: async (script, keys, ...args) => {
+        await redis.eval(script, keys, ...args);
+        return redis.eval(script, keys, ...args);
+      },
+    };
+    const store = redisUsageStore(resending, { keyPrefix: uniquePrefix('us') });
+    const s = scope('a');
+
+    // 600 of 1,000, so a second hold would not even fit.
+    const held = await store.reserve([s], amount(600), 60_000);
+    expect(held).toMatchObject({ ok: true, used: [600] });
+
+    if (held.ok) await store.commit(held.id, amount(100));
+    await expect(store.read(s)).resolves.toEqual({ spent: amount(100), reserved: amount(0) });
+  });
+
+  it('frees the hold of a dead process when the client adds its own key prefix', async ({
+    redis,
+  }) => {
+    const prefixed = redis.duplicate({ keyPrefix: `${uniquePrefix('ns')}:` });
+
+    try {
+      const store = redisUsageStore(prefixed);
+      const s = scope('a');
+
+      await store.reserve([s], amount(1_000), 50);
+      await waitUntil(async () => (await store.read(s)).reserved.nanoUsd === 0);
+
+      const next = await store.reserve([s], amount(1_000), 60_000);
+      expect(next.ok).toBe(true);
+      if (next.ok) await store.commit(next.id, amount(400));
+      await expect(store.read(s)).resolves.toEqual({ spent: amount(400), reserved: amount(0) });
+      // A settled hold leaves nothing on the expiry list to sweep.
+      await expect(prefixed.zcard('{vernllm:usage}:exp')).resolves.toBe(0);
+    } finally {
+      prefixed.disconnect();
+    }
+  });
+
   it('reports what each scope holds after the reservation, in its own unit', async ({ redis }) => {
     const store = redisUsageStore(redis, { keyPrefix: uniquePrefix('us') });
     const dollars = scope('d');
@@ -529,7 +575,7 @@ describe.concurrent('redisUsageStore, real Redis', () => {
       set: (key, value, mode, ms) => redis.set(key, value, mode, ms),
       del: (...keys) => redis.del(...keys),
       eval: (script, keys, ...args) =>
-        script === SETTLE_SCRIPT && args[keys + 2] === '1'
+        script === SETTLE_SCRIPT && args[keys + 1] === '1'
           ? redis.eval(script, keys, ...args.slice(0, -1), '1.5')
           : redis.eval(script, keys, ...args),
     };
