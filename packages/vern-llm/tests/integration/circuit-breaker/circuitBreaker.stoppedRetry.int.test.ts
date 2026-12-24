@@ -7,9 +7,10 @@ import {
   createMockStreamingClient,
   FakeApiError,
   jsonResponse,
+  textResponse,
 } from '../../helpers.js';
 
-import type { VernLLMOptions } from '../../../src/index.js';
+import type { VernLLMMiddleware, VernLLMOptions } from '../../../src/index.js';
 
 const refused = () => Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
 const noRetries = { windowMs: 60_000, minCalls: 1, retryRatio: 0 };
@@ -123,6 +124,112 @@ describe('breaker outcome of a call whose retry VernLLM stopped', () => {
     expect(llm.getFailureBreakdown()).toEqual({ connection_failed: 1, server_error: 1 });
   });
 
+  it('counts the 503 when the client itself aborts the retry', async () => {
+    const { llm } = build([new FakeApiError('down', 503), new LLMError('stopped', 'aborted')]);
+
+    await expect(llm.call(call)).rejects.toMatchObject({ type: 'aborted' });
+    expect(llm.getFailureBreakdown()).toEqual({ server_error: 1 });
+  });
+
+  describe('a provider answer hidden by an abort', () => {
+    /** Aborts the call from a dispatch hook once attempt `last` has its answer. */
+    const abortAfter = (last: number) => {
+      const controller = new AbortController();
+      let sent = 0;
+      const middleware: VernLLMMiddleware[] = [
+        {
+          name: 'abort-after',
+          dispatch: async (_request, next) => {
+            sent += 1;
+            try {
+              await next();
+            } finally {
+              if (sent === last) controller.abort();
+            }
+          },
+        },
+      ];
+      return { signal: controller.signal, middleware };
+    };
+    const down = () => new FakeApiError('down', 503);
+
+    it.each([
+      ['a 400', new FakeApiError('bad request', 400), {}],
+      ['a malformed 200', textResponse('{bad'), {}],
+      ['a 500', new FakeApiError('broken', 500), { server_error: 1 }],
+      ['a refused connection', refused(), { connection_failed: 1 }],
+    ])('judges %s over the 503 before it', async (_name, answer, breakdown) => {
+      const { signal, middleware } = abortAfter(2);
+      const { llm, create } = build([down(), answer], { middleware });
+
+      await expect(llm.call({ ...call, jsonMode: true, signal })).rejects.toMatchObject({
+        type: 'aborted',
+      });
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(llm.getFailureBreakdown()).toEqual(breakdown);
+      expect(llm.getCircuitState()).toBe(Object.keys(breakdown).length > 0 ? 'open' : 'closed');
+    });
+
+    it.each([
+      ['a 400', new FakeApiError('bad request', 400), {}],
+      ['an empty stream', [], { unknown: 1 }],
+    ])('judges %s for a stream too', async (_name, answer, breakdown) => {
+      const { signal, middleware } = abortAfter(2);
+      const { client } = createMockStreamingClient([down(), answer]);
+      const { llm } = build([], { client, middleware });
+
+      await expect(llm.call({ ...call, stream: true, signal })).rejects.toMatchObject({
+        type: 'aborted',
+      });
+      expect(llm.getFailureBreakdown()).toEqual(breakdown);
+    });
+
+    it('releases a half open trial the latest answer does not count against', async () => {
+      const { signal, middleware } = abortAfter(2);
+      const { llm } = build([down(), new FakeApiError('bad request', 400), jsonResponse('ok')], {
+        middleware,
+        circuitBreaker: { threshold: 1, cooldownMs: 20 },
+      });
+      llm.openCircuit();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      await expect(llm.call({ ...call, signal })).rejects.toMatchObject({ type: 'aborted' });
+      await expect(llm.call(call)).resolves.toBeDefined();
+    });
+
+    it('judges a status that arrives after the abort', async () => {
+      const controller = new AbortController();
+      const { llm } = build([
+        down(),
+        () => {
+          controller.abort();
+          throw new FakeApiError('bad request', 400);
+        },
+      ]);
+
+      await expect(llm.call({ ...call, signal: controller.signal })).rejects.toMatchObject({
+        type: 'aborted',
+      });
+      expect(llm.getCircuitState()).toBe('closed');
+    });
+
+    it('keeps the 503 when the abort ends the retry before any answer', async () => {
+      const controller = new AbortController();
+      const { llm } = build([
+        down(),
+        () => {
+          controller.abort();
+          throw new DOMException('This operation was aborted', 'AbortError');
+        },
+      ]);
+
+      await expect(llm.call({ ...call, signal: controller.signal })).rejects.toMatchObject({
+        type: 'aborted',
+      });
+      expect(llm.getFailureBreakdown()).toEqual({ server_error: 1 });
+    });
+  });
+
   it('forgets a refused connection once its call has settled', async () => {
     const full = new LLMError('full', 'rate_limited', { code: 'rate_limit_queue_timeout' });
     let acquired = 0;
@@ -165,6 +272,42 @@ describe('breaker outcome of a call whose retry VernLLM stopped', () => {
       const { llm } = build([refused()], fallbackTo([jsonResponse('ok')]));
       await llm.call(call);
       expect(llm.getCircuitStates().map(({ state }) => state)).toEqual(['open', 'closed']);
+    });
+
+    it('ignores the history an adapter error kept from another call', async () => {
+      const denied = new LLMError('denied', 'rate_limited', { code: 'retry_budget_exhausted' });
+      // Lets each target retry once, then denies with the same error every time.
+      const cachedBudget = () => {
+        let checks = 0;
+        return {
+          recordAttempt: () => {},
+          assertAvailable: () => {
+            if (++checks % 2 === 0) throw denied;
+          },
+        };
+      };
+      const breaker = { threshold: 1, cooldownMs: 10_000 };
+      const { llm } = build([refused(), refused(), new FakeApiError('down', 503), refused()], {
+        maxRetries: 2,
+        circuitBreaker: breaker,
+        retryBudget: cachedBudget(),
+        fallback: {
+          client: createMockClient([refused()]).client,
+          model: 'other-model',
+          maxRetries: 2,
+          baseDelayMs: 1,
+          circuitBreaker: breaker,
+          retryBudget: cachedBudget(),
+        },
+      });
+      const states = () => llm.getCircuitStates().map(({ state }) => state);
+
+      await expect(llm.call(call)).rejects.toMatchObject({ code: 'network_unavailable' });
+      expect(states()).toEqual(['closed', 'closed']);
+
+      // The primary answered this time, so the machine is not offline.
+      await expect(llm.call(call)).rejects.toMatchObject({ code: 'fallback_exhausted' });
+      expect(states()).toEqual(['open', 'open']);
     });
 
     it('counts for nobody when the machine is offline', async () => {

@@ -49,6 +49,11 @@ export interface AttemptArgs<T> {
   onRequest: OnRequest | undefined;
   middlewareState: MiddlewareStateBag | undefined;
   gateway: BreakerGateway;
+  /**
+   * Called with the provider's failure before an abort can replace it, so the breaker can still
+   * judge it. Not called for a request the abort itself ended.
+   */
+  onProviderFailure?: (error: unknown) => void;
   /** Called with the finish reason once this attempt returns a value. A failed attempt never calls it. */
   onFinish?: (reason: FinishReason | undefined) => void;
 }

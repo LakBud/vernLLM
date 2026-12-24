@@ -29,6 +29,8 @@ export interface FinalizeResponseDeps {
   isFallback: boolean;
   /** The resolved model this attempt actually targeted. */
   model: string;
+  /** See `AttemptArgs.onProviderFailure`. Absent for a stream, whose retries are over by now. */
+  onProviderFailure?: (error: unknown) => void;
 }
 
 /**
@@ -97,7 +99,10 @@ export function finalizeResponse<T>(
   } catch (error) {
     // Normalized first so `onUsageFailure` gets an `LLMError`, including for aborts. A soft failure
     // is already one and is reported once, here.
-    const normalized = asTruncationError(normalizeError(error, params.signal), truncated);
+    const failure = asTruncationError(normalizeError(error), truncated);
+    // The response is already in, so an abort since then doesn't change what the provider gave.
+    deps.onProviderFailure?.(failure);
+    const normalized = normalizeError(failure, params.signal);
 
     if (usage && normalized.type !== 'aborted') {
       usageReporter.reportFailure(

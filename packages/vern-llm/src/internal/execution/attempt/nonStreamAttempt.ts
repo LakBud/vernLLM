@@ -34,7 +34,7 @@ export async function executeCall<T>(
   try {
     let response!: Awaited<ReturnType<LLMClient['chat']['completions']['create']>>;
 
-    await dispatchToProvider(env, dispatch, params.signal, async () => {
+    await dispatchToProvider(env, dispatch, params.signal, args.onProviderFailure, async () => {
       response = await withTimeout(
         (attemptSignal) => env.client.chat.completions.create(request, { signal: attemptSignal }),
         env.timeoutMs,
@@ -72,7 +72,10 @@ export async function executeCall<T>(
         requestId,
         attempt,
         state,
-        finalizeDependencies(env, gateway, model),
+        {
+          ...finalizeDependencies(env, gateway, model),
+          onProviderFailure: args.onProviderFailure,
+        },
         truncated,
         thinking,
         refusal,

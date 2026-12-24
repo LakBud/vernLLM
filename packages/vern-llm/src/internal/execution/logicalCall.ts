@@ -150,12 +150,15 @@ export async function runFallbackChain<R>(
       } catch (error) {
         const normalizedError = normalizeError(error, params.signal);
 
-        if (executor.takeDeferredFailure(middlewareState, params.signal)) {
+        const deferredFailure = executor.takeDeferredFailure(middlewareState, params.signal);
+
+        if (deferredFailure) {
           deferred.push({
             executor,
             model: targetModel,
             attempt: attemptCount,
-            neverConnected: neverConnected(normalizedError),
+            // An abort leaves open whether the provider could be reached.
+            neverConnected: deferredFailure.neverConnected && normalizedError.type !== 'aborted',
           });
         } else {
           // Whatever ended this target, a half-open trial it claimed and never
@@ -242,17 +245,6 @@ export async function runFallbackChain<R>(
       else executor.recordBreakerFailure(model, context, 'connection_failed');
     }
   }
-}
-
-/**
- * Whether a target with a deferred connection failure failed to connect on every attempt, so no
- * provider ever answered it. An abort leaves that open.
- */
-function neverConnected(error: LLMError): boolean {
-  return (
-    error.type !== 'aborted' &&
-    (error.attempts ?? []).every((attempt) => attempt.error.code === 'connection_failed')
-  );
 }
 
 /**

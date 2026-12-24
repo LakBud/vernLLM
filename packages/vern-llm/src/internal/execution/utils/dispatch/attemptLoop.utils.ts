@@ -27,6 +27,7 @@ export interface RunAttemptLoopParams<T> {
     onRequest: (snapshot: LLMRequestSnapshot | undefined) => void,
     state: MiddlewareStateBag,
     gateway: BreakerGateway,
+    onProviderFailure: (error: unknown) => void,
   ) => Promise<T>;
   requestId: string;
   model: string;
@@ -128,14 +129,18 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
   // retry, so the terminal error below can report *that*, not whichever
   // failure happened to be current when the budget ran out.
   let budgetExhaustedError: LLMError | undefined;
-  // The last retried failure the provider gave, for when its retry never gets an answer.
+  // The last failure the provider gave, for when the error that ends the loop isn't one.
   let providerFailure: LLMError | undefined;
 
   try {
     return await retryWithBackoff({
       fn: (attempt, onRequest) => {
         if (budget) recordBudgetAttempt(budget, attempt > 0, logger);
-        return fn(attempt, onRequest, resolvedState, gateway);
+        return fn(attempt, onRequest, resolvedState, gateway, (error) => {
+          // Without the signal, or an abort would replace the failure.
+          const failure = normalize(error);
+          if (!endedWithoutProvider(failure)) providerFailure = failure;
+        });
       },
       maxRetries,
       signal,
@@ -159,12 +164,8 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
         }
         return true;
       },
-      recoverDelayForAttempt: (attempt, error) => {
-        // Without the signal, or an abort since then would replace the failure.
-        const failure = normalize(error);
-        if (!endedWithoutProvider(failure)) providerFailure = failure;
-
-        return recoverDelay({
+      recoverDelayForAttempt: (attempt, error) =>
+        recoverDelay({
           requestId,
           model,
           attempt,
@@ -184,8 +185,7 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
           extractStatus,
           normalizeError: normalize,
           emitEvent,
-        });
-      },
+        }),
       normalizeError: normalize,
     });
   } catch (error) {
@@ -203,7 +203,11 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
 
     if (defersBreakerFailure(judged, countsTowardBreaker)) {
       // Left to the fallback chain, so a half-open trial stays held until it decides.
-      claims.defer(resolvedState, signal);
+      // Judged from this call's own attempts, since an adapter may reuse an error that still
+      // carries another call's.
+      claims.defer(resolvedState, signal, {
+        neverConnected: attempts.every(({ error }) => error.code === 'connection_failed'),
+      });
     } else if (countsTowardBreaker(judged)) {
       // `attempts` only holds prior attempts that were retried past (see
       // above), so the attempt that actually exhausted the retries/broke
