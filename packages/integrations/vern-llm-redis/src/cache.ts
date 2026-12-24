@@ -1,6 +1,6 @@
 import { ConsoleLogger, type CacheAdapter } from 'vern-llm';
 
-import { toExactJson } from './internal/cache/jsonLoss.utils.js';
+import { JsonLoss, toExactJson } from './internal/cache/jsonLoss.utils.js';
 import { resolveKeyPrefix } from './internal/shared/errors/validate.utils.js';
 import { ttlToPx } from './internal/ttl.utils.js';
 
@@ -10,7 +10,10 @@ import type { RedisClient } from './types.js';
 export interface RedisCacheOptions {
   /** Prefix for every key. Default "vernllm:cache". */
   keyPrefix?: string;
-  /** Where a value left uncached is reported. Defaults to the console. `'silent'` discards it. */
+  /**
+   * Where a value left uncached is reported, naming its key and field. Without one the console says
+   * only why, since keys and field names may identify someone. `'silent'` discards it.
+   */
   logger?: AdapterLoggerOption;
 }
 
@@ -28,11 +31,15 @@ export function redisCache<T = unknown>(
     options.logger === 'silent' ? undefined : (options.logger ?? new ConsoleLogger(false));
   let warned = false;
 
-  function warnOnce(key: string, loss: string): void {
+  function warnOnce(key: string, { path, reason }: JsonLoss): void {
     if (warned) return;
     warned = true;
+
+    const what = options.logger
+      ? `the value for key "${key}" was not cached, since JSON cannot restore it: value${path} ${reason}.`
+      : `a value was not cached, since JSON cannot restore it: part of it ${reason}. Set \`logger\` to see its key and field.`;
     logger?.warn(
-      `[VernLLM] redisCache: the value for key "${key}" was not cached, since JSON cannot restore it: value${loss}. ` +
+      `[VernLLM] redisCache: ${what} ` +
         'Cache plain JSON data, or use InMemoryCacheAdapter. Later skipped values are not logged.',
     );
   }
@@ -57,16 +64,17 @@ export function redisCache<T = unknown>(
     async set(key, value, ttl) {
       // A spent TTL expires on arrival, as in InMemoryCacheAdapter.
       const px = ttlToPx(ttl);
-      const stored = px === undefined ? undefined : toExactJson(value);
-      if (stored?.loss) warnOnce(key, stored.loss);
+      const json = px === undefined ? undefined : toExactJson(value);
 
-      // The caller asked to replace this key, so an older value must not survive.
-      if (stored?.json === undefined) {
-        await redis.del(fullKey(key));
+      if (typeof json === 'string') {
+        await redis.set(fullKey(key), json, 'PX', px!);
         return;
       }
 
-      await redis.set(fullKey(key), stored.json, 'PX', px!);
+      // The caller asked to replace this key, so an older value must not survive. Before the
+      // warning, so a logger that throws can't prevent it.
+      await redis.del(fullKey(key));
+      if (json) warnOnce(key, json);
     },
 
     async delete(key) {

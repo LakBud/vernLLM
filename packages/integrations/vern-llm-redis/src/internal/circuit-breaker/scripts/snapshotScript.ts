@@ -31,7 +31,7 @@ export interface SnapshotEntry {
   openedAt: number;
   /** The transition version, 0 if none yet. */
   version: number;
-  /** Redis's clock and the cooldown in force, absent from a reply without them. */
+  /** Redis's clock and the cooldown in force, 0 for a hash without one. Absent from a reply without them. */
   timing?: { serverNow: number; cooldownMs?: number };
 }
 
@@ -47,7 +47,7 @@ export function parseSnapshotResult(raw: unknown): SnapshotEntry | null {
   return {
     timing:
       serverNow > 0
-        ? { serverNow, cooldownMs: cooldownMs > 0 ? cooldownMs : undefined }
+        ? { serverNow, cooldownMs: Number.isFinite(cooldownMs) ? cooldownMs : undefined }
         : undefined,
     key: key!,
     state: state as CircuitState,

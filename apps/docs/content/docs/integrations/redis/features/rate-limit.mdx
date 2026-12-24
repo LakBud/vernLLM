@@ -133,9 +133,9 @@ curve itself works, that math is identical to the in-process limiter.
 | -------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
 | `rate_limited` | `rate_limit_capacity_exceeded` | The estimated tokens exceed a fixed `tokensPerMinute`, which AIMD never grows. Thrown at once instead of waiting. |
 | `rate_limited` | `rate_limit_queue_full`        | `maxQueueSize` calls, from any process, were already waiting.                                                     |
-| `rate_limited` | `rate_limit_queue_timeout`     | The call waited `maxQueueMs` without capacity becoming available.                                                 |
+| `rate_limited` | `rate_limit_queue_timeout`     | The call waited `maxQueueMs` without capacity becoming available. A Redis that stopped answering is `network`.    |
 | `aborted`      | none                           | The `AbortSignal` passed to `acquire` fired while it was waiting.                                                 |
-| `network`      | `connection_failed`            | Redis failed. The original error is the `cause`. `readState` throws the same.                                     |
+| `network`      | `connection_failed`            | Redis failed or stopped answering. The original error is the `cause`. `readState` throws the same.                |
 
 Construction time mistakes throw `LLMError('invalid_params')` from `redisRateLimit(...)` itself,
 before any Redis call. The limits follow the same rules, with the same messages, as core's
@@ -151,10 +151,15 @@ provider request was made. There is no fail open path for rate limiting.
 A Redis that stops answering does not hold a call. The signal, including the one behind
 `deadlineMs`, ends the wait at once. `maxQueueMs` ends it too, but a reply that is only slow is not a
 stall: each command still gets 1 second to answer, counted from when `maxQueueMs` runs out or from
-when the command was sent, whichever is later. Anything Redis grants to a call that already gave up
-is handed back. With `maxQueueMs: 0` and no signal, the call waits for as long as your Redis client
-does.
+when the command was sent, whichever is later. That fails with `network` and `connection_failed`, not
+a queue timeout, since Redis never said there was no capacity, so `vern-llm` may retry it. With
+`maxQueueMs: 0` and no signal, the call waits for as long as your Redis client does.
+
+Anything Redis grants to a call that already gave up or failed is handed back, even when the reply was
+lost. A bucket remembers each take for about a minute, so handing one back works once, and never adds
+capacity to a bucket that has expired or refilled since. If Redis can't be reached, the limiter keeps
+trying in the background for that minute. After that the capacity returns by itself: per minute buckets
+refill, and a concurrency slot lapses after `concurrencyLeaseMs`.
 
 Work after a call has succeeded is different: a failed release, token refund, lease renewal or AIMD
-resize is logged and swallowed, so an outage cannot crash the process for a call that finished. If
-Redis fails between two bucket takes, the buckets already taken are given back first.
+resize is logged and swallowed, so an outage cannot crash the process for a call that finished.

@@ -146,17 +146,16 @@ describe.concurrent('redisCircuitBreaker prepare and readState, real Redis', () 
 
   it('getState and readState report half-open once the cooldown has passed, before any call asks', async ({
     makeBreaker,
+    newConnection,
   }) => {
     const prefix = uniquePrefix('cb');
     const a = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 300 });
-    const b = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 300 });
+    const b = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 300 }, newConnection());
 
     await trip(a);
     expect(await b.readState?.('m')).toBe('open');
 
-    await sleep(350);
-    expect(a.getState?.('m')).toBe('half-open');
-    expect(b.getState?.('m')).toBe('half-open');
+    await waitUntil(() => a.getState?.('m') === 'half-open' && b.getState?.('m') === 'half-open');
     expect(await b.readState?.('m')).toBe('half-open');
 
     // Reporting it claims nothing: the trial is still there for the next call.
@@ -301,21 +300,27 @@ describe('redisCircuitBreaker seeded at startup, with a clock that disagrees wit
     ['ahead', HOUR],
   ] as const)(
     'a clock an hour %s still follows the cooldown in Redis',
-    async ([, skew], { makeBreaker }) => {
+    async ([, skew], { makeBreaker, newConnection }) => {
       const prefix = uniquePrefix('cb');
       const a = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 1000 });
       await trip(a);
 
       skewClock(skew);
       // Its own cooldown is much longer: the one that opened the circuit counts.
-      const seeded = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 });
+      const seeded = makeBreaker(
+        { keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 },
+        newConnection(),
+      );
       await waitUntil(() => seeded.getState?.('m') === 'open');
-      const live = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 });
+      const live = makeBreaker(
+        { keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 },
+        newConnection(),
+      );
       expect(await live.readState?.('m')).toBe('open');
 
-      await sleep(1100);
-      expect(seeded.getState?.('m')).toBe('half-open');
-      expect(live.getState?.('m')).toBe('half-open');
+      await waitUntil(
+        () => seeded.getState?.('m') === 'half-open' && live.getState?.('m') === 'half-open',
+      );
       expect(await live.readState?.('m')).toBe('half-open');
     },
   );
@@ -334,5 +339,19 @@ describe('redisCircuitBreaker seeded at startup, with a clock that disagrees wit
     });
 
     expect(await breaker.readState?.('m')).toBe('open');
+  });
+
+  it('forgets a cooldown it had cached once Redis stores the circuit without one', async ({
+    redis,
+    makeBreaker,
+  }) => {
+    const prefix = uniquePrefix('cb');
+    const opener = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 600_000 });
+    const reader = makeBreaker({ keyPrefix: prefix, threshold: 1, cooldownMs: 1 });
+    await trip(opener);
+    expect(await reader.readState?.('m')).toBe('open');
+
+    await redis.hdel(prefix, 'cooldown');
+    await waitUntil(async () => (await reader.readState?.('m')) === 'half-open');
   });
 });

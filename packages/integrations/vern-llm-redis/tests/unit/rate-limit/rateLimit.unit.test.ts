@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { redisRateLimit } from '../../../src/rateLimit.js';
 import { fakeRedisClient, fakeSubscriber } from '../../helpers.js';
@@ -843,7 +843,7 @@ describe('redisRateLimit, a command that never answers', () => {
 
   it.each([
     ['its signal', 0, { type: 'aborted' }],
-    ['maxQueueMs', 100, { code: 'rate_limit_queue_timeout' }],
+    ['maxQueueMs', 100, { type: 'network', code: 'connection_failed' }],
     ['a signal already aborted', 100, { type: 'aborted' }],
   ])('%s ends the wait and leaves no timer running', async (name, maxQueueMs, error) => {
     vi.useFakeTimers();
@@ -860,5 +860,72 @@ describe('redisRateLimit, a command that never answers', () => {
     await pending;
     expect(vi.getTimerCount()).toBe(0);
     vi.useRealTimers();
+  });
+});
+
+describe('redisRateLimit rollbacks while Redis is down', () => {
+  const down = () => Promise.reject(new Error('down'));
+
+  /** A limiter whose two failed calls have both failed to roll back. */
+  async function failTwice() {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    const redis = fakeRedisClient();
+    redis.eval.mockImplementation(down);
+    const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const limiter = redisRateLimit(redis, { fairQueue: false, requestsPerMinute: 5, logger });
+
+    await expect(limiter.acquire(1)).rejects.toMatchObject({ code: 'connection_failed' });
+    await expect(limiter.acquire(1)).rejects.toMatchObject({ code: 'connection_failed' });
+    await vi.advanceTimersByTimeAsync(0);
+    redis.eval.mockClear();
+    return { redis, logger, limiter };
+  }
+
+  it('retries one at a time, logs once, and rolls back every call once Redis answers', async () => {
+    const { redis, logger } = await failTwice();
+
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(redis.eval).toHaveBeenCalledTimes(3);
+    expect(logger.error).toHaveBeenCalledOnce();
+
+    redis.eval.mockClear();
+    redis.eval.mockResolvedValue(1);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const undone = redis.eval.mock.calls.map((call) => call[4]);
+    expect(new Set(undone).size).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops trying once Redis would have forgotten the takes', async () => {
+    const { redis } = await failTwice();
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    redis.eval.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(redis.eval).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('dispose drops the retries, one in flight and one that fails afterwards included', async () => {
+    const { redis, limiter } = await failTwice();
+    const failures: ((error: Error) => void)[] = [];
+    redis.eval.mockImplementation(() => new Promise((_resolve, reject) => failures.push(reject)));
+    await vi.advanceTimersByTimeAsync(1000);
+    const acquiring = expect(limiter.acquire(1)).rejects.toMatchObject({ type: 'network' });
+
+    limiter.dispose();
+    // The retry and the take fail, then the rollback of that take.
+    for (let i = 0; i < 3; i++) {
+      failures[i]!(new Error('closed'));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    await acquiring;
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(failures).toHaveLength(3);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

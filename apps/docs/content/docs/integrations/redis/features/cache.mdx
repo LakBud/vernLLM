@@ -52,7 +52,8 @@ arrays, strings, booleans, `null` and finite numbers. Anything else anywhere ins
 a `Date`, `Set`, `Map`, `BigInt`, class instance, `toJSON` method, `NaN`, `Infinity`, `-0`, symbol
 key, sparse array or cycle, means the value is not stored and any older entry under the key is
 deleted. The call still returns its answer, and the next one asks the provider again. Each
-`redisCache` logs the first value it skips, naming the key and the field.
+`redisCache` logs the first value it skips. A `logger` you pass is told the key and the field. Without
+one the console only says why, since keys and field names may identify someone.
 
 An object field set to `undefined` is the one exception. Schema output often has them, so the value
 is stored and the hit leaves the field out. Reading it still gives `undefined`, but `'field' in value`

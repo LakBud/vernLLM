@@ -87,7 +87,7 @@ export function createAcquirer(
     }
 
     const startedAt = Date.now();
-    const leaseId = globalThis.crypto.randomUUID();
+    const waiterId = globalThis.crypto.randomUUID();
     const call = {
       lastReason: undefined as Bucket['reason'] | undefined,
       inLine: false,
@@ -97,18 +97,20 @@ export function createAcquirer(
     const deadline = maxQueueMs > 0 ? startedAt + maxQueueMs : undefined;
     const giveUp = createGiveUp(deadline, signal);
     const queueOp = (op: 'peek' | 'check') =>
-      giveUp.within(giveUp.timed(deps.queueOp(op, leaseId)));
+      giveUp.within(giveUp.timed(deps.queueOp(op, waiterId)));
 
     /** Gives up the place in line. Best effort: a lapsed lease clears it anyway if this fails. */
     async function leaveLine(): Promise<void> {
       await deps
-        .queueOp('leave', leaseId)
+        .queueOp('leave', waiterId)
         .catch((error: unknown) => deps.reportRejection('queue leave', error));
     }
 
     /** Joins the shared line, which also counts toward `maxQueueSize`. */
     async function enterLine(): Promise<void> {
-      const entering = giveUp.timed(deps.queueOp('enter', leaseId));
+      // Set before the reply, which may be lost after Redis granted the place.
+      call.inLine = true;
+      const entering = giveUp.timed(deps.queueOp('enter', waiterId));
 
       // A place granted after this call gave up would hold up the line until it lapses. A reply
       // that failed may still have been granted.
@@ -118,11 +120,11 @@ export function createAcquirer(
       void entering.then(leaveIfGivenUp, leaveIfGivenUp);
 
       if ((await giveUp.within(entering)).full) {
+        call.inLine = false;
         throw new LLMError('Rate limit queue is full', 'rate_limited', {
           code: 'rate_limit_queue_full',
         });
       }
-      call.inLine = true;
     }
 
     try {
@@ -157,7 +159,9 @@ export function createAcquirer(
           await queueOp('check');
         }
 
-        const attempt = await giveUp.within(deps.tryTakeAll(estimatedTokens, leaseId, giveUp));
+        // One per attempt, so a late rollback of a failed one can't undo the one that succeeds.
+        const leaseId = globalThis.crypto.randomUUID();
+        const attempt = await deps.tryTakeAll(estimatedTokens, leaseId, giveUp);
         if (attempt.ok) {
           const concurrency = buckets.find((b) => b.reason === 'concurrency');
           const stopHeartbeat = concurrency ? deps.startHeartbeat(concurrency, leaseId) : undefined;

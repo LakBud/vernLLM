@@ -152,12 +152,52 @@ describe('redisCache, a value JSON cannot restore, real Redis', () => {
       logger: 'silent',
     });
 
-    await loud.set('a', new Date(), 60);
+    await loud.set('a', { email: new Date() }, 60);
     await loud.set('b', new Date(), 60);
     await quiet.set('a', new Date(), 60);
 
-    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('for key "a"'));
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('part of it is an instance of Date'),
+    );
+    // Keys and field names may identify someone, and nobody chose to log them.
+    expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/"a"|email/));
     warn.mockRestore();
+    await redis.quit();
+  });
+
+  it('reads each getter once, so what was checked is what is stored', async () => {
+    const redis = connect();
+    const cache = redisCache(fromIoredis(redis), { keyPrefix: uniquePrefix('c') });
+    const reads = { field: 0, item: 0 };
+    const list = Object.defineProperty([0], 0, {
+      enumerable: true,
+      get: () => (reads.item++ === 0 ? 'first' : new Date()),
+    });
+    const value = {
+      get field() {
+        return reads.field++ === 0 ? 'first' : new Date();
+      },
+      list,
+    };
+
+    await cache.set('k', value, 60);
+
+    expect(reads).toEqual({ field: 1, item: 1 });
+    await expect(cache.get('k')).resolves.toEqual({
+      hit: true,
+      value: { field: 'first', list: ['first'] },
+    });
+    await redis.quit();
+  });
+
+  it('stores a field named __proto__ like any other', async () => {
+    const redis = connect();
+    const cache = redisCache(fromIoredis(redis), { keyPrefix: uniquePrefix('c') });
+
+    await cache.set('k', JSON.parse('{"__proto__":{"a":1}}'), 60);
+
+    const { value } = await cache.get('k');
+    expect(JSON.stringify(value)).toBe('{"__proto__":{"a":1}}');
     await redis.quit();
   });
 

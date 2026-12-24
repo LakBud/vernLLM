@@ -11,12 +11,24 @@ local cap = initCap
 if KEYS[2] then cap = tonumber(redis.call('HGET', KEYS[2], 'cap')) or initCap end
 `;
 
-/** Takes `amount` from a per minute bucket. KEYS: bucket, ceiling key if any. ARGV: initialCapacity, amount. */
+/** How long a per minute bucket remembers a take, so it can be undone, in ms. A minute refills it whole. */
+export const TAKE_RECORD_MS = 60_000;
+
+/**
+ * Takes `amount` from a per minute bucket, and records it in the bucket under `takeId`. KEYS: bucket,
+ * ceiling key if any. ARGV: initialCapacity, amount, takeId.
+ */
 export const TAKE_SCRIPT = `${SERVER_NOW}
 local key = KEYS[1]
 local initCap = tonumber(ARGV[1])
 local amount = tonumber(ARGV[2])
+local takeId = ARGV[3]
 ${READ_CAP}
+
+-- A client resends a command whose reply was lost with the connection: it was already charged.
+if redis.call('HEXISTS', key, 't:' .. takeId) == 1 then
+  return { 1, redis.call('HGET', key, 'avail'), tostring(cap), '-1' }
+end
 
 local ratePerMs = cap / 60000
 
@@ -31,22 +43,46 @@ if elapsed > 0 and ratePerMs > 0 then
   last = now
 end
 
+local h = redis.call('HMGET', key, 'seq', 'repaid', 'oldest')
+local seq = tonumber(h[1] or '0')
+local repaid = tonumber(h[2] or '0')
+local oldest = tonumber(h[3] or '1')
+
+-- A full bucket has repaid every take so far, so undoing one of them would add capacity.
+if avail >= cap then repaid = seq end
+
+-- Forgets a few old takes per call, more than the one it adds, so no single call stalls Redis.
+for _ = 1, 10 do
+  if oldest > seq then break end
+  local id = redis.call('HGET', key, 'n:' .. oldest)
+  local record = redis.call('HGET', key, 't:' .. id)
+  if record and oldest > repaid then
+    local takenAt = tonumber(string.match(record, ':(%d+):'))
+    if now - takenAt < ${TAKE_RECORD_MS} then break end
+  end
+  redis.call('HDEL', key, 'n:' .. oldest, 't:' .. id)
+  oldest = oldest + 1
+end
+
 local ok = 0
 local waitMs = -1
 if avail >= amount then
   avail = avail - amount
   ok = 1
+  seq = seq + 1
+  redis.call('HSET', key, 'n:' .. seq, takeId, 't:' .. takeId, seq .. ':' .. now .. ':' .. ARGV[2])
 elseif ratePerMs > 0 then
   waitMs = (amount - avail) / ratePerMs
 end
 
-redis.call('HSET', key, 'avail', avail, 'last', last)
+redis.call('HSET', key,
+  'avail', avail, 'last', last, 'seq', seq, 'repaid', repaid, 'oldest', oldest)
 redis.call('PEXPIRE', key, 120000)
 
 return { ok, tostring(avail), tostring(cap), tostring(waitMs) }
 `;
 
-/** Gives `amount` back, capped at the ceiling. KEYS and ARGV as TAKE_SCRIPT. */
+/** Gives `amount` back, capped at the ceiling. KEYS as TAKE_SCRIPT. ARGV: initialCapacity, amount. */
 export const GIVE_SCRIPT = `
 local key = KEYS[1]
 local initCap = tonumber(ARGV[1])
@@ -63,6 +99,31 @@ redis.call('PEXPIRE', key, 120000)
 return tostring(avail)
 `;
 
+/**
+ * Undoes one take, whether or not its reply ever arrived. Returns 1, or 0 when this bucket has no
+ * record of it: never applied, already undone, or the bucket has expired or refilled since. KEYS as
+ * TAKE_SCRIPT. ARGV: initialCapacity, takeId.
+ */
+export const UNDO_TAKE_SCRIPT = `
+local key = KEYS[1]
+local initCap = tonumber(ARGV[1])
+local field = 't:' .. ARGV[2]
+
+local record = redis.call('HGET', key, field)
+if not record then return 0 end
+redis.call('HDEL', key, field)
+
+local seq, amount = string.match(record, '^(%d+):%d+:(.+)$')
+if tonumber(seq) <= tonumber(redis.call('HGET', key, 'repaid')) then return 0 end
+${READ_CAP}
+
+local avail = tonumber(redis.call('HGET', key, 'avail'))
+redis.call('HSET', key, 'avail', math.min(cap, avail + tonumber(amount)))
+redis.call('PEXPIRE', key, 120000)
+
+return 1
+`;
+
 /** Takes a concurrency lease, a sorted set member that lapses unless renewed. ARGV: capacity, leaseId, leaseMs. */
 export const TAKE_LEASE_SCRIPT = `${SERVER_NOW}
 local key = KEYS[1]
@@ -72,6 +133,11 @@ local leaseMs = tonumber(ARGV[3])
 
 redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
 local used = redis.call('ZCARD', key)
+
+-- Resent after its reply was lost: the slot is already this call's, even with none left.
+if redis.call('ZSCORE', key, leaseId) then
+  return { 1, tostring(cap - used), tostring(cap), '-1' }
+end
 
 if used >= cap then
   return { 0, tostring(cap - used), tostring(cap), '-1' }

@@ -1,53 +1,70 @@
-/** `value` as JSON, or `loss`: what JSON would not restore. */
-export function toExactJson(value: unknown): { json?: string; loss?: string } {
+/** What JSON would not restore. */
+export class JsonLoss {
+  constructor(
+    /** Such as `is an instance of Date`. Never holds caller data. */
+    readonly reason: string,
+    /** Where in the value it is, such as `.items.0`, or '' for the value itself. */
+    readonly path = '',
+  ) {}
+
+  under(key: string | number): JsonLoss {
+    return new JsonLoss(this.reason, `.${key}${this.path}`);
+  }
+}
+
+/** `value` as JSON, or the first part of it JSON would not restore as it is. */
+export function toExactJson(value: unknown): string | JsonLoss {
   try {
-    const loss = findJsonLoss(value);
-    return loss ? { loss } : { json: JSON.stringify(value) };
+    // Written from the copy that was checked: a getter could answer differently a second time.
+    const copy = copyExact(value, []);
+    return copy instanceof JsonLoss ? copy : JSON.stringify(copy);
   } catch (error) {
     // Both walk the value recursively, so a deep enough one overflows the stack.
     if (!(error instanceof RangeError)) throw error;
-    return { loss: ' is too large or nested too deeply' };
+    return new JsonLoss('is too large or nested too deeply');
   }
 }
 
 /**
- * The first part of `value` JSON would not restore as it is, such as `.items.0 is an instance of
- * Date`, or undefined if all of it would. An object field set to undefined is let through: it comes
- * back absent, which reads the same, and schema output often has them.
+ * A plain copy of `value`, reading each part once, or the first loss. An object field set to
+ * undefined is left out: it comes back absent, which reads the same, and schema output often has them.
  */
-function findJsonLoss(value: unknown, open: object[] = []): string | undefined {
-  if (typeof value === 'string' || typeof value === 'boolean' || value === null) return undefined;
+function copyExact(value: unknown, open: object[]): unknown {
+  if (typeof value === 'string' || typeof value === 'boolean' || value === null) return value;
 
   if (typeof value === 'number') {
-    if (Object.is(value, -0)) return ' is -0';
-    return Number.isFinite(value) ? undefined : ` is ${value}`;
+    if (Object.is(value, -0)) return new JsonLoss('is -0');
+    return Number.isFinite(value) ? value : new JsonLoss(`is ${value}`);
   }
 
-  if (value === undefined) return ' is undefined';
-  if (typeof value !== 'object') return ` is a ${typeof value}`;
+  if (value === undefined) return new JsonLoss('is undefined');
+  if (typeof value !== 'object') return new JsonLoss(`is a ${typeof value}`);
   // The objects above this one. A list, searched in full, beats a Set at the depth answers have.
-  if (open.includes(value)) return ' is a cycle';
+  if (open.includes(value)) return new JsonLoss('is a cycle');
 
   const array = Array.isArray(value);
   const prototype = Object.getPrototypeOf(value) as object | null;
   if (prototype !== (array ? Array.prototype : Object.prototype) && (array || prototype !== null)) {
-    return ` is an instance of ${prototype?.constructor?.name ?? 'an unknown class'}`;
+    return new JsonLoss(`is an instance of ${prototype?.constructor?.name ?? 'an unknown class'}`);
   }
 
   open.push(value);
-  const loss = array ? findArrayLoss(value, open) : findObjectLoss(value, open);
+  const copy = array ? copyArray(value, open) : copyObject(value, open);
   open.pop();
 
-  return loss;
+  return copy;
 }
 
 // Both avoid `Reflect.ownKeys`, which is many times slower on a large answer.
 
-function findArrayLoss(value: unknown[], open: object[]): string | undefined {
+function copyArray(value: unknown[], open: object[]): unknown[] | JsonLoss {
+  const copy: unknown[] = [];
+
   // By index, so a hole is read as the undefined it is rather than skipped.
   for (let index = 0; index < value.length; index++) {
-    const loss = findJsonLoss(value[index], open);
-    if (loss) return `.${index}${loss}`;
+    const item = copyExact(value[index], open);
+    if (item instanceof JsonLoss) return item.under(index);
+    copy.push(item);
   }
 
   let keys = 0;
@@ -55,24 +72,27 @@ function findArrayLoss(value: unknown[], open: object[]): string | undefined {
 
   // A hidden `toJSON` would replace the whole array.
   return keys > value.length || 'toJSON' in value || Object.getOwnPropertySymbols(value).length > 0
-    ? ' has properties JSON drops'
-    : undefined;
+    ? new JsonLoss('has properties JSON drops')
+    : copy;
 }
 
-function findObjectLoss(value: object, open: object[]): string | undefined {
+function copyObject(value: object, open: object[]): object | JsonLoss {
   const keys = Object.keys(value);
+  // No prototype, so a field named `__proto__` is copied like any other.
+  const copy = Object.create(null) as Record<string, unknown>;
 
   for (const key of keys) {
-    const item = (value as Record<string, unknown>)[key];
-    if (item === undefined) continue;
+    const field = (value as Record<string, unknown>)[key];
+    if (field === undefined) continue;
 
-    const loss = findJsonLoss(item, open);
-    if (loss) return `.${key}${loss}`;
+    const item = copyExact(field, open);
+    if (item instanceof JsonLoss) return item.under(key);
+    copy[key] = item;
   }
 
   // Symbol keys and hidden properties.
   return Object.getOwnPropertyNames(value).length > keys.length ||
     Object.getOwnPropertySymbols(value).length > 0
-    ? ' has properties JSON drops'
-    : undefined;
+    ? new JsonLoss('has properties JSON drops')
+    : copy;
 }
