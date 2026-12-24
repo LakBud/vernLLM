@@ -19,7 +19,10 @@ import {
 } from './internal/circuit-breaker/scripts/snapshotScript.js';
 import { parseTransitionMessage } from './internal/circuit-breaker/scripts/transitionResult.utils.js';
 import { bucketKey, modelFromKey } from './internal/circuit-breaker/state/bucketKey.utils.js';
-import { createLocalCircuitCache } from './internal/circuit-breaker/state/localCache.utils.js';
+import {
+  createLocalCircuitCache,
+  reportedState,
+} from './internal/circuit-breaker/state/localCache.utils.js';
 import { applyObservation } from './internal/circuit-breaker/state/observe.utils.js';
 import { seedFromScan } from './internal/circuit-breaker/state/seed.utils.js';
 import { toRedisError } from './internal/shared/errors/redisError.utils.js';
@@ -213,7 +216,9 @@ export function redisCircuitBreaker(
 
     getState(model) {
       const localBreaker = fallbackFor(model);
-      return localBreaker ? localBreaker.getState(model) : local.get(keyFor(model)).state;
+      return localBreaker
+        ? localBreaker.getState(model)
+        : reportedState(local.get(keyFor(model)), config.cooldownMs);
     },
 
     getFailureBreakdown(model) {
@@ -332,7 +337,7 @@ export function redisCircuitBreaker(
       // Unversioned (expired or never versioned): the live read wins.
       const observed = entry ?? { state: 'closed' as const, failures: 0, openedAt: 0, version: 0 };
       notify(applyObservation(local, key, observed, observed.version === 0), model, undefined);
-      return observed.state;
+      return reportedState(local.get(key), config.cooldownMs);
     },
 
     onStateChange: options.onStateChange ?? (() => {}),

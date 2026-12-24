@@ -181,7 +181,7 @@ describe('redisCircuitBreaker prepare', () => {
       clock(0);
       const redis = fakeRedisClient();
       redis.scan.mockResolvedValueOnce(['0', ['cb']]);
-      redis.eval.mockResolvedValueOnce(['cb', 'open', '5', '123']);
+      redis.eval.mockResolvedValueOnce(['cb', 'open', '5', String(Date.now())]);
       const breaker = redisCircuitBreaker(redis, { keyPrefix: 'cb', pollIntervalMs: 0 });
       await waitFor(() => expect(breaker.getState?.()).toBe('open'));
 
@@ -334,7 +334,7 @@ describe('redisCircuitBreaker readState', () => {
 
   it('returns the state in Redis right now', async () => {
     const redis = fakeRedisClient();
-    redis.eval.mockResolvedValue(['cb', 'open', '5', '123']);
+    redis.eval.mockResolvedValue(['cb', 'open', '5', String(Date.now())]);
     const breaker = redisCircuitBreaker(redis, { keyPrefix: 'cb', pollIntervalMs: 0 });
 
     await expect(breaker.readState?.()).resolves.toBe('open');
@@ -359,7 +359,7 @@ describe('redisCircuitBreaker readState', () => {
 
   it('reads a key that no longer exists as closed', async () => {
     const redis = fakeRedisClient();
-    redis.eval.mockResolvedValueOnce(['cb', 'open', '5', '123']);
+    redis.eval.mockResolvedValueOnce(['cb', 'open', '5', String(Date.now())]);
     const breaker = redisCircuitBreaker(redis, { keyPrefix: 'cb', pollIntervalMs: 0 });
     await breaker.readState?.();
 

@@ -29,6 +29,9 @@ export default defineConfig({
           // file finishes as soon as its slowest concurrent test does. The default
           // of 5 would split a big file into batches.
           maxConcurrency: 20,
+          // Clearing runs as each test starts, and would wipe the calls recorded by the
+          // tests running next to it. Every test here makes its own mocks.
+          clearMocks: false,
         },
       },
     ],

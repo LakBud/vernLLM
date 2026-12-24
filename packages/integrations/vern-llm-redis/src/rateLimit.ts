@@ -174,6 +174,7 @@ export function redisRateLimit(
       disposed = true;
       log.mute();
       heartbeats.stopAll();
+      ops.dispose();
       detachSubscriber?.();
     },
   };
