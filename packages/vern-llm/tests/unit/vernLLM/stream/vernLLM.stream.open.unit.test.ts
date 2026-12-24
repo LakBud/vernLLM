@@ -376,6 +376,31 @@ describe('VernLLM.call, stream early exit', () => {
     expect(signals[0]!.aborted).toBe(true);
   });
 
+  it('keeps a whole answer when the reader leaves before the stream has closed', async () => {
+    const { client, createStream } = createMockStreamingClient([[]]);
+    createStream.mockImplementation(async function* () {
+      yield { type: 'text-delta', delta: 'whole' } as WireStreamChunk;
+      yield { type: 'finish', reason: 'stop' } as WireStreamChunk;
+      yield { type: 'usage', usage: { total_tokens: 7 } } as WireStreamChunk;
+      await new Promise(() => {});
+    });
+    const onUsage = vi.fn();
+    const refundUsage = vi.fn();
+    const llm = new VernLLM({ client, model: 'm', maxRetries: 0, onUsage });
+
+    const result = await llm.call({
+      userContent: 'hi',
+      stream: true,
+      reserveUsage: async () => {},
+      refundUsage,
+    });
+    for await (const chunk of result.chunks) if (chunk.type === 'usage') break;
+
+    await expect(result.finalResult).resolves.toBe('whole');
+    expect(onUsage).toHaveBeenCalledOnce();
+    expect(refundUsage).not.toHaveBeenCalled();
+  });
+
   it('frees the concurrency slot after a break, so a queued call can proceed', async () => {
     const { client, createStream } = gatedStream();
     const llm = new VernLLM({
