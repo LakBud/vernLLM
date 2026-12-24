@@ -15,6 +15,10 @@ function makeFakeGeminiClient(text: string) {
   return { client: { models: { generateContent } }, generateContent };
 }
 
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
+
 describe('fromGemini, tools', () => {
   const weatherTool = {
     type: 'function' as const,
@@ -93,7 +97,7 @@ describe('fromGemini, tools', () => {
       content: 'Checking the weather now.',
       tool_calls: [
         {
-          id: 'get_weather#0',
+          id: madeId('get_weather'),
           type: 'function',
           function: {
             name: 'get_weather',
@@ -239,7 +243,7 @@ describe('fromGemini, tools', () => {
 
     expect(result.choices?.[0]?.message?.tool_calls).toEqual([
       {
-        id: 'get_weather#0',
+        id: madeId('get_weather'),
         type: 'function',
         function: { name: 'get_weather', arguments: JSON.stringify({ city: 'New York' }) },
       },
@@ -657,7 +661,7 @@ describe('fromGemini, tools', () => {
     );
 
     const ids = result.choices?.[0]?.message?.tool_calls?.map((tc) => tc.id);
-    expect(ids).toEqual(['get_weather#0', 'get_weather#1']);
+    expect(ids).toEqual([madeId('get_weather'), madeId('get_weather')]);
     expect(new Set(ids).size).toBe(2);
   });
 

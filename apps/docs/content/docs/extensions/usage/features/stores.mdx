@@ -100,7 +100,8 @@ granted one may return `used`: each scope's spend plus holds after this hold, in
 | `read`    | Return spent and held for a scope, zeros when it was never used                                                                                   |
 
 `ttlMs` lets a store free a hold that is never settled, such as one from a crashed process. A store
-that throws is handled by `onStoreError`.
+that throws is handled by `onStoreError`, and so is a `reserve` that takes longer than
+[`storeTimeoutMs`](/docs/extensions/usage/features/budgets#when-the-store-fails).
 
 A `commit` or `release` that throws may be retried with the same id, such as by
 [`settle()`](/docs/standalone/usage#when-the-store-fails), so every store must also:

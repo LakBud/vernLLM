@@ -1,16 +1,9 @@
 import { finishReason, mapFinishReason } from '../internal/finishReason.js';
 import { refusalReason } from '../internal/refusalReason.js';
+import { createToolCallId } from '../internal/toolCallIds.js';
 
 import type { ToolCallMetadata, WireToolCall } from '../../types/index.js';
 import type { GeminiResponse, GeminiUsage } from './types.js';
-
-/**
- * An id for a functionCall Gemini gave none, as before Gemini 3. The
- * occurrence index keeps repeated calls to one tool in a turn distinct.
- */
-export function synthesizeToolCallId(name: string, occurrenceIndex: number): string {
-  return `${name}#${occurrenceIndex}`;
-}
 
 /** Copies a part's `thoughtSignature` as is; an unsigned part gets no `providerMetadata`. */
 export function geminiReplayFields(part: { thoughtSignature?: unknown }): {
@@ -21,11 +14,17 @@ export function geminiReplayFields(part: { thoughtSignature?: unknown }): {
     : {};
 }
 
-/** Maps Gemini's usage metadata onto the wire usage shape. */
+/**
+ * Maps Gemini's usage metadata onto the wire usage shape. Gemini reports thinking apart from the
+ * candidates but bills it as output, so both count as completion tokens.
+ */
 export function toWireUsage(usage: GeminiUsage | undefined) {
+  const candidates = usage?.candidatesTokenCount;
+  const thoughts = usage?.thoughtsTokenCount;
+
   return {
     prompt_tokens: usage?.promptTokenCount,
-    completion_tokens: usage?.candidatesTokenCount,
+    completion_tokens: thoughts === undefined ? candidates : (candidates ?? 0) + thoughts,
     total_tokens: usage?.totalTokenCount,
     prompt_tokens_details: { cached_tokens: usage?.cachedContentTokenCount },
     ...(usage?.thoughtsTokenCount !== undefined
@@ -85,20 +84,16 @@ export function toWireResponse(response: GeminiResponse) {
   let wireToolCalls: WireToolCall[] | undefined;
 
   if (functionCalls.length) {
-    const nameOccurrence = new Map<string, number>();
-
     wireToolCalls = functionCalls.map((p) => {
       // INVARIANT: typed optional like the SDK, but Gemini always
       // names a function call part.
       const name = p.functionCall!.name!;
       const nativeId = p.functionCall!.id;
-      const occurrenceIndex = nameOccurrence.get(name) ?? 0;
-      nameOccurrence.set(name, occurrenceIndex + 1);
 
       return {
         // Gemini 3 and later send a native id; earlier models get
         // one synthesized.
-        id: nativeId ?? synthesizeToolCallId(name, occurrenceIndex),
+        id: nativeId ?? createToolCallId(name),
         type: 'function' as const,
         function: {
           name,

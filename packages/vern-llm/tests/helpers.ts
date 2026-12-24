@@ -290,3 +290,8 @@ export async function isPending(promise: Promise<unknown>): Promise<boolean> {
   for (let i = 0; i < 5; i++) await Promise.resolve();
   return !settled;
 }
+
+/** The last event of each provider's stream. Without it a stream counts as cut off. */
+export const openAIStop = { choices: [{ delta: {}, finish_reason: 'stop' }] };
+export const geminiStop = { candidates: [{ finishReason: 'STOP' }] };
+export const anthropicStop = { type: 'message_delta', delta: { stop_reason: 'end_turn' } };

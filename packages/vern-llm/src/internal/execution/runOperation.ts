@@ -139,7 +139,10 @@ export async function runOperation(
         targets: describeTargets(current, (index) => modelForTarget(params, index), params),
         capabilities: { supportsJsonObjectMode: primary.jsonObjectModeSupported },
         signal: chain.params.signal,
-        ...(chain.number > 0 ? { chain: chain.number } : {}),
+        // Only the main chain takes the cache path, so only it can start shared work.
+        ...(chain.number > 0
+          ? { chain: chain.number }
+          : { sharedCall: () => callScopeFor(state)?.sharedCall?.() }),
         state,
         own: {},
         emit: noopEmit,

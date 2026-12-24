@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { CircuitBreaker } from '../../../../../../src/circuitBreaker.js';
 import { runAttemptLoop } from '../../../../../../src/internal/execution/utils/dispatch/attemptLoop.utils.js';
+import { createBreakerClaims } from '../../../../../../src/internal/utils/circuit-breaker/breakerClaims.utils.js';
 import { NoopLogger } from '../../../../../../src/internal/utils/logger.utils.js';
 import { RetryBudget } from '../../../../../../src/retryBudget.js';
 import { LLMError } from '../../../../../../src/types/errors.js';
@@ -18,6 +19,7 @@ function baseParams(
     supportsJsonObjectMode: true,
     adapter: { name: 'custom' },
     breaker: undefined,
+    claims: createBreakerClaims(),
     maxRetries: 0,
     baseDelayMs: 0,
     nonRetryableStatus: [],

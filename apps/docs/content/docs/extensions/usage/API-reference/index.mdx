@@ -23,11 +23,12 @@ description: The public exports of vern-llm-usage, and where each option and res
 
 ## Reads on the middleware
 
-| Method                      | Returns                                                                                                                                   |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `totals(filter?, options?)` | `UsageTotals` for the current window. Synchronous, per process.                                                                           |
-| `remaining(filter)`         | `Promise<BudgetStatus[]>`, one per budget that applies.                                                                                   |
-| `costFor(target, request)`  | The most the request could cost on `{ name, model }` in USD, or `undefined` for an unpriced model. For a router to weigh targets by cost. |
+| Method                      | Returns                                                                                                                                                         |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `totals(filter?, options?)` | `UsageTotals` for the current window. Synchronous, per process.                                                                                                 |
+| `remaining(filter)`         | `Promise<BudgetStatus[]>`, one per budget that applies.                                                                                                         |
+| `flush()`                   | `Promise<void>`, once the budget writes that calls stopped waiting for have ended. See [Budgets](/docs/extensions/usage/features/budgets#when-the-store-fails). |
+| `costFor(target, request)`  | The most the request could cost on `{ name, model }` in USD, or `undefined` for an unpriced model. For a router to weigh targets by cost.                       |
 
 `costFor` is the estimate a budget would hold for that target. It never throws. It is also exported
 as the `CostFor` type, `(target, request) => number | undefined`, so a router can take any function

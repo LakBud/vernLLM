@@ -99,8 +99,8 @@ sent with its content prefixed by `Error: ` instead. See [Tool Calling](/docs/co
 for the full reference.
 
 Some compatible endpoints, such as Gemini's, send a tool call with an empty `id`. The adapter gives
-it one made of the tool's name and the call's position, such as `get_weather#0`, with a suffix such
-as `get_weather#0_2` if another call in the response already uses that id. Send it back as the tool
+it one made of the tool's name and a random suffix, such as `get_weather_3f9a1c0b7d2e4a61`, unique
+across turns. Send it back as the tool
 result's `toolCallId` like any other. An id the provider sends is never changed. In a stream, a
 `tool_call_delta` chunk carries only an id the provider sent, and a call without one gets its id on
 a last chunk once the stream ends, since the provider can still send it until then.
@@ -167,6 +167,20 @@ for await (const chunk of chunks) {
 ```ts title="openai-compatible-streaming-no-usage.ts"
 const llm = new VernLLM({
   client: fromOpenAICompatible(client, { supportsStreamUsage: false }),
+  model: 'some-model',
+});
+```
+
+A stream that ends without a `finish_reason` fails with
+[`stream_incomplete`](/docs/core/streaming#cut-streams), since the answer may be cut off.
+`sendsFinishReason` defaults to `true`. If your provider never sends a `finish_reason`, set it to
+`false`. A cut stream then counts as a complete answer. `fromSnowflakeCortex` already defaults to
+`false`, since Cortex has been reported to end Claude streams without one. Pass
+`{ sendsFinishReason: true }` to check them anyway.
+
+```ts title="openai-compatible-streaming-no-finish-reason.ts"
+const llm = new VernLLM({
+  client: fromOpenAICompatible(client, { sendsFinishReason: false }),
   model: 'some-model',
 });
 ```

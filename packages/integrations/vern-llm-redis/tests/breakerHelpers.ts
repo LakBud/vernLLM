@@ -73,13 +73,19 @@ export async function claimTrials(
     model = 'm',
     timeoutMs = 5000,
     intervalMs = 10,
-  }: { model?: string; timeoutMs?: number; intervalMs?: number } = {},
+    makeContext = callContext,
+  }: {
+    model?: string;
+    timeoutMs?: number;
+    intervalMs?: number;
+    makeContext?: () => CircuitBreakerCallContext;
+  } = {},
 ): Promise<CircuitBreakerCallContext[]> {
   const claimed: CircuitBreakerCallContext[] = [];
   const deadline = Date.now() + timeoutMs;
 
   while (claimed.length < count && Date.now() < deadline) {
-    const context = callContext();
+    const context = makeContext();
 
     try {
       breaker.assertClosed(model, context);
