@@ -56,6 +56,9 @@ at the same moment:
 - The budget's gate runs fresh at each retry, inside the call's own retry loop.
 
 A call can clear the breaker and still get cut off by the budget partway through its own retries.
+The breaker still counts the provider failure the budget refused to retry, so a provider that is down
+opens its circuit even while the budget is spent.
+
 The two failures are also distinguishable by `code`: `circuit_cooling_down`/`circuit_trial_in_flight`
 for the breaker, `retry_budget_exhausted` for the budget.
 

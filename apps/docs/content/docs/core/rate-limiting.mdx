@@ -247,7 +247,8 @@ health. It does not count toward the circuit breaker's failure threshold, the sa
 contract errors already get. See [What counts as a failure](/docs/core/circuit-breaker#what-counts-as-a-failure).
 
 The same holds for any error a limiter throws, including a custom limiter whose store is down. It
-surfaces as an `LLMError` but never counts toward the breaker.
+surfaces as an `LLMError` but never counts toward the breaker. When the limiter refuses a retry, the
+provider failure that led to the retry still counts.
 
 ## Provider 429s
 

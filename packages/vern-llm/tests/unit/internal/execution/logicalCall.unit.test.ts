@@ -56,6 +56,7 @@ function fakeExecutor(overrides: {
     adapter: { name: 'fake' },
     jsonObjectModeSupported: true,
     assertBreakerClosed: overrides.assertBreakerClosed ?? (() => {}),
+    takeDeferredFailure: () => false,
     releaseBreakerTrial: overrides.releaseBreakerTrial ?? (() => {}),
     run: async (_params: unknown, _requestId: unknown, onAttempt: () => void) => {
       onAttempt();

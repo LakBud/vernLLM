@@ -6,6 +6,10 @@ import type { MiddlewareStateBag } from '../../../types/index.js';
 export interface BreakerClaims {
   /** The claim of the call that owns `state`, on the chain that runs with `signal`. */
   of(state: MiddlewareStateBag, signal: AbortSignal | undefined): object;
+  /** Leaves the call's connection failure for its fallback chain to record or release. */
+  defer(state: MiddlewareStateBag, signal: AbortSignal | undefined): void;
+  /** Whether the attempt loop left a failure with `defer`. True once per deferral. */
+  takeDeferred(state: MiddlewareStateBag, signal: AbortSignal | undefined): boolean;
 }
 
 /**
@@ -15,8 +19,9 @@ export interface BreakerClaims {
  */
 export function createBreakerClaims(): BreakerClaims {
   const byCall = new WeakMap<MiddlewareStateBag, Map<number, object>>();
+  const deferred = new WeakSet<object>();
 
-  return {
+  const claims: BreakerClaims = {
     of(state, signal) {
       const chain = chainFields(signal).chain ?? 0;
       let byChain = byCall.get(state);
@@ -35,5 +40,13 @@ export function createBreakerClaims(): BreakerClaims {
 
       return claim;
     },
+    defer(state, signal) {
+      deferred.add(claims.of(state, signal));
+    },
+    takeDeferred(state, signal) {
+      return deferred.delete(claims.of(state, signal));
+    },
   };
+
+  return claims;
 }

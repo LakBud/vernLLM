@@ -3,7 +3,7 @@ import { createMiddlewareStateBag } from '../../../../types/middleware.js';
 import { reportRejection } from '../../../utils/circuit-breaker/circuitBreaker.utils.js';
 import { logError } from '../../../utils/logger.utils.js';
 import { middlewareContextNames } from '../../../utils/middlewareLabels.utils.js';
-import { defersBreakerFailure } from '../../attempt/attemptEnvironment.js';
+import { defersBreakerFailure, endedWithoutProvider } from '../../attempt/attemptEnvironment.js';
 import { createBreakerGateway, type BreakerGateway } from '../../circuitBreakerContext.js';
 import { describeError, extractStatus, normalizeError } from '../errors.utils.js';
 import { emitEvent } from '../middleware/middleware.utils.js';
@@ -75,7 +75,8 @@ export interface RunAttemptLoopParams<T> {
 /**
  * Retries `fn` with backoff through one shared `BreakerGateway`. On final failure it normalizes,
  * records against the breaker when `countsTowardBreaker` allows, logs under `logLabel`, and
- * rethrows.
+ * rethrows. A retry stopped by the budget, the limiter or the caller throws that error, but the
+ * breaker judges the last failure the provider gave.
  */
 export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promise<T> {
   const {
@@ -127,6 +128,8 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
   // retry, so the terminal error below can report *that*, not whichever
   // failure happened to be current when the budget ran out.
   let budgetExhaustedError: LLMError | undefined;
+  // The last retried failure the provider gave, for when its retry never gets an answer.
+  let providerFailure: LLMError | undefined;
 
   try {
     return await retryWithBackoff({
@@ -156,8 +159,12 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
         }
         return true;
       },
-      recoverDelayForAttempt: (attempt, error) =>
-        recoverDelay({
+      recoverDelayForAttempt: (attempt, error) => {
+        // Without the signal, or an abort since then would replace the failure.
+        const failure = normalize(error);
+        if (!endedWithoutProvider(failure)) providerFailure = failure;
+
+        return recoverDelay({
           requestId,
           model,
           attempt,
@@ -177,7 +184,8 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
           extractStatus,
           normalizeError: normalize,
           emitEvent,
-        }),
+        });
+      },
       normalizeError: normalize,
     });
   } catch (error) {
@@ -189,14 +197,19 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
       attempts.length > 0 ? attempts : undefined,
     );
 
-    if (defersBreakerFailure(normalized, countsTowardBreaker)) {
+    // A budget stop hides the attempt that just failed, so that one is judged first.
+    const last = budgetExhaustedError ? normalize(error) : normalized;
+    const judged = endedWithoutProvider(last) ? (providerFailure ?? last) : last;
+
+    if (defersBreakerFailure(judged, countsTowardBreaker)) {
       // Left to the fallback chain, so a half-open trial stays held until it decides.
-    } else if (countsTowardBreaker(normalized)) {
+      claims.defer(resolvedState, signal);
+    } else if (countsTowardBreaker(judged)) {
       // `attempts` only holds prior attempts that were retried past (see
       // above), so the attempt that actually exhausted the retries/broke
       // the loop is one past that. `recordFailure` converts to 1-based
       // itself.
-      gateway.recordFailure(attempts.length, signal, resolvedState, normalized.code);
+      gateway.recordFailure(attempts.length, signal, resolvedState, judged.code);
     } else {
       // Nothing was recorded, so a half-open trial this call claimed would
       // otherwise stay held forever. Idempotent, a no-op when it holds none.

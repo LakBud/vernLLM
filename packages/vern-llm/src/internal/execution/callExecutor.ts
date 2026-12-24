@@ -291,6 +291,11 @@ export class CallExecutor {
     );
   }
 
+  /** Whether the attempt loop left its failure for the fallback chain to settle. Clears it. */
+  takeDeferredFailure(state: MiddlewareStateBag, signal: AbortSignal | undefined): boolean {
+    return this.claims.takeDeferred(state, signal);
+  }
+
   /** Records a failure the attempt loop left to the fallback chain. */
   recordBreakerFailure(
     model: string | undefined,

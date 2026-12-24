@@ -114,7 +114,7 @@ describe('countsTowardBreaker end to end', () => {
     expect(llm.getCircuitStates()[0]?.state).toBe('closed');
   });
 
-  it('a limiter failure on a retry still leaves the breaker alone after a provider failure', async () => {
+  it('a limiter failure on a retry leaves the provider failure before it to count', async () => {
     const { client } = createMockClient([new FakeApiError('down', 503)]);
     let calls = 0;
 
@@ -141,7 +141,7 @@ describe('countsTowardBreaker end to end', () => {
     await expect(llm.call({ userContent: 'hello' })).rejects.toMatchObject({
       cause: expect.objectContaining({ message: 'redis gone' }),
     });
-    expect(llm.getCircuitStates()[0]?.state).toBe('closed');
+    expect(llm.getCircuitStates()[0]?.state).toBe('open');
   });
 });
 

@@ -99,9 +99,20 @@ export function countsTowardBreaker(error: LLMError): boolean {
 }
 
 /**
+ * Whether the attempt ended without the provider: the caller aborted it, its deadline passed, or the
+ * limiter refused it.
+ */
+export function endedWithoutProvider(error: LLMError): boolean {
+  return error.type === 'aborted' || isLimiterFailure(error);
+}
+
+/**
  * A connection failure the fallback chain records or releases itself, once it knows whether every
  * target failed to connect, meaning the machine is offline rather than the provider down.
  */
-export function defersBreakerFailure(error: LLMError, counts = countsTowardBreaker): boolean {
+export function defersBreakerFailure(
+  error: LLMError,
+  counts: (error: LLMError) => boolean,
+): boolean {
   return error.code === 'connection_failed' && counts(error);
 }
