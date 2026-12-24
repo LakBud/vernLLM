@@ -167,8 +167,9 @@ past the call's `signal` or `deadlineMs`:
   decides. A caller that aborts or runs out of time gets that error instead. Either way, the
   middleware tries to release a hold that lands later. If that release fails, the hold stays until
   the store frees it at its `ttlMs`.
-- **After the answer,** the call returns without waiting any longer. The commit or release still
-  runs, so the budget gets the spend when the store takes it, and a later failure is logged.
+- **After the answer,** a plain call waits for the commit or release within the same limits, then
+  returns the answer without it. A stream, or a caller that left a shared request, doesn't wait. The
+  write still runs, so the budget gets the spend when the store takes it, and a later failure is logged.
 
 A write still running when the process exits can be lost, and the store then frees the hold without
 counting the spend. Await `usage.flush()` before exiting, or hand it to your platform's `waitUntil`.

@@ -7,19 +7,37 @@ const MAX_HOLD_MS = 5_000;
 /** What pending writes do to the cache. None of them may throw or reject except `set`. */
 export interface PendingWritesTarget {
   set: (key: string, value: unknown, ttl: number) => Promise<void>;
-  /** Removes `key`, where the cache can. */
-  remove: (key: string) => Promise<void>;
+  /** Removes `key`. Resolves to whether the cache did. */
+  remove: (key: string) => Promise<boolean>;
   onError: (error: unknown) => void;
 }
 
-/** A cache write that is waited on. */
+/** One cache write, from when it is queued until the cache answers. */
 interface PendingWrite {
+  readonly key: string;
+  /** What the cache is given: a copy, or the answer itself when it has none. */
+  readonly value: unknown;
+  readonly ttl: number;
   /** The answer being written, while it may be served in place of the cache. */
   answer?: { value: unknown; servedUntil: number };
   /** The key was deleted or written again since, so this answer must not stay in the cache. */
   retired: boolean;
+  /** It ran past `MAX_HOLD_MS`, so nobody waits for it any more. */
+  overdue: boolean;
   /** Resolves when the write settles, or once it has been waited on long enough. */
   readonly settled: Promise<void>;
+  readonly settle: () => void;
+}
+
+/** Marks a key that may hold a retired answer, until that has expired at the latest. */
+interface SuspectMark {
+  until: number;
+}
+
+/** What a cache read gave. */
+interface CacheRead {
+  hit: boolean;
+  value?: unknown;
 }
 
 /** A timer that doesn't keep the process alive, where the runtime can tell them apart. */
@@ -30,6 +48,33 @@ function backgroundTimer(run: () => void, ms: number): ReturnType<typeof setTime
 }
 
 /**
+ * The cache gets its own copy, since the caller can change `value` while the write still runs. The
+ * answer is served for no longer than its `ttl`.
+ */
+function createWrite(key: string, value: unknown, ttl: number): PendingWrite {
+  const copy = snapshot(value);
+  const { promise: settled, resolve: settle } = createDeferred<void>();
+  const servedUntil = Date.now() + Math.min(ttl * 1000, MAX_HOLD_MS);
+
+  return {
+    key,
+    value: copy ? copy.value : value,
+    ttl,
+    answer: copy && { value: copy.value, servedUntil },
+    retired: false,
+    overdue: false,
+    settled,
+    settle,
+  };
+}
+
+/** A copy of the answer `write` holds, while it may be served. Each caller gets its own. */
+function heldBy(write: PendingWrite | undefined): { value: unknown } | undefined {
+  const answer = write?.answer;
+  return answer && Date.now() < answer.servedUntil ? snapshot(answer.value) : undefined;
+}
+
+/**
  * Cache writes nobody waits for, by key. Holds each answer until the cache has it, so a caller
  * arriving meanwhile doesn't pay for it again.
  */
@@ -37,75 +82,95 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
   /** The newest write for each key, while it is waited on. */
   const pending = new Map<string, PendingWrite>();
   /** Every write the cache has not answered yet, also once it is no longer waited on. */
-  const running = new Map<string, Set<PendingWrite>>();
+  const running = new Map<string, readonly PendingWrite[]>();
+  const suspect = new Map<string, SuspectMark>();
 
-  const retireRunning = (key: string) => {
-    for (const entry of running.get(key) ?? []) entry.retired = true;
-  };
+  const runningFor = (key: string) => running.get(key) ?? [];
+
+  /** Whether the cache may hold a retired answer for `key`: one still being written, or left there. */
+  function isSuspect(key: string): boolean {
+    if (runningFor(key).some((write) => write.retired)) return true;
+
+    const mark = suspect.get(key);
+    if (mark && Date.now() < mark.until) return true;
+    suspect.delete(key);
+    return false;
+  }
+
+  /** Trusts `key` again, unless another retired answer landed since `mark`. */
+  function clearSuspect(key: string, mark: SuspectMark | undefined): void {
+    if (suspect.get(key) === mark) suspect.delete(key);
+  }
+
+  function retireRunning(key: string): void {
+    for (const write of runningFor(key)) write.retired = true;
+  }
+
+  function removeRunning(write: PendingWrite): void {
+    const others = runningFor(write.key).filter((other) => other !== write);
+    if (others.length > 0) running.set(write.key, others);
+    else running.delete(write.key);
+  }
+
+  /** Lets whoever waits for `write` go on. */
+  function release(write: PendingWrite): void {
+    if (pending.get(write.key) === write) pending.delete(write.key);
+    write.settle();
+  }
+
+  /** Removes a retired answer nobody waited for, which may have landed on what replaced it. */
+  async function removeLate({ key, ttl }: PendingWrite): Promise<void> {
+    const mark = { until: Date.now() + ttl * 1000 };
+    suspect.set(key, mark);
+    if (await remove(key)) clearSuspect(key, mark);
+  }
+
+  /** Hands `write` to the cache and follows it to its end, however late. Never rejects. */
+  async function run(write: PendingWrite): Promise<void> {
+    const { key, value, ttl } = write;
+    retireRunning(key);
+    running.set(key, [...runningFor(key), write]);
+    // Storing this answer replaces whatever made the key suspect before it.
+    const replaced = suspect.get(key);
+    // An overdue or failed answer stops being served, so the next caller runs the call again.
+    const capTimer = backgroundTimer(() => {
+      write.overdue = true;
+      write.answer = undefined;
+      release(write);
+    }, MAX_HOLD_MS);
+
+    try {
+      await set(key, value, ttl);
+      clearSuspect(key, replaced);
+    } catch (error) {
+      onError(error);
+      write.answer = undefined;
+    }
+
+    clearTimeout(capTimer);
+    removeRunning(write);
+    if (write.overdue && write.retired) void removeLate(write);
+    release(write);
+  }
 
   /**
    * Starts a write after any earlier one for `key`, so an older answer can't land on top of a newer
-   * one. The answer is served for no longer than its `ttl`. Never waits for the write. The cache
-   * gets its own copy, since the caller can change `value` while the write still runs.
+   * one. Never waits for the write.
    */
   function track(key: string, value: unknown, ttl: number): void {
     const previous = pending.get(key);
-    const copy = snapshot(value);
-    const { promise: settled, resolve } = createDeferred<void>();
-    const entry: PendingWrite = { retired: false, settled };
-    if (copy && ttl > 0) {
-      const servedUntil = Date.now() + Math.min(ttl * 1000, MAX_HOLD_MS);
-      entry.answer = { value: copy.value, servedUntil };
+    const write = createWrite(key, value, ttl);
+    pending.set(key, write);
+
+    if (!previous) {
+      void run(write);
+      return;
     }
-    pending.set(key, entry);
-
-    const done = () => {
-      if (pending.get(key) === entry) pending.delete(key);
-      resolve();
-    };
-    // A failed or overdue write stops being served, so the next caller runs the call again.
-    const drop = () => {
-      entry.answer = undefined;
-      done();
-    };
-
-    const start = () => {
-      retireRunning(key);
-      const writes = running.get(key) ?? new Set();
-      running.set(key, writes.add(entry));
-
-      let overdue = false;
-      const capTimer = backgroundTimer(() => {
-        overdue = true;
-        drop();
-      }, MAX_HOLD_MS);
-      const ended = () => {
-        clearTimeout(capTimer);
-        writes.delete(entry);
-        if (writes.size === 0) running.delete(key);
-        // Nobody waited for this one, so it may have landed on top of what replaced it.
-        if (overdue && entry.retired) void remove(key);
-      };
-
-      void set(key, copy ? copy.value : value, ttl).then(
-        () => {
-          ended();
-          done();
-        },
-        (error: unknown) => {
-          onError(error);
-          ended();
-          drop();
-        },
-      );
-    };
-
-    if (!previous) return start();
 
     void previous.settled.then(() => {
-      // A newer write has replaced this one, so there is nothing left to say.
-      if (pending.get(key) === entry) start();
-      else done();
+      // Skipped when a newer write has replaced this one.
+      if (pending.get(key) === write) void run(write);
+      else release(write);
     });
   }
 
@@ -115,22 +180,29 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
    */
   async function retire(key: string): Promise<void> {
     retireRunning(key);
-    const entry = pending.get(key);
-    if (!entry) return;
+    const write = pending.get(key);
+    if (!write) return;
 
-    entry.retired = true;
-    entry.answer = undefined;
-    await entry.settled;
+    write.retired = true;
+    write.answer = undefined;
+    await write.settled;
   }
 
-  /** What to call to get the answer for `key`, also once its write has finished meanwhile. */
-  function reader(key: string): () => { value: unknown } | undefined {
+  /**
+   * Call before a cache read, then pass the returned function what it gave. An answer still being
+   * written wins, since the cache can only have an older one. One whose write finished during the
+   * read fills in for a miss. A hit that may be a retired answer becomes a miss.
+   */
+  function reader(key: string): (cached: CacheRead) => CacheRead {
     const before = pending.get(key);
+    // Both checked, since the retired answer can be removed while a read that saw it is on its way.
+    const suspectBefore = isSuspect(key);
 
-    return () => {
-      const answer = (pending.get(key) ?? before)?.answer;
-      // Each caller gets its own copy.
-      return answer && Date.now() < answer.servedUntil ? snapshot(answer.value) : undefined;
+    return (cached) => {
+      const trusted = cached.hit && !suspectBefore && !isSuspect(key);
+      const held = heldBy(pending.get(key)) ?? (trusted ? undefined : heldBy(before));
+      if (held) return { hit: true, value: held.value };
+      return trusted ? cached : { hit: false };
     };
   }
 

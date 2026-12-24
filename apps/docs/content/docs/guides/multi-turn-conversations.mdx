@@ -143,9 +143,11 @@ The model can answer each follow-up because the growing `history` array is sent 
 request. Typing `history` as `ConversationTurn[]` up front also covers assistant content that's a
 parsed `JsonValue`, not just a string, so pushing a `jsonMode: true` result needs no extra casting.
 
-A call copies the array and its plain object turns when it starts, so pushing to the array or editing
-a plain turn while it runs never changes what a retry or fallback sends. A class instance turn, such
-as an ORM document, is passed as it is.
+A call copies the array and its plain object turns when it starts, so pushing to the array or
+replacing a plain turn's `content` while it runs never changes what a retry or fallback sends. The copy
+is shallow: objects inside a turn, such as `toolCalls`, `toolResults` or a JSON `content`, are shared,
+so don't change those in place until the call ends. A class instance turn, such as an ORM document, is
+passed as it is.
 
 ## History validation
 

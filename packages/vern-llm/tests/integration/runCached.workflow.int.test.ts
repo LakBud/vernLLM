@@ -396,6 +396,19 @@ describe('cachedCall does not wait for a cache write', () => {
     }
   });
 
+  it('serves it over an older answer the cache still has', async () => {
+    let stored = false;
+    const { llm, create } = build({
+      ...hung(),
+      get: async () => ({ hit: stored, value: stored ? 'older' : null }),
+    });
+    await llm.cachedCall(params());
+    stored = true;
+
+    await expect(llm.cachedCall(params())).resolves.toBe('first');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it('serves it to a read that began before the write landed and missed', async () => {
     let written!: () => void;
     let answer!: () => void;
@@ -698,6 +711,124 @@ describe('cachedCall with a write that lands after it is no longer waited on', (
     await land(writes[0]);
 
     expect((await inner.get('k')).value).not.toBe('first');
+  });
+
+  /** Replaces the overdue answer with a newer one, then lets the old write land on top of it. */
+  const landOnTop = async (llm: VernLLM, writes: ReturnType<typeof manualStore>['writes']) => {
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+    await land(writes[1]);
+    await land(writes[0]);
+  };
+
+  it('never serves the old answer while its removal is still running', async () => {
+    let removed!: () => void;
+    const { inner, llm, writes } = await overdue({
+      delete: (key) =>
+        new Promise<void>((resolve) => (removed = () => void inner.delete(key).then(resolve))),
+    });
+    await landOnTop(llm, writes);
+    expect((await inner.get('k')).value).toBe('first');
+
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+
+    // Removed after all, so the cache is trusted again.
+    removed();
+    await vi.advanceTimersByTimeAsync(0);
+    await inner.set('k', 'stored', 60);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(llm.cachedCall(params())).resolves.toBe('stored');
+  });
+
+  it('does not serve an old answer read before its removal and returned after', async () => {
+    let answer: (() => void) | undefined;
+    let slow = false;
+    const { inner, llm, writes } = await overdue({
+      get: async (key) => {
+        const read = await inner.get(key);
+        if (slow) await new Promise<void>((resolve) => (answer = resolve));
+        return read;
+      },
+      delete: (key) =>
+        new Promise((resolve) => setTimeout(() => void inner.delete(key).then(resolve), 100)),
+    });
+    await landOnTop(llm, writes);
+
+    slow = true;
+    const reading = llm.cachedCall(params());
+    await vi.advanceTimersByTimeAsync(100);
+    answer!();
+
+    await expect(reading).resolves.toBe('second');
+  });
+
+  it.each<[string, Partial<CacheAdapter>]>([
+    ['its removal failed', { delete: () => Promise.reject(new Error('no')) }],
+    ['the adapter cannot remove it', { delete: undefined }],
+  ])('never serves the old answer when %s, until a new one is stored', async (_label, extra) => {
+    const { inner, llm, create, writes } = await overdue(extra);
+    await landOnTop(llm, writes);
+    expect((await inner.get('k')).value).toBe('first');
+
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+    expect(create).toHaveBeenCalledTimes(3);
+    await land(writes[2]);
+
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+    expect(create).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps distrusting the cache when a second old write lands during the first removal', async () => {
+    const { inner, cache, writes } = manualStore();
+    const confirm: Array<() => void> = [];
+    const { client } = createMockClient(
+      ['first', 'second', 'third', 'fourth'].map((text) => textResponse(text)),
+    );
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      logger: 'silent',
+      cache: {
+        ...cache,
+        // The first removal is applied at once but confirmed late, and the second never gets through.
+        delete: async (key) => {
+          if (confirm.length === 0) await inner.delete(key);
+          await new Promise<void>((resolve) => confirm.push(resolve));
+        },
+      },
+    });
+    for (let i = 0; i < 2; i++) {
+      await llm.cachedCall(params());
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    await expect(llm.cachedCall(params())).resolves.toBe('third');
+    await land(writes[2]);
+
+    await land(writes[0]);
+    await land(writes[1]);
+    confirm[0]!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await inner.get('k')).value).toBe('second');
+
+    await expect(llm.cachedCall(params())).resolves.toBe('fourth');
+  });
+
+  it('trusts the cache again once an answer it could not remove has expired', async () => {
+    const { inner, llm, create, writes } = await overdue({ delete: undefined });
+    await landOnTop(llm, writes);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await inner.set('k', 'stored', 60);
+
+    await expect(llm.cachedCall(params())).resolves.toBe('stored');
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not trust the cache for a deleted key while its old write still runs', async () => {
+    const { inner, llm } = await overdue();
+    await llm.deleteCache('k');
+    // Applied by the cache, which has not said so yet.
+    await inner.set('k', 'first', 60);
+
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
   });
 
   it('logs a removal that fails', async () => {

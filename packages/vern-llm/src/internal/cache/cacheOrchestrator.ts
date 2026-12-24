@@ -69,12 +69,16 @@ export class CacheOrchestrator {
     await this.removeKey(resolvedKey);
   }
 
-  /** Deletes an already resolved key where the adapter can, logging instead of throwing. */
-  private async removeKey(key: string): Promise<void> {
+  /** Deletes an already resolved key, logging instead of throwing. Resolves to whether it did. */
+  private async removeKey(key: string): Promise<boolean> {
+    if (!this.cache.delete) return false;
+
     try {
-      await this.cache.delete?.(key);
+      await this.cache.delete(key);
+      return true;
     } catch (error) {
       this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
+      return false;
     }
   }
 
@@ -107,11 +111,9 @@ export class CacheOrchestrator {
       resolvedKey === params.cacheKey ? params : { ...params, cacheKey: resolvedKey };
 
     // Taken before the read too: the write can finish while a read that missed is on its way back.
-    const pendingAnswer = this.writes.reader(resolvedKey);
-    const cached = await this.getCached(resolvedKey);
-    const held = cached.hit ? undefined : pendingAnswer();
+    const check = this.writes.reader(resolvedKey);
 
-    return { resolvedParams, cached: held ? { hit: true, value: held.value } : cached };
+    return { resolvedParams, cached: check(await this.getCached(resolvedKey)) };
   }
 
   /** The shared in-flight promise for `key`, if any, so callers can wait for it to settle. */
