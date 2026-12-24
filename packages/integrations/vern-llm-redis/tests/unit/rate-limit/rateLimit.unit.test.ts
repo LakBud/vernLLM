@@ -845,7 +845,7 @@ describe('redisRateLimit, a command that never answers', () => {
     ['its signal', 0, { type: 'aborted' }],
     ['maxQueueMs', 100, { type: 'network', code: 'connection_failed' }],
     ['a signal already aborted', 100, { type: 'aborted' }],
-  ])('%s ends the wait and leaves no timer running', async (name, maxQueueMs, error) => {
+  ])('%s ends the wait, and dispose leaves no timer running', async (name, maxQueueMs, error) => {
     vi.useFakeTimers();
     const redis = fakeRedisClient();
     redis.eval.mockImplementation(hang);
@@ -858,6 +858,9 @@ describe('redisRateLimit, a command that never answers', () => {
     await vi.advanceTimersByTimeAsync(1100);
 
     await pending;
+    limiter.dispose();
+    // The rollback in flight is still being timed.
+    await vi.advanceTimersByTimeAsync(1000);
     expect(vi.getTimerCount()).toBe(0);
     vi.useRealTimers();
   });

@@ -7,9 +7,15 @@ import type { Bucket } from './buckets.utils.js';
 /** Pause between tries while Redis is failing. */
 const RETRY_MS = 1000;
 
+/** How long one try may go unanswered. A hung command rejects nothing, and may never have been sent. */
+const ANSWER_MS = 1000;
+
 /** Rollbacks of takes no call holds. Each may run any number of times, since Redis undoes a take once. */
 export interface Rollbacks {
-  /** Undoes a take. Settles after the first try and never rejects. A failure is retried in the background. */
+  /**
+   * Undoes a take. Settles after the first try and never rejects. One that fails or goes unanswered
+   * is retried in the background.
+   */
   run(bucket: Bucket, leaseId: string): Promise<void>;
   /** Drops the retries still waiting. */
   stop(): void;
@@ -32,6 +38,18 @@ export function createRollbacks(deps: {
   let retrying = false;
   let stopped = false;
 
+  /** One try, failed once it goes unanswered. A late answer is harmless, since Redis undoes a take once. */
+  function attempt(bucket: Bucket, leaseId: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const unanswered = setTimeout(() => reject(new Error('no reply in time')), ANSWER_MS);
+      unrefTimer(unanswered);
+
+      void undo(bucket, leaseId)
+        .then(resolve, reject)
+        .finally(() => clearTimeout(unanswered));
+    });
+  }
+
   function schedule(): void {
     if (stopped || retrying || timer || failed.size === 0) return;
     timer = setTimeout(() => void retry(), RETRY_MS);
@@ -48,7 +66,7 @@ export function createRollbacks(deps: {
       if (Date.now() >= entry.expiresAt) continue;
 
       try {
-        await undo(entry.bucket, entry.leaseId);
+        await attempt(entry.bucket, entry.leaseId);
       } catch {
         // To the back, so one bad key can't hold up the rest.
         if (!stopped) failed.add(entry);
@@ -63,7 +81,7 @@ export function createRollbacks(deps: {
   return {
     async run(bucket, leaseId) {
       try {
-        await undo(bucket, leaseId);
+        await attempt(bucket, leaseId);
       } catch (error) {
         if (stopped) return;
         // Once per outage, not once per call it fails.

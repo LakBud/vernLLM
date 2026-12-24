@@ -259,6 +259,38 @@ describe.concurrent('redisRateLimit, a Redis that stops answering', () => {
     await expectUntouched(other);
   });
 
+  it.for([
+    ['a take that was abandoned', 1],
+    ['a retry of it too', 2],
+  ] as const)(
+    'a rollback that hangs before reaching Redis is sent again, %s',
+    async ([, hanging], { redis, newConnection, makeLimiter }) => {
+      const keyPrefix = uniquePrefix('rl');
+      const options = { requestsPerMinute: 5, fairQueue: false, keyPrefix };
+      const limiter = makeLimiter(options);
+      const other = makeLimiter(options, newConnection());
+      const scripts = spyOnScripts(redis);
+      const controller = new AbortController();
+      // The take is applied, then the caller gives up on its reply.
+      scripts.mockImplementationOnce(async (command, ...args) => {
+        await scripts.real(command, ...args);
+        controller.abort();
+        return new Promise(() => {});
+      });
+      for (let i = 0; i < hanging; i++) {
+        scripts.mockImplementationOnce(() => new Promise(() => {}));
+      }
+
+      await expect(limiter.acquire(1, controller.signal)).rejects.toMatchObject(aborted);
+      expect((await other.readState()).requestsRemaining).toBeLessThan(4.5);
+
+      // Sooner than the bucket could refill by itself, which takes 12 seconds.
+      await waitUntil(async () => (await other.readState()).requestsRemaining! >= 4.99, {
+        timeoutMs: 6000,
+      });
+    },
+  );
+
   it('a take the client sends again after losing the reply is charged once', async ({
     redis,
     makeLimiter,
