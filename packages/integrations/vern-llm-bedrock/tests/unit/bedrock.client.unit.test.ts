@@ -7,6 +7,7 @@ import { LLMError } from 'vern-llm';
 import { describe, it, expect, vi } from 'vitest';
 
 import { fromBedrock } from '../../src/index.js';
+import { bedrockStop } from '../helpers.js';
 
 /**
  * A real `BedrockRuntimeClient` with `send` stubbed by `sendImpl`, so each
@@ -95,7 +96,7 @@ describe('fromBedrock, driving a BedrockRuntimeClient', () => {
 
   it.each([
     ['internalServerException', { message: 'Something went wrong on AWS' }, { status: 500 }],
-    ['validationException', { message: 'Malformed request' }, { type: 'validation' }],
+    ['validationException', { message: 'Malformed request' }, { type: 'api', status: 400 }],
     ['throttlingException', { message: 'Too many requests' }, { status: 429 }],
     [
       'serviceUnavailableException',
@@ -183,6 +184,7 @@ describe('fromBedrock, driving a BedrockRuntimeClient', () => {
       yield { contentBlockDelta: { delta: { reasoningContent: { text: 'think' } } } };
       yield { contentBlockDelta: { delta: { reasoningContent: { signature: 'sig' } } } };
       yield { contentBlockStop: {} };
+      yield bedrockStop;
     }
 
     const { client } = makeClient(async () => ({ stream: stream() }));
@@ -191,6 +193,7 @@ describe('fromBedrock, driving a BedrockRuntimeClient', () => {
       { type: 'ping' },
       { type: 'ping' },
       { type: 'thinking_block', block: { type: 'thinking', thinking: 'think', signature: 'sig' } },
+      { type: 'finish', reason: 'stop' },
     ]);
   });
 

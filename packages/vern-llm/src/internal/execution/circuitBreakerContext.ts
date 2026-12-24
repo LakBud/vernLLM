@@ -10,11 +10,14 @@ import type {
   LLMErrorCode,
   MiddlewareStateBag,
 } from '../../types/index.js';
+import type { BreakerClaims } from '../utils/circuit-breaker/breakerClaims.utils.js';
 import type { MiddlewareContextNames } from '../utils/middlewareLabels.utils.js';
 
 /** Everything one logical call needs to build attempt context and talk to its breaker. */
 export interface BreakerGatewayOptions {
   breaker?: CircuitBreakerAdapter;
+  /** Where each call and chain gets its claim on this target. */
+  claims: BreakerClaims;
   /** Where a breaker adapter's rejected background promise is reported, see `settleQuietly`. */
   logger: Logger;
   requestId: string;
@@ -61,6 +64,7 @@ export interface BreakerGateway {
 export function createBreakerGateway(options: BreakerGatewayOptions): BreakerGateway {
   const {
     breaker,
+    claims,
     logger,
     requestId,
     model,
@@ -101,7 +105,7 @@ export function createBreakerGateway(options: BreakerGatewayOptions): BreakerGat
     signal: AbortSignal | undefined,
     state: MiddlewareStateBag,
   ): CircuitBreakerCallContext {
-    return { requestId, state, signal, attempt: attempt + 1 };
+    return { requestId, state, claim: claims.of(state, signal), signal, attempt: attempt + 1 };
   }
 
   function settleQuietly(operation: string, result: unknown): void {

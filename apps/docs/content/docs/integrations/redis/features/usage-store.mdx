@@ -69,7 +69,9 @@ usageMiddleware({
 
 A Redis error rejects the operation as `LLMError('network')` with code `connection_failed`.
 `vern-llm-usage` handles it by `onStoreError`: `'allow'` (default) sends the call unmetered and logs
-it, `'deny'` rejects the call as `budget_exceeded`.
+it, `'deny'` rejects the call as `budget_exceeded`. A Redis that stalls instead of failing is
+waited on for at most
+[`storeTimeoutMs`](/docs/extensions/usage/features/budgets#when-the-store-fails).
 
 `totals()` stays per process, since it reads in process counters. `remaining()` reads the shared
 spend.

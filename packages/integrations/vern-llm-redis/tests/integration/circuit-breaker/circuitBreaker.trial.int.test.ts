@@ -286,6 +286,28 @@ describe.concurrent('redisCircuitBreaker parity with core options, real Redis', 
     await waitUntil(() => breaker.getState?.('m') === 'closed');
   });
 
+  it('settles both slots of one call that claimed two, as a hedged call does', async ({
+    makeBreaker,
+  }) => {
+    const breaker = makeBreaker({
+      keyPrefix: uniquePrefix('cb'),
+      threshold: 1,
+      cooldownMs: 150,
+      halfOpenProbes: 2,
+    });
+
+    await trip(breaker);
+    await sleep(200);
+
+    const { state } = callContext();
+    const chains = await claimTrials(breaker, 2, {
+      makeContext: () => ({ requestId: 'r', state, claim: {} }),
+    });
+    for (const context of chains) breaker.recordSuccess('m', context);
+
+    await waitUntil(() => breaker.getState?.('m') === 'closed');
+  });
+
   it('a trial short of halfOpenSuccessRatio reopens the circuit', async ({ makeBreaker }) => {
     const prefix = uniquePrefix('cb');
     const breaker = makeBreaker({

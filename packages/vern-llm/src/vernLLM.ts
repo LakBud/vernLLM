@@ -17,6 +17,7 @@ import {
   type CallScopeDependencies,
 } from './internal/execution/utils/middleware/customEvent.utils.js';
 import { DEFAULT_MIDDLEWARE_TIMEOUT_MS } from './internal/execution/utils/middleware/middleware.utils.js';
+import { withOwnHistory } from './internal/execution/utils/request/requestShape.utils.js';
 import { buildExecutors } from './internal/executorFactory.js';
 import { buildMiddlewarePipeline } from './internal/resolveMiddlewareOrder.js';
 import { buildCache } from './internal/utils/cache/cacheAdapter.utils.js';
@@ -33,6 +34,7 @@ import {
   warnIfModelUnsupported,
 } from './internal/utils/circuit-breaker/circuitBreaker.utils.js';
 import { createSafeLogger, logError, NoopLogger } from './internal/utils/logger.utils.js';
+import { validateTimeoutMs } from './internal/utils/validate.utils.js';
 import { ConsoleLogger, type Logger } from './logger.js';
 import {
   LLMError,
@@ -79,7 +81,7 @@ import {
 import { createMiddlewareStateBag, type MiddlewareStateBag } from './types/middleware.js';
 
 import type { CircuitState } from './circuitBreaker.js';
-import type { InternalCacheParams } from './internal/cache/utils/cache.utils.js';
+import type { InternalCacheParams, SharedCallProbe } from './internal/cache/utils/cache.utils.js';
 import type { RateLimitState } from './rateLimit.js';
 import type { RetryBudgetSnapshot } from './retryBudget.js';
 
@@ -131,6 +133,7 @@ export class VernLLM {
     const reportEvent = makeEventReporter(options.onEvent, this.logger);
     const pipeline = buildMiddlewarePipeline(options.middleware ?? [], this.logger);
     const middlewareTimeoutMs = options.middlewareTimeoutMs ?? DEFAULT_MIDDLEWARE_TIMEOUT_MS;
+    validateTimeoutMs(middlewareTimeoutMs, 'middlewareTimeoutMs');
 
     // The primary target's shared knobs, resolved once here rather than
     // inline in the retry-tunable default below, since fallback targets
@@ -308,7 +311,7 @@ export class VernLLM {
       signal: effectiveSignal,
       breakController,
       dispose,
-    } = setupCallSignal(params, !isCachedCallInner);
+    } = setupCallSignal(withOwnHistory(params), !isCachedCallInner);
 
     // One bag per logical call, shared by `wrap` and `transform` on every target.
     const middlewareState = cachedCallState ?? createMiddlewareStateBag(stateEntries);
@@ -446,7 +449,7 @@ export class VernLLM {
       | CachedStreamJsonModeEnabledCallParams,
   ): Promise<T | CallWithToolsResult<T> | StreamCallResult<T | CallWithToolsResult<T>>> {
     const { call: callParams, ...cacheParams } = params;
-    const restCallParams = callParams as CallParams<T>;
+    const restCallParams = withOwnHistory(callParams as CallParams<T>);
 
     // The per call hooks would be silently dropped, since the cached value
     // may be shared by several callers.
@@ -460,18 +463,29 @@ export class VernLLM {
 
     const requestId = restCallParams.requestId ?? globalThis.crypto.randomUUID();
     const middlewareState = createMiddlewareStateBag(validateStateEntries(restCallParams.state));
-    registerCallScope(
-      middlewareState,
-      createCallScope(
-        this.callScopeDependencies,
-        prepareCallContext(restCallParams.context),
-        createCallFacts(restCallParams),
-      ),
+    const scope = createCallScope(
+      this.callScopeDependencies,
+      prepareCallContext(restCallParams.context),
+      createCallFacts(restCallParams),
     );
+    registerCallScope(middlewareState, scope);
     // Before the cache is touched or a meta holder claimed, like `context` above.
     const targets = this.resolveTargets(restCallParams.targets);
 
-    const resolvedCacheKey = await this.cacheOrchestrator.resolveCacheKey(cacheParams.cacheKey);
+    // These end only this caller's wait. The shared request has its own signal
+    // from the orchestrator, aborted once every participant has left.
+    const { signal: participantSignal, timer: deadlineTimer } = setupDeadline(
+      restCallParams.deadlineMs,
+      combineSignals([cacheParams.signal, restCallParams.signal]),
+    );
+    // Ending early falls back to the raw key, so the aborted call still reaches middleware.
+    const resolvedCacheKey = await this.cacheOrchestrator
+      .resolveCacheKey(cacheParams.cacheKey, participantSignal)
+      .catch((error: unknown) => {
+        if (participantSignal?.aborted) return cacheParams.cacheKey;
+        clearTimeout(deadlineTimer);
+        throw error;
+      });
     const { holder: metaHolder, release: releaseMetaHolder } = claimMetaHolder(
       this.cachedCallMeta,
       resolvedCacheKey,
@@ -487,12 +501,6 @@ export class VernLLM {
       if (callerMeta && !metaFromRerun) callerMeta.current = metaHolder.current;
     };
 
-    // These end only this caller's wait. The shared request has its own signal
-    // from the orchestrator, aborted once every participant has left.
-    const { signal: participantSignal, timer: deadlineTimer } = setupDeadline(
-      restCallParams.deadlineMs,
-      combineSignals([cacheParams.signal, restCallParams.signal]),
-    );
     const participantCacheParams = { ...cacheParams, signal: participantSignal };
 
     const participantParams = {
@@ -580,6 +588,9 @@ export class VernLLM {
             ...participantCacheParams,
             signal: chain.params.signal ?? participantSignal,
             assertCanRun,
+            onStart: (shared: SharedCallProbe) => {
+              scope.sharedCall = shared;
+            },
           };
 
           const value = restCallParams.stream

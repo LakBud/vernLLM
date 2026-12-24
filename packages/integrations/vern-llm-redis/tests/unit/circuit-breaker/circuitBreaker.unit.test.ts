@@ -303,7 +303,7 @@ describe('redisCircuitBreaker', () => {
     it('picks up a circuit another process already opened in Redis, before this process makes any call', async () => {
       const redis = fakeRedisClient();
       redis.scan.mockResolvedValueOnce(['0', ['vernllm:cb']]);
-      redis.eval.mockResolvedValueOnce(readBucketsResult(['vernllm:cb', 'open', 5, 1000]));
+      redis.eval.mockResolvedValueOnce(readBucketsResult(['vernllm:cb', 'open', 5, Date.now()]));
 
       const breaker = redisCircuitBreaker(redis, { logger: 'silent' });
       // Let the fire-and-forget snapshot resolve before asserting.
@@ -315,7 +315,7 @@ describe('redisCircuitBreaker', () => {
     it('confirms every isolateByModel key the snapshot finds, leaving keys Redis never mentioned at their optimistic default', async () => {
       const redis = fakeRedisClient();
       redis.scan.mockResolvedValueOnce(['0', ['cb:gpt-4o']]);
-      redis.eval.mockResolvedValueOnce(readBucketsResult(['cb:gpt-4o', 'open', 5, 1000]));
+      redis.eval.mockResolvedValueOnce(readBucketsResult(['cb:gpt-4o', 'open', 5, Date.now()]));
 
       const breaker = redisCircuitBreaker(redis, {
         logger: 'silent',
@@ -335,8 +335,8 @@ describe('redisCircuitBreaker', () => {
       const redis = fakeRedisClient();
       redis.scan.mockResolvedValueOnce(['17', ['cb:a']]).mockResolvedValueOnce(['0', ['cb:b']]);
       redis.eval
-        .mockResolvedValueOnce(readBucketsResult(['cb:a', 'open', 1, 1000]))
-        .mockResolvedValueOnce(readBucketsResult(['cb:b', 'open', 1, 1000]));
+        .mockResolvedValueOnce(readBucketsResult(['cb:a', 'open', 1, Date.now()]))
+        .mockResolvedValueOnce(readBucketsResult(['cb:b', 'open', 1, Date.now()]));
 
       const breaker = redisCircuitBreaker(redis, { isolateByModel: true, keyPrefix: 'cb' });
       await waitFor(() => expect(breaker.getState?.('a')).toBe('open'));

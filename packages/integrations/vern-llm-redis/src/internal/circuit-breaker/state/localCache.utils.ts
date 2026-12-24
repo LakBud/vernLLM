@@ -23,6 +23,19 @@ export interface LocalCircuitBucket {
   version: number;
 }
 
+/**
+ * The state to report. As in core's breaker, an open circuit past its cooldown is `'half-open'`,
+ * though Redis only moves it once a call asks for a trial. Reported as open until then, anything
+ * that skips open targets, such as the router, would never send that call. `baseCooldownMs` stands
+ * in for a circuit whose hash has no cooldown.
+ */
+export function reportedState(bucket: LocalCircuitBucket, baseCooldownMs: number): CircuitState {
+  if (bucket.state !== 'open') return bucket.state;
+
+  const openForMs = Date.now() + bucket.serverOffset - bucket.openedAt;
+  return openForMs >= (bucket.cooldownMs || baseCooldownMs) ? 'half-open' : 'open';
+}
+
 /** A local mirror of every circuit, since `assertClosed` must decide synchronously. */
 export interface LocalCircuitCache {
   /** The cached bucket, a fresh closed one on first read. */

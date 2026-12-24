@@ -4,6 +4,7 @@ import {
   middlewareLabels,
   type MiddlewareContextNames,
 } from './utils/middlewareLabels.utils.js';
+import { validateTimeoutMs } from './utils/validate.utils.js';
 
 import type { Logger } from '../logger.js';
 import type {
@@ -297,6 +298,9 @@ export function buildMiddlewarePipeline(
   const { registeredMiddlewareNames: names, transformMiddlewareNames: transformNames } =
     middlewareContextNames(transformOrder);
   assertNoDuplicatePublishedLabels(names);
+  transformOrder.forEach((entry, index) =>
+    validateTimeoutMs(entry.timeoutMs, `middleware "${middlewareLabel(entry, index)}" timeoutMs`),
+  );
   return {
     transformOrder,
     wrapOrder: applyPositionOverride(transformOrder, entries),

@@ -82,6 +82,11 @@ what it spared: the request's input and the stored answer, priced as the primary
 charged. It is an estimate from character counts, not a bill, and it is left out when the primary
 model has no price.
 
+The caller that started a shared request pays for it, even when it aborts or passes its deadline
+while others still wait. Its hold stays until the request ends, so its cost reaches `totals()` and
+the budgets then. A log record written before that shows only the cost known at the time. This needs
+a `vern-llm` release that has `ctx.sharedCall`.
+
 ## Unpriced models
 
 A model with no price is counted, not guessed. Its tokens still appear in totals, its money is left

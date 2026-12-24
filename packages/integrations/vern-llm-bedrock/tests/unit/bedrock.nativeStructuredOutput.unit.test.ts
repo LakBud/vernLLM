@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { fromBedrock } from '../../src/index.js';
-import { at, stubbedClient, type ConverseHandler } from '../helpers.js';
+import { at, stubbedClient, type ConverseHandler, bedrockStop } from '../helpers.js';
 
 function makeFakeBedrockClient(text: string) {
   const converse = vi.fn<ConverseHandler>(async (_params, _options) => ({
@@ -438,6 +438,7 @@ describe('fromBedrock, native structured output', () => {
             },
           },
           { contentBlockStop: { contentBlockIndex: 1 } },
+          bedrockStop,
           { metadata: { usage: { inputTokens: 12, outputTokens: 6, totalTokens: 18 } } },
         ]),
       }));
@@ -487,6 +488,7 @@ describe('fromBedrock, native structured output', () => {
         { type: 'text-delta', delta: '{"ok":true}' },
         { type: 'tool_call_delta', index: 1, id: 'call_1', name: 'get_weather' },
         { type: 'tool_call_delta', index: 1, argumentsDelta: '{"city":"NYC"}' },
+        { type: 'finish', reason: 'stop' },
         {
           type: 'usage',
           usage: {

@@ -102,8 +102,15 @@ export const fromMiniMax = fromOpenAICompatible;
 /** Lambda Labs' Inference API is OpenAI-compatible */
 export const fromLambdaLabs = fromOpenAICompatible;
 
-/** Snowflake Cortex's LLM endpoint is OpenAI-compatible */
-export const fromSnowflakeCortex = fromOpenAICompatible;
+/**
+ * Snowflake Cortex's LLM endpoint is OpenAI-compatible. It is reported to end Claude streams without
+ * a `finish_reason`, so `sendsFinishReason` defaults to `false` here.
+ */
+export const fromSnowflakeCortex: typeof fromOpenAICompatible = (client, options) =>
+  fromOpenAICompatible(client, {
+    ...options,
+    sendsFinishReason: options?.sendsFinishReason ?? false,
+  });
 
 /** Anyscale Endpoints' API is OpenAI-compatible */
 export const fromAnyscale = fromOpenAICompatible;

@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { fromGemini, type GeminiClient } from '../../../../src/adapters/index.js';
+import { VernLLM } from '../../../../src/vernLLM.js';
+import { geminiStop } from '../../../helpers.js';
 
 async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
@@ -44,11 +46,16 @@ function makeFakeStreamingGeminiClient(chunks: unknown[], onReturn?: () => void 
   };
 }
 
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
+
 describe('fromGemini().chat.completions.createStream', () => {
   it('translates part.text into text-delta WireStreamChunks', async () => {
     const { client } = makeFakeStreamingGeminiClient([
       { candidates: [{ content: { parts: [{ text: 'Hello, ' }] } }] },
       { candidates: [{ content: { parts: [{ text: 'world!' }] } }] },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -66,6 +73,7 @@ describe('fromGemini().chat.completions.createStream', () => {
     expect(chunks).toEqual([
       { type: 'text-delta', delta: 'Hello, ' },
       { type: 'text-delta', delta: 'world!' },
+      { type: 'finish', reason: 'stop' },
     ]);
   });
 
@@ -78,6 +86,7 @@ describe('fromGemini().chat.completions.createStream', () => {
           },
         ],
       },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -102,11 +111,12 @@ describe('fromGemini().chat.completions.createStream', () => {
       {
         type: 'tool_call_delta',
         index: 0,
-        id: 'get_weather#0',
+        id: madeId('get_weather'),
         name: 'get_weather',
         argumentsDelta: '{"city":"NYC"}',
         complete: true,
       },
+      { type: 'finish', reason: 'stop' },
     ]);
   });
 
@@ -120,6 +130,7 @@ describe('fromGemini().chat.completions.createStream', () => {
         candidates: [{ content: { parts: [{ text: ' there' }] } }],
         usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 },
       },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -182,5 +193,36 @@ describe('fromGemini().chat.completions.createStream', () => {
     await iterator.return?.(undefined);
 
     expect(onReturn).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { added: 'SAFETY RULE', part: { text: 'SAFETY RULE' } },
+    { added: [{ type: 'text', text: 'SAFETY RULE' }], part: { text: 'SAFETY RULE' } },
+  ])('sends every system message as its own instruction part', async ({ added, part }) => {
+    const generateContent = vi.fn<GeminiClient['models']['generateContent']>(async () => ({
+      candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+    }));
+    const llm = new VernLLM({
+      client: fromGemini({ models: { generateContent } }),
+      model: 'gemini-2.5-flash',
+      middleware: [
+        {
+          name: 'safety',
+          transform: ({ messages }) => ({
+            messages: [
+              messages[0]!,
+              { role: 'system', content: added as string },
+              ...messages.slice(1),
+            ],
+          }),
+        },
+      ],
+    });
+
+    await llm.call({ systemPrompt: 'You are a bot', userContent: 'hi' });
+
+    expect(generateContent.mock.calls[0]![0].config?.systemInstruction).toEqual({
+      parts: [{ text: 'You are a bot' }, part],
+    });
   });
 });

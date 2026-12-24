@@ -18,6 +18,7 @@ import type {
   VernLLMEvent,
   VernLLMMiddleware,
 } from '../../../../types/index.js';
+import type { BreakerClaims } from '../../../utils/circuit-breaker/breakerClaims.utils.js';
 
 /** Everything `runAttemptLoop` needs besides the per attempt `fn`. */
 export interface RunAttemptLoopParams<T> {
@@ -35,6 +36,8 @@ export interface RunAttemptLoopParams<T> {
   /** See `AttemptContext.adapter`. */
   adapter: AdapterInfo;
   breaker?: CircuitBreakerAdapter;
+  /** The target's breaker claims, so an outcome settles the trial its own check claimed. */
+  claims: BreakerClaims;
   /**
    * Caps how much of this target's recent traffic is allowed to be
    * retries, independent of `breaker`. See `RetryBudgetAdapter`.
@@ -84,6 +87,7 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
     supportsJsonObjectMode,
     adapter,
     breaker,
+    claims,
     budget,
     maxRetries,
     baseDelayMs,
@@ -108,6 +112,7 @@ export async function runAttemptLoop<T>(params: RunAttemptLoopParams<T>): Promis
   const attempts: RetryAttempt[] = [];
   const gateway = createBreakerGateway({
     breaker,
+    claims,
     logger,
     requestId,
     model,

@@ -5,12 +5,14 @@ import {
   createBreakerGateway,
   type BreakerGatewayOptions,
 } from '../../../../src/internal/execution/circuitBreakerContext.js';
+import { createBreakerClaims } from '../../../../src/internal/utils/circuit-breaker/breakerClaims.utils.js';
 import { NoopLogger } from '../../../../src/internal/utils/logger.utils.js';
 import { createMiddlewareStateBag } from '../../../../src/types/middleware.js';
 
 function baseOptions(overrides: Partial<BreakerGatewayOptions> = {}): BreakerGatewayOptions {
   return {
     breaker: undefined,
+    claims: createBreakerClaims(),
     logger: new NoopLogger(),
     requestId: 'req-1',
     model: 'gpt-test',
@@ -77,6 +79,7 @@ describe('createBreakerGateway, buildCallContext', () => {
     expect(gateway.buildCallContext(0, signal, state)).toEqual({
       requestId: 'req-2',
       state,
+      claim: expect.any(Object),
       signal,
       attempt: 1,
     });
@@ -105,6 +108,7 @@ describe('createBreakerGateway, recordSuccess/recordFailure', () => {
     expect(recordSuccess).toHaveBeenCalledWith('gpt-success', {
       requestId: 'req-1',
       state,
+      claim: expect.any(Object),
       signal,
       attempt: 2,
     });
@@ -124,6 +128,7 @@ describe('createBreakerGateway, recordSuccess/recordFailure', () => {
       {
         requestId: 'req-1',
         state,
+        claim: expect.any(Object),
         signal,
         attempt: 4,
       },
@@ -142,7 +147,7 @@ describe('createBreakerGateway, recordSuccess/recordFailure', () => {
 
     expect(recordFailure).toHaveBeenCalledWith(
       'gpt-failure',
-      { requestId: 'req-1', state, signal, attempt: 4 },
+      { requestId: 'req-1', state, claim: expect.any(Object), signal, attempt: 4 },
       'server_error',
     );
   });
