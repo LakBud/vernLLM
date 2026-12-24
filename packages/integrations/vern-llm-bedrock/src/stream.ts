@@ -20,7 +20,9 @@ function streamExceptionError(event: ConverseStreamOutput): LLMError | undefined
   if (event.validationException) {
     return new LLMError(
       event.validationException.message || 'Bedrock rejected the request mid-stream',
-      'validation',
+      // The same as the 400 of a plain call, so a fallback chain goes on either way.
+      'api',
+      { status: 400 },
     );
   }
 
@@ -40,6 +42,36 @@ function streamExceptionError(event: ConverseStreamOutput): LLMError | undefined
   });
 }
 
+/** The stream exceptions the AWS SDK throws, by `error.name`, to the event member each one is. */
+const THROWN_EXCEPTIONS: ReadonlyMap<unknown, string> = new Map([
+  ['ThrottlingException', 'throttlingException'],
+  ['ValidationException', 'validationException'],
+  ['InternalServerException', 'internalServerException'],
+  ['ServiceUnavailableException', 'serviceUnavailableException'],
+  ['ModelStreamErrorException', 'modelStreamErrorException'],
+]);
+
+/**
+ * `stream`, with a thrown exception mapped as its event would be. The real SDK throws these
+ * instead of yielding them, which would lose their status. Anything else is left as it is.
+ */
+async function* mapThrownExceptions(
+  stream: AsyncIterable<ConverseStreamOutput>,
+): AsyncGenerator<ConverseStreamOutput> {
+  try {
+    yield* stream;
+  } catch (error) {
+    const member = THROWN_EXCEPTIONS.get((error as Error | undefined)?.name);
+    if (!member) throw error;
+
+    // Every member named above has a mapping.
+    const failure = streamExceptionError({ [member]: error } as unknown as ConverseStreamOutput)!;
+
+    failure.cause = error;
+    throw failure;
+  }
+}
+
 type BlockStart = NonNullable<ConverseStreamOutput['contentBlockStart']>;
 type BlockDelta = NonNullable<ConverseStreamOutput['contentBlockDelta']>;
 type BlockStop = NonNullable<ConverseStreamOutput['contentBlockStop']>;
@@ -56,6 +88,8 @@ interface StreamState {
   sawJsonTool: boolean;
   /** A refusal stop was seen. */
   refused: boolean;
+  /** The stop event was seen, so the answer is complete. */
+  finished: boolean;
 }
 
 function* onBlockStart(state: StreamState, event: BlockStart): Generator<WireStreamChunk> {
@@ -153,12 +187,13 @@ export async function* toWireStreamChunks(
     reasoning: new Map(),
     sawJsonTool: false,
     refused: false,
+    finished: false,
   };
 
   // Events are narrowed one member at a time. Anything else, such as the
   // SDK's generated $unknown member for event kinds added after this SDK
   // version, is skipped rather than misrouted.
-  for await (const event of stream) {
+  for await (const event of mapThrownExceptions(stream)) {
     const failure = streamExceptionError(event);
     if (failure) throw failure;
 
@@ -166,6 +201,7 @@ export async function* toWireStreamChunks(
     else if (event.contentBlockDelta) yield* onBlockDelta(state, event.contentBlockDelta);
     else if (event.contentBlockStop) yield* onBlockStop(state, event.contentBlockStop);
     else if (event.messageStop) {
+      state.finished = true;
       const stopReason = event.messageStop.stopReason;
 
       if (isRefusalStop(stopReason)) {
@@ -176,6 +212,14 @@ export async function* toWireStreamChunks(
       const finish = bedrockFinishReason(stopReason);
       if (finish) yield { type: 'finish', reason: finish };
     } else if (event.metadata?.usage) yield usageChunk(event.metadata.usage);
+  }
+
+  // A dropped connection can end the stream without an error, and the text so far would pass for
+  // the whole answer.
+  if (!state.finished) {
+    throw new LLMError('The stream ended before Bedrock finished its answer.', 'network', {
+      code: 'stream_incomplete',
+    });
   }
 
   // A refusal never calls the tool; core fails it as model_refused.

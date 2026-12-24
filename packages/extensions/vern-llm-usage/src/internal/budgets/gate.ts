@@ -2,6 +2,7 @@ import { LLMError, type WireCallRequest } from 'vern-llm';
 
 import { isThenable, type MaybePromise } from '../maybePromise.utils.js';
 import { toPublicAmount } from '../pricing/charge.utils.js';
+import { waitAtMost, type WaitEnd } from '../waitAtMost.utils.js';
 import { holdEstimate } from './holdEstimate.utils.js';
 import { matchBudgets, scopeOf } from './scopes.utils.js';
 
@@ -21,6 +22,8 @@ export interface Reservation {
   shares: readonly BudgetShare[];
 }
 
+type ReserveOutcome = Awaited<ReturnType<UsageStore['reserve']>>;
+
 /** A limit the store can never reach, so it holds and records a soft scope without refusing it. */
 const UNREACHABLE_LIMIT = Number.MAX_SAFE_INTEGER;
 
@@ -37,8 +40,14 @@ const RESERVATION_TTL_MS = 10 * 60 * 1000;
 export type StoreWrite = 'stored' | 'failed' | 'missing';
 
 export class BudgetGate {
+  /** Commits and releases the store has not answered yet, which a call may have stopped waiting for. */
+  private readonly unanswered = new Set<Promise<StoreWrite>>();
+
   constructor(
-    private readonly config: Pick<ResolvedConfig, 'budgets' | 'onStoreError' | 'timeZone'>,
+    private readonly config: Pick<
+      ResolvedConfig,
+      'budgets' | 'onStoreError' | 'storeTimeoutMs' | 'timeZone'
+    >,
     private readonly store: UsageStore,
     private readonly table: PriceTable,
     private readonly guard: Guard,
@@ -55,7 +64,7 @@ export class BudgetGate {
    */
   async reserve(
     request: Readonly<WireCallRequest>,
-    ctx: Pick<CallInfo, 'context' | 'targets' | 'emit'>,
+    ctx: Pick<CallInfo, 'context' | 'targets' | 'emit' | 'signal'>,
     fixed?: Amount,
   ): Promise<Reservation | undefined> {
     // A gate failure follows `onStoreError`, like a failing store.
@@ -74,14 +83,17 @@ export class BudgetGate {
       return undefined;
     }
 
-    let outcome: Awaited<ReturnType<UsageStore['reserve']>>;
+    let outcome: ReserveOutcome;
     try {
       // The store checks the limit it is given. A soft scope keeps its real limit for warnings.
       const forStore = scopes.map((scope) =>
         scope.mode === 'soft' ? { ...scope, limit: UNREACHABLE_LIMIT } : scope,
       );
-      outcome = await this.store.reserve(forStore, estimate, RESERVATION_TTL_MS);
+      const reserving = this.store.reserve(forStore, estimate, RESERVATION_TTL_MS);
+      outcome = isThenable(reserving) ? await this.answerOf(reserving, ctx.signal) : reserving;
     } catch (error) {
+      // The caller gave up, so there is no call for `onStoreError` to decide about.
+      if (ctx.signal?.aborted) throw new LLMError('LLM request aborted', 'aborted');
       this.guard.report('reserve', error);
       if (this.config.onStoreError === 'deny') throw this.unavailable(error);
       return undefined;
@@ -104,6 +116,31 @@ export class BudgetGate {
     }
     const shares = this.sharesOf(matches, scopes, outcome.used);
     return { id: outcome.id, scopes, held: estimate, shares };
+  }
+
+  /**
+   * A pending reserve's answer, or a throw once the wait ends without one. A hold that lands after
+   * that is released, since no call will settle it.
+   */
+  private async answerOf(
+    reserving: PromiseLike<ReserveOutcome>,
+    signal: AbortSignal | undefined,
+  ): Promise<ReserveOutcome> {
+    // Once, since some thenables run their query again on every `then`.
+    const pending = Promise.resolve(reserving);
+    const end = await this.wait(pending, signal);
+    if (end === 'ended') return pending;
+
+    void pending.then(
+      (late) => (late.ok ? this.safely('release', () => this.store.release(late.id)) : undefined),
+      (error: unknown) => this.guard.report('reserve', error),
+    );
+    throw new Error(`usage store did not answer within ${this.config.storeTimeoutMs}ms`);
+  }
+
+  /** Waits for a store call, for at most `storeTimeoutMs` and no longer than `signal`. */
+  wait(pending: Promise<unknown>, signal: AbortSignal | undefined): Promise<WaitEnd> {
+    return waitAtMost(pending, this.config.storeTimeoutMs, signal);
   }
 
   /** Each budget's share of its real limit, or nothing when the store did not report figures. */
@@ -143,6 +180,11 @@ export class BudgetGate {
     return this.safely('release', () => this.store.release(reservation.id));
   }
 
+  /** Waits for the writes the store has not answered yet. Never throws, and has no limit. */
+  async flush(): Promise<void> {
+    await Promise.all(this.unanswered);
+  }
+
   /** Runs a store write, reporting what did not apply. */
   private safely(
     operation: string,
@@ -162,7 +204,12 @@ export class BudgetGate {
     };
     try {
       const result = run();
-      return isThenable(result) ? Promise.resolve(result).then(done, failed) : done(result);
+      if (!isThenable(result)) return done(result);
+
+      const writing = Promise.resolve(result).then(done, failed);
+      this.unanswered.add(writing);
+      void writing.then(() => this.unanswered.delete(writing));
+      return writing;
     } catch (error) {
       return failed(error);
     }

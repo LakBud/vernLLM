@@ -2,7 +2,7 @@ import { VernLLM, type StreamChunk } from 'vern-llm';
 import { describe, expect, it, vi } from 'vitest';
 
 import { fromBedrock } from '../../src/index.js';
-import { fakeStream, stubbedClient, type ConverseHandler } from '../helpers.js';
+import { fakeStream, stubbedClient, type ConverseHandler, bedrockStop } from '../helpers.js';
 
 async function drain(chunks: AsyncIterable<StreamChunk>): Promise<StreamChunk[]> {
   const out: StreamChunk[] = [];
@@ -75,6 +75,7 @@ describe('VernLLM.call(stream: true) through fromBedrock, end to end', () => {
         { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '{"city":' } } } },
         { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '"Denver"}' } } } },
         { contentBlockStop: { contentBlockIndex: 0 } },
+        bedrockStop,
         { metadata: { usage: { inputTokens: 8, outputTokens: 6, totalTokens: 14 } } },
       ]),
     }));
@@ -122,6 +123,7 @@ describe('VernLLM.call(stream: true) through fromBedrock, end to end', () => {
           contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '{"answer":' } } },
         },
         { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '"42"}' } } } },
+        bedrockStop,
         { metadata: { usage: { inputTokens: 6, outputTokens: 3, totalTokens: 9 } } },
       ]),
     }));

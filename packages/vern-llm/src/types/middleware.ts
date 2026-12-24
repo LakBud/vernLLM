@@ -194,6 +194,14 @@ export interface PreDispatchContext extends MiddlewareContextBase {
 
   /** The order so far: what this `wrap` may try, after every outer `wrap` narrowed it. */
   targets: readonly TargetInfo[];
+
+  /**
+   * The request this `cachedCall()` started, while it still runs after this caller got its answer
+   * or left: it goes on for the other callers, and its `usage` events still reach this call's
+   * `state`. Settles as that request does. `undefined` once it has ended or been cancelled, and
+   * when this caller started none. Set for the main chain only, and best read after `next()`.
+   */
+  sharedCall?(): Promise<unknown> | undefined;
 }
 
 /**
@@ -343,7 +351,7 @@ export interface VernLLMMiddleware {
    */
   enabled?: boolean | ((ctx: MiddlewareContext) => boolean | Promise<boolean>);
 
-  /** Per-middleware override of the instance-level `middlewareTimeoutMs`, applied to this entry's `transform` and function `enabled`. `<= 0` means unbounded (no timer at all). */
+  /** Per-middleware override of the instance-level `middlewareTimeoutMs`, applied to this entry's `transform` and function `enabled`. `<= 0` or `Infinity` means unbounded (no timer at all). `NaN` throws at construction. */
   timeoutMs?: number;
 
   /** Transforms the outgoing wire request for one attempt. Runs once per attempt, including retries. `ctx` is always accurate to the real target for this attempt. */
@@ -375,8 +383,9 @@ export interface VernLLMMiddleware {
    *
    * `next()` resolves when the response arrives, or at a stream's first content chunk; pings don't
    * count. It rejects with the attempt's `LLMError`. A hook can observe but not change the outcome:
-   * returning or throwing without calling `next()` fails the attempt with code `middleware_threw`,
-   * and a throw after it is only logged.
+   * returning without calling `next()` fails the attempt with code `middleware_threw`, a throw
+   * before it fails the attempt too (an `LLMError` keeps its own classification), and a throw after
+   * it is only logged.
    */
   dispatch?: (
     request: Readonly<WireCallRequest>,

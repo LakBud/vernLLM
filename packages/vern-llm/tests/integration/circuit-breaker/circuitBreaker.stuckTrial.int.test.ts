@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { CircuitBreaker, type VernLLMMiddleware } from '../../../src/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
-import { createMockClient, FakeApiError, jsonResponse } from '../../helpers.js';
+import { createMockClient, FakeApiError, jsonResponse, textResponse } from '../../helpers.js';
 
 /**
  * A half-open trial that ends in an error the breaker deliberately ignores
@@ -115,5 +116,87 @@ describe('half-open trial released when the call records no outcome', () => {
     await expect(llm.call({ userContent: 'x' })).rejects.toBeDefined();
 
     expect(llm.getCircuitStates()[0]?.state).toBe('open');
+  });
+});
+
+/** Two trials held inside one call must each settle on their own, never through each other's slot. */
+describe('half-open trials held side by side in one call', () => {
+  const refused = () => Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+  const cooledDown = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  /** A breaker whose cooldown has just passed, so the next calls are its trials. */
+  async function halfOpenBreaker(halfOpenProbes: number) {
+    const breaker = new CircuitBreaker({ threshold: 1, cooldownMs: 1, halfOpenProbes });
+    breaker.open();
+    await cooledDown();
+    return breaker;
+  }
+
+  /** Runs two chains and waits for both, so each one reports its own outcome. */
+  const bothChains: VernLLMMiddleware = {
+    name: 'both',
+    reruns: true,
+    wrap: async (_request, next) => (await Promise.all([next(), next.again!()]))[0],
+  };
+
+  it('counts a refused primary when its fallback shares the breaker and finds no slot', async () => {
+    const breaker = await halfOpenBreaker(1);
+    const primary = createMockClient([refused()]);
+    const fallback = createMockClient([textResponse('hi')]);
+    const llm = new VernLLM({
+      client: primary.client,
+      model: 'm',
+      maxRetries: 0,
+      circuitBreaker: breaker,
+      fallback: { client: fallback.client, model: 'm2', circuitBreaker: breaker },
+    });
+
+    await expect(llm.call({ userContent: 'x' })).rejects.toBeDefined();
+
+    expect(breaker.getFailureBreakdown()).toEqual({ connection_failed: 1 });
+    expect(primary.create).toHaveBeenCalledOnce();
+    expect(fallback.create).not.toHaveBeenCalled();
+
+    // The failed trial reopened the circuit, so after another cooldown the next call is a new one.
+    await cooledDown();
+    await expect(llm.call({ userContent: 'x' })).rejects.toBeDefined();
+    expect(primary.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('counts a refused primary and an answering fallback that hold a slot each', async () => {
+    const breaker = await halfOpenBreaker(2);
+    const llm = new VernLLM({
+      client: createMockClient([refused()]).client,
+      model: 'm',
+      maxRetries: 0,
+      circuitBreaker: breaker,
+      fallback: {
+        client: createMockClient([textResponse('hi')]).client,
+        model: 'm2',
+        circuitBreaker: breaker,
+      },
+    });
+
+    await expect(llm.call({ userContent: 'x' })).resolves.toBe('hi');
+
+    // One of two trials failed, under the default success ratio of 1.
+    expect(breaker.getFailureBreakdown()).toEqual({ connection_failed: 1 });
+    await cooledDown();
+    breaker.assertClosed();
+    breaker.assertClosed();
+  });
+
+  it('closes the circuit once both chains of a hedged call answer', async () => {
+    const breaker = await halfOpenBreaker(2);
+    const { client } = createMockClient([textResponse('hi')]);
+    const llm = new VernLLM({
+      client,
+      model: 'm',
+      circuitBreaker: breaker,
+      middleware: [bothChains],
+    });
+
+    await expect(llm.call({ userContent: 'x' })).resolves.toBe('hi');
+    expect(breaker.getState()).toBe('closed');
   });
 });

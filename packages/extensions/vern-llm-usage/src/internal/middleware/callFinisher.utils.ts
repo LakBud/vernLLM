@@ -9,7 +9,7 @@ import type { BudgetWarnings } from '../budgets/warnings.js';
 import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
 import type { SavedSpend } from '../pricing/savedSpend.utils.js';
-import type { CallRecorder } from '../recorder/callRecorder.js';
+import type { CallRecorder, CallSummary } from '../recorder/callRecorder.js';
 import type { TotalsRegistry } from '../totals/totalsRegistry.js';
 import type { WireCallRequest } from 'vern-llm';
 
@@ -46,6 +46,12 @@ export interface CallFinisher {
     unknownSpend: boolean,
     answer?: unknown,
   ): MaybePromise<StoreOutcome>;
+  /**
+   * Like `finish`, but when a `cachedCall` request this call started still runs for other callers,
+   * ends it only once that request has, so its usage is counted. The spend then stays unknown only
+   * if that request was aborted too.
+   */
+  finishAfterShared(...args: Parameters<CallFinisher['finish']>): MaybePromise<unknown>;
   /** Ends a stream's call when `finalResult` settles, observed on the side. */
   observeStream(
     call: Call,
@@ -75,6 +81,22 @@ function outcomeOf(result: StoreWrite, retry: () => MaybePromise<StoreOutcome>):
   }
 }
 
+const isAborted = (error: unknown): boolean =>
+  (error as { type?: string } | null)?.type === 'aborted';
+
+/** Publishes the call's cost for other middleware, with how full its budgets were. */
+function publish({ ctx, reservation }: Call, summary: CallSummary, savedNanoUsd?: number): void {
+  const budgetShare = reservation?.shares.reduce<number | undefined>(
+    (highest, entry) => (highest === undefined ? entry.share : Math.max(highest, entry.share)),
+    undefined,
+  );
+  ctx.state.set(usageStateKey, {
+    ...summary,
+    ...(budgetShare === undefined ? {} : { budgetShare }),
+    ...(savedNanoUsd === undefined ? {} : { estimatedSavedUsd: nanoToUsd(savedNanoUsd) }),
+  });
+}
+
 /** The larger of two amounts, per field. */
 function atLeast(actual: Amount, floor: Amount): Amount {
   return {
@@ -98,16 +120,7 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
 
         // A hit or join made no provider call: estimate what it spared.
         const savedNanoUsd = cache ? savedSpend(request, answer, ctx) : undefined;
-        const budgetShare = reservation?.shares.reduce<number | undefined>(
-          (highest, entry) =>
-            highest === undefined ? entry.share : Math.max(highest, entry.share),
-          undefined,
-        );
-        ctx.state.set(usageStateKey, {
-          ...fields,
-          ...(budgetShare === undefined ? {} : { budgetShare }),
-          ...(savedNanoUsd === undefined ? {} : { estimatedSavedUsd: nanoToUsd(savedNanoUsd) }),
-        });
+        publish(call, fields, savedNanoUsd);
         registry.add(
           {
             savedNanoUsd,
@@ -134,25 +147,69 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
     const write = (): MaybePromise<StoreOutcome> => {
       const written =
         reported || unknownSpend ? gate.settle(reservation, spent) : gate.release(reservation);
+      // Set once the store has answered this write.
+      let outcome: StoreOutcome | undefined;
       // Ends after the warning check, so its events land before an outer logger's record.
       const after = (result: StoreWrite): MaybePromise<StoreOutcome> => {
-        const outcome = outcomeOf(result, write);
+        outcome = outcomeOf(result, write);
         const warned = warnings.check(reservation.scopes, ctx);
-        return isThenable(warned) ? Promise.resolve(warned).then(() => outcome) : outcome;
+        const answered = outcome;
+        return isThenable(warned) ? Promise.resolve(warned).then(() => answered) : answered;
       };
-      return isThenable(written) ? (written as Promise<StoreWrite>).then(after) : after(written);
+      const ended = isThenable(written)
+        ? (written as Promise<StoreWrite>).then(after)
+        : after(written);
+      return isThenable(ended) ? bounded(ended as Promise<StoreOutcome>) : ended;
+
+      // While this write is unsettled a retry waits on it, since a second one would run beside it.
+      function retryThis(pending: Promise<StoreOutcome>): MaybePromise<StoreOutcome> {
+        if (!outcome) return bounded(pending);
+        return outcome.retry ? outcome.retry() : outcome;
+      }
+
+      // A slow store must not hold back the call. The write and the check still run to their end.
+      function bounded(pending: Promise<StoreOutcome>): Promise<StoreOutcome> {
+        return gate.wait(pending, ctx.signal).then((end) => {
+          if (end === 'timeout') {
+            // Once the write has its outcome, only the warning check is left to wait for.
+            const operation = reported || unknownSpend ? 'commit' : 'release';
+            guard.report(
+              outcome ? 'warning' : operation,
+              new Error('usage store has not answered yet'),
+            );
+          }
+          return outcome ?? { stored: false, retry: () => retryThis(pending) };
+        });
+      }
     };
     return write();
   };
 
+  const finishAfterShared: CallFinisher['finishAfterShared'] = (
+    call,
+    cache,
+    unknownSpend,
+    answer,
+  ) => {
+    const shared = call.ctx.sharedCall?.();
+    if (!shared) return finish(call, cache, unknownSpend, answer);
+
+    // What is known by now, for a log record written before the shared request ends.
+    guard('publish', () => publish(call, call.recorder.summary()), undefined);
+    void shared.then(
+      () => finish(call, cache, false, answer),
+      (error: unknown) => finish(call, cache, unknownSpend && isAborted(error), answer),
+    );
+    return undefined;
+  };
+
   const observeStream: CallFinisher['observeStream'] = (call, cache, stream) => {
     void stream.finalResult.then(
-      (answer) => finish(call, cache, false, answer),
+      (answer) => finishAfterShared(call, cache, false, answer),
       // An aborted stream's partial usage is never reported: its spend is unknown.
-      (error: unknown) =>
-        finish(call, cache, (error as { type?: string } | null)?.type === 'aborted'),
+      (error: unknown) => finishAfterShared(call, cache, isAborted(error)),
     );
   };
 
-  return { finish, observeStream };
+  return { finish, finishAfterShared, observeStream };
 }

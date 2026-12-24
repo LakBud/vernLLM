@@ -60,7 +60,7 @@ export type ScriptedResponse =
  * outside the bounds of the DataView` deep inside header encoding.
  */
 export async function bedrockEventStreamRaw(
-  events: Array<{ eventType: string; payload: unknown }>,
+  events: Array<{ eventType: string; payload: unknown; exception?: boolean }>,
 ): Promise<(res: http.ServerResponse) => Promise<void>> {
   const { EventStreamMarshaller } = await import('@smithy/eventstream-serde-node');
   const { fromUtf8, toUtf8 } = await import('@smithy/util-utf8');
@@ -79,15 +79,15 @@ export async function bedrockEventStreamRaw(
       (async function* () {
         yield* events;
       })(),
-      (event: { eventType: string; payload: unknown }) => ({
+      (event: { eventType: string; payload: unknown; exception?: boolean }) => ({
         headers: {
-          ':event-type': {
+          [event.exception ? ':exception-type' : ':event-type']: {
             type: 'string' as const,
             value: event.eventType,
           },
           ':message-type': {
             type: 'string' as const,
-            value: 'event',
+            value: event.exception ? 'exception' : 'event',
           },
           ':content-type': {
             type: 'string' as const,

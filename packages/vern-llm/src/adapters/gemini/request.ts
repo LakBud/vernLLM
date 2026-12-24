@@ -254,7 +254,11 @@ export function buildGeminiRequest(
   effortTokenTable?: EffortTokenTable,
   thinkingLevelModels?: ModelCapabilityOverride,
 ): GeminiRequest {
-  const systemMessage = params.messages.find((m) => m.role === 'system');
+  // Every system message, since a middleware may add its own.
+  const systemParts = params.messages.flatMap((m): GeminiPart[] => {
+    if (m.role !== 'system' || !m.content) return [];
+    return Array.isArray(m.content) ? toGeminiParts(m.content) : [{ text: m.content }];
+  });
   const conversationMessages = params.messages.filter(
     (m) => m.role === 'user' || m.role === 'assistant' || m.role === 'tool',
   );
@@ -263,9 +267,8 @@ export function buildGeminiRequest(
   const config: GeminiConfig = {
     ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
     maxOutputTokens: params.max_tokens,
-    ...(systemMessage
-      ? // System turns are always plain strings; only user turns can carry ContentBlock[]
-        { systemInstruction: { parts: [{ text: systemMessage.content as string }] } }
+    ...(systemParts.length
+      ? { systemInstruction: { parts: systemParts as { text: string }[] } }
       : {}),
   };
 

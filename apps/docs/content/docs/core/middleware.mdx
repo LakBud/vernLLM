@@ -166,9 +166,10 @@ It runs once per attempt, retries included, and nests in `wrap` order, so `posit
 rejects with the attempt's `LLMError`. Keep-alive pings don't count, so a stream that fails before
 content rejects it even though `call()` already resolved. Calling it twice sends one request.
 
-`dispatch` observes, it can't change the outcome. A hook that returns or throws without calling
-`next()` fails the attempt with `LLMError('invalid_params')`, code `middleware_threw`, and nothing
-is sent. Once `next()` was called, the provider's outcome stands: a throw is logged, and a
+`dispatch` observes, it can't change the outcome. A hook that returns without calling `next()`
+fails the attempt with `LLMError('invalid_params')`, code `middleware_threw`, and nothing is sent.
+A throw before `next()` also fails it, classified by rules 1 and 2 of
+[Error handling](#error-handling). Once `next()` was called, the provider's outcome stands: a throw is logged, and a
 swallowed rejection still fails the attempt. Like `wrap`, it has no timeout of its own.
 
 ### `enabled`
@@ -620,8 +621,8 @@ the one behind the primary:
 knows it for certain.
 
 `transform` and a function `enabled` are bounded by `middlewareTimeoutMs` on `VernLLMOptions`
-(default `5000`), overridable per middleware via `timeoutMs`. A value `<= 0` disables the
-timeout and leaves the hook unbounded:
+(default `5000`), overridable per middleware via `timeoutMs`. A value `<= 0` or `Infinity` disables
+the timeout and leaves the hook unbounded, and `NaN` throws at construction:
 
 ```ts title="middleware-timeout-override.ts"
 {
@@ -631,8 +632,8 @@ timeout and leaves the hook unbounded:
 }
 ```
 
-A timeout normalizes to the same `'timeout'` type a slow provider call produces, retryable by
-default. `wrap` is never bounded this way: it spans the whole call, so `call()`'s own
+A timeout has the same `'timeout'` type a slow provider call produces, with code
+`middleware_timeout`, and is not retried. `wrap` is never bounded this way: it spans the whole call, so `call()`'s own
 `timeoutMs`/`deadlineMs` already covers it.
 
 ## Running a chain again
@@ -731,6 +732,11 @@ during `wrap`'s pre phase is visible to that same middleware's `transform`. `ctx
 With [`next.again()`](#running-a-chain-again), a rerun is a fresh call for this caller that writes
 its answer to the cache. Cancelling the main chain ends this caller's wait, not the shared call.
 
+The caller that started a shared request can therefore be done while the request still runs for
+others. `ctx.sharedCall?.()`, read in `wrap` after `next()`, returns a promise that settles when
+that request does, or `undefined` when nothing is left running. Its `usage` events still reach the
+starting caller's `ctx.state`, so a cost middleware can wait for it before it settles.
+
 See [Caching](/docs/core/caching) for `cachedCall()` itself.
 
 ## Options reference
@@ -739,7 +745,7 @@ See [Caching](/docs/core/caching) for `cachedCall()` itself.
 | --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `middleware`          | `[]`    | Ordered `VernLLMMiddleware[]`. `transform`/`onEvent` order: `priority` ascending, `runsAfter`/`runsBefore` resolved, ties by array order. `wrap` nesting: the same order with `position` pins applied. |
 | `reruns`              | `false` | On a middleware entry. Gives its `wrap` `next.again()`, and cancels every chain it didn't return when it settles. See [Running a chain again](#running-a-chain-again).                                 |
-| `middlewareTimeoutMs` | `5000`  | Bounds `transform` and a function `enabled`. A value `<= 0` disables the timeout. Overridable per middleware via `timeoutMs`.                                                                          |
+| `middlewareTimeoutMs` | `5000`  | Bounds `transform` and a function `enabled`. A value `<= 0` or `Infinity` disables it, `NaN` throws. Overridable per middleware via `timeoutMs`.                                                       |
 
 See [Configuration](/docs/API-reference/configuration) for where `middleware` sits among every
 other `VernLLMOptions` field.

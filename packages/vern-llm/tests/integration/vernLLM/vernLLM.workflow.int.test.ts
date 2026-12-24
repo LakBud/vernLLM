@@ -473,4 +473,34 @@ describe('VernLLM target order workflow', () => {
       'Unknown target "nope". Valid targets: "primary", "b", "c"',
     );
   });
+
+  it('sends a queued call once it fits, after usage reported under the estimate refunds the one ahead', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, create } = createMockClient([
+        {
+          ...textResponse('ok'),
+          usage: { prompt_tokens: 7000, completion_tokens: 1000, total_tokens: 8000 },
+        },
+        textResponse('ok'),
+      ]);
+      const llm = new VernLLM({
+        client,
+        model: 'test-model',
+        rateLimit: {
+          tokensPerMinute: 60_000,
+          estimateTokens: (request) => Number(request.messages.at(-1)!.content),
+        },
+      });
+      const send = (tokens: number) => llm.call({ userContent: String(tokens), jsonMode: false });
+
+      const calls = [send(60_000), send(52_000), send(500)];
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(create).toHaveBeenCalledTimes(3);
+      await expect(Promise.all(calls)).resolves.toEqual(['ok', 'ok', 'ok']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

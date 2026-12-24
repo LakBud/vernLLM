@@ -29,6 +29,7 @@ describe('normalizeOptions', () => {
     const config = normalizeOptions(valid);
 
     expect(config.maxPriceAgeDays).toBe(90);
+    expect(config.storeTimeoutMs).toBe(1000);
     expect(config.prices?.get('m')).toEqual({
       input: 1_000,
       output: 2_000,
@@ -114,6 +115,11 @@ describe('normalizeOptions', () => {
     it('prices that are not an object, or a price that is not', () => {
       rejects({ ...valid, prices: [] }, 'prices must be an object');
       rejects({ ...valid, prices: { m: 3 } }, 'prices["m"] must be an object');
+    });
+
+    it('a bad storeTimeoutMs', () => {
+      rejects({ ...valid, storeTimeoutMs: 0 }, 'storeTimeoutMs must be a positive number');
+      rejects({ ...valid, storeTimeoutMs: Infinity }, 'storeTimeoutMs must be a positive number');
     });
 
     it('a bad maxPriceAgeDays', () => {

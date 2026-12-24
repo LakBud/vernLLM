@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createBreakerGateway } from '../../../../../../src/internal/execution/circuitBreakerContext.js';
 import { prepareAttempt } from '../../../../../../src/internal/execution/utils/dispatch/attemptDispatch.utils.js';
+import { createBreakerClaims } from '../../../../../../src/internal/utils/circuit-breaker/breakerClaims.utils.js';
 import { NoopLogger } from '../../../../../../src/internal/utils/logger.utils.js';
 import { createMiddlewareStateBag } from '../../../../../../src/types/middleware.js';
 
@@ -55,6 +56,7 @@ function baseParams<T>(
     overrides.gateway ??
     createBreakerGateway({
       breaker: undefined,
+      claims: createBreakerClaims(),
       logger: new NoopLogger(),
       requestId: 'req-1',
       model: 'test-model',

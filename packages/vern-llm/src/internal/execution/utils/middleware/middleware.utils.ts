@@ -13,6 +13,8 @@ import { logError, logHookError } from '../../../utils/logger.utils.js';
 import { middlewareLabel } from '../../../utils/middlewareLabels.utils.js';
 import { normalizeError } from '../errors.utils.js';
 import { createOnceAsync } from '../once.utils.js';
+import { unbuildableRequest } from '../request/requestShape.utils.js';
+import { clampTimeoutMs, resolveActiveTimeoutMs } from '../retry/timeout.utils.js';
 import {
   assertModelAndResponseFormatUnchanged,
   assertNoDuplicateTools,
@@ -148,10 +150,12 @@ export function withOwn<C extends MiddlewareContext>(
 /**
  * Bounds `transform` and a function `enabled`, which take no signal, with a plain race. A hung
  * middleware keeps running but is no longer awaited. The rejection names `label` and uses code
- * `middleware_timeout`, which is never retried. `timeoutMs <= 0` means unbounded.
+ * `middleware_timeout`, which is never retried. `timeoutMs <= 0` or `Infinity` means unbounded.
  */
 function raceTimeout<T>(fn: () => Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  if (timeoutMs <= 0) return fn();
+  const activeTimeoutMs = resolveActiveTimeoutMs(timeoutMs);
+
+  if (activeTimeoutMs === undefined) return fn();
 
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -160,7 +164,7 @@ function raceTimeout<T>(fn: () => Promise<T>, timeoutMs: number, label: string):
           code: 'middleware_timeout',
         }),
       );
-    }, timeoutMs);
+    }, clampTimeoutMs(activeTimeoutMs));
 
     fn().then(
       (value) => {
@@ -293,7 +297,7 @@ export async function applyMiddlewareTransforms(
 
     const patch = await runTransform(
       middlewareEntry,
-      structuredClone(current),
+      ownCopy(current),
       ctx,
       label,
       middlewareTimeoutMs,
@@ -322,9 +326,18 @@ export async function applyMiddlewareTransforms(
   return current;
 }
 
+/** The copy of `request` a `transform` gets. A value that can't be copied can't be sent either. */
+function ownCopy(request: WireCallRequest): WireCallRequest {
+  try {
+    return structuredClone(request);
+  } catch (error) {
+    throw unbuildableRequest(error);
+  }
+}
+
 /**
  * Runs one `transform` within its timeout. A throw is normalized, and only an unrecognizable one
- * becomes `invalid_params` naming the middleware.
+ * that isn't an `LLMError` becomes `invalid_params` naming the middleware.
  */
 export async function runTransform(
   middleware: VernLLMMiddleware,
@@ -417,8 +430,9 @@ export async function runDispatch(params: RunDispatchParams): Promise<void> {
 }
 
 /**
- * A middleware throw keeps any classification `normalizeError` recognizes. Only an unrecognizable
- * one becomes `invalid_params`.
+ * A middleware throw keeps any classification `normalizeError` recognizes, and an `LLMError` is
+ * never relabeled, even an `unknown` one: a `wrap` also sees the core's own failures, which must
+ * reach the caller as they were. Only an unrecognizable throw becomes `invalid_params`.
  */
 export function reclassifyMiddlewareThrow(
   error: unknown,
@@ -427,7 +441,7 @@ export function reclassifyMiddlewareThrow(
 ): LLMError {
   const normalized = normalizeError(error, signal);
 
-  if (normalized.type !== 'unknown') {
+  if (error instanceof LLMError || normalized.type !== 'unknown') {
     return normalized;
   }
 

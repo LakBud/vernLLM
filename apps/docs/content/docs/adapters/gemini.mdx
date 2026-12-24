@@ -52,8 +52,8 @@ Gemini API, which `fromGemini` reports as the provider. `fromGemini(ai.models)` 
 
 `tools` and `tool_calls` map onto Gemini's native `functionCall` / `functionResponse` parts, and
 `toolChoice` maps onto `toolConfig.functionCallingConfig`. Gemini 3 and later provide a native id
-for each `functionCall`; on earlier models, `fromGemini` synthesizes a unique id for repeated calls
-to the same tool. Function responses use the original function name associated with each tool call.
+for each `functionCall`; on earlier models, `fromGemini` synthesizes one for every call, unique
+across turns. Function responses use the original function name associated with each tool call.
 Consecutive function response messages from a multi-tool turn are merged back into a single `user`
 content entry, ordered like the calls they answer. See [Tool Calling](/docs/core/tool-calling) for
 the full reference.

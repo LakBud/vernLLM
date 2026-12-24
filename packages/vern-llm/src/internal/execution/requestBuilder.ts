@@ -1,8 +1,10 @@
 import { resolveOutputMode, type OutputMode } from './utils/request/outputMode.utils.js';
 import {
+  assertSerializable,
   buildResponseFormat,
   buildWireToolChoice,
   turnToWireMessages,
+  unbuildableRequest,
   validateHistory,
   validateTools,
 } from './utils/request/requestShape.utils.js';
@@ -60,6 +62,14 @@ export class RequestBuilder {
 
   /** Applies per-call defaults and shapes params into the client's request object. */
   build<T>(params: CallParams<T>) {
+    try {
+      return this.shape(params);
+    } catch (error) {
+      throw unbuildableRequest(error);
+    }
+  }
+
+  private shape<T>(params: CallParams<T>) {
     const {
       systemPrompt,
       userContent,
@@ -83,6 +93,7 @@ export class RequestBuilder {
     const responseFormat = buildResponseFormat(jsonSchema, useJson);
 
     validateHistory(history);
+    assertSerializable(tools, jsonSchema);
 
     const request = {
       model,

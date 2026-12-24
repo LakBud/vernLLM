@@ -408,6 +408,9 @@ its own normalized `LLMError`, never wrapped in `FallbackExhaustedError`. The sa
 `fallbackOn` returns `'stop'` on the very first failure: only one target was ever tried, so there's
 nothing to aggregate.
 
+A call that is aborted, or passes its `deadlineMs`, while a fallback runs throws `aborted`, not
+`FallbackExhaustedError`: the caller ended it, the targets didn't run out.
+
 ## `cachedCall`
 
 `cachedCall` composes with `fallback` automatically, no extra wiring needed. Fallback lives inside

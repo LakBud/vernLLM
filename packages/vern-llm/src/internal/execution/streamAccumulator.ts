@@ -1,4 +1,5 @@
 import { LLMError } from '../../types/errors.js';
+import { raceAbort } from '../cache/utils/sharedAbort.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
 import { normalizeError } from './utils/errors.utils.js';
 import { withChunkIdleTimeout } from './utils/retry/retry.utils.js';
@@ -60,20 +61,19 @@ export interface StreamAccumulatorOptions<T> {
 }
 
 /**
- * Cleanup after a throw while processing. Both layers run, since SDKs differ: `return()` closes a
- * stream that supports it, and `abort()` closes one that follows the signal. A cleanup failure is
- * swallowed.
+ * Cleanup after a throw while processing. Both layers run, since SDKs differ: `abort()` closes a
+ * stream that follows the signal, and `return()` closes one that supports it. `return()` is not
+ * awaited: a generator stuck in its own await would hold it, and the failure, forever. A cleanup
+ * failure is swallowed.
  */
-async function closeIterator(
+export function closeIterator(
   iterator: AsyncIterator<WireStreamChunk>,
   streamController: AbortController,
-): Promise<void> {
-  try {
-    await iterator.return?.();
-  } catch {
-    // Cleanup failing isn't the error being reported; swallow it.
-  }
+): void {
   streamController.abort();
+  void Promise.resolve()
+    .then(() => iterator.return?.())
+    .catch(() => {});
 }
 
 /** Resolves once `space` does or any of `signals` aborts, whichever comes first. */
@@ -169,19 +169,22 @@ export function buildStreamResult<T>(
         // the `next()` below surfaces it even if nobody reads again.
         if (space) await untilSpaceOrAbort(space, [streamController.signal, signal]);
 
-        // An adapter that ignores the signal would keep yielding, and the
-        // call would still resolve after the caller cancelled it.
-        if (signal?.aborted) throw new LLMError('LLM request aborted', 'aborted');
-
         result = await withChunkIdleTimeout(
-          () => iterator.next(),
+          () => raceAbort(iterator.next(), signal),
           chunkIdleTimeoutMs,
           () => streamController.abort(),
           logger,
         );
       }
+
+      // Some SDKs end an aborted stream without an error, so the end alone doesn't mean the
+      // answer is whole.
+      if (signal?.aborted) throw new LLMError('LLM request aborted', 'aborted');
     } catch (error) {
-      await closeIterator(iterator, streamController);
+      closeIterator(iterator, streamController);
+
+      // Leaving once the whole answer is in cuts nothing off, and the provider has billed it.
+      if (signal?.aborted && accumulation.finished) return complete();
 
       const normalized = normalizeError(error, signal, undefined, maxRetryAfterMs);
 
@@ -198,6 +201,11 @@ export function buildStreamResult<T>(
       return;
     }
 
+    complete();
+  })();
+
+  /** Settles with what has been gathered. */
+  function complete(): void {
     finish();
 
     try {
@@ -217,7 +225,7 @@ export function buildStreamResult<T>(
       // reported the usage failure internally. Just propagate it.
       rejectFinal(error);
     }
-  })();
+  }
 
   return { chunks, finalResult };
 }

@@ -400,3 +400,74 @@ describe('RateLimiter', () => {
     held.release(60);
   });
 });
+
+describe('RateLimiter, wake timer', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An empty bucket refilling 1000 tokens a second. */
+  async function drained(maxQueueMs = 0) {
+    vi.useFakeTimers();
+    const limiter = new RateLimiter({ tokensPerMinute: 60_000, maxQueueMs });
+    const first = await limiter.acquire(60_000);
+    return { limiter, first };
+  }
+
+  const served = (acquired: Promise<{ waitedMs: number }>) => acquired.then((r) => r.waitedMs);
+
+  it('wakes the next waiter on its own schedule once a refund serves the head', async () => {
+    const { limiter, first } = await drained(3000);
+    const head = served(limiter.acquire(8000));
+    const next = served(limiter.acquire(500));
+
+    first.release(52_000);
+    await vi.advanceTimersByTimeAsync(500);
+
+    await expect(head).resolves.toBe(0);
+    await expect(next).resolves.toBe(500);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('wakes the head sooner when a refund covers part of what it needs', async () => {
+    const { limiter, first } = await drained();
+    const head = served(limiter.acquire(8000));
+
+    first.release(54_000);
+    await vi.advanceTimersByTimeAsync(2000);
+
+    await expect(head).resolves.toBe(2000);
+  });
+
+  it('keeps one timer for the queue, and none once a refund empties it', async () => {
+    const { limiter, first } = await drained();
+    const waiting = [limiter.acquire(1000), limiter.acquire(1000), limiter.acquire(1000)];
+
+    expect(vi.getTimerCount()).toBe(1);
+
+    first.release(57_000);
+    await Promise.all(waiting);
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['aborted', 'timed out'])(
+    'reschedules for the next waiter once the head is %s',
+    async (way) => {
+      const { limiter } = await drained(3000);
+      const controller = new AbortController();
+      const head = limiter.acquire(8000, controller.signal).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(2600);
+      const next = served(limiter.acquire(3000));
+
+      if (way === 'aborted') controller.abort();
+      await vi.advanceTimersByTimeAsync(400);
+
+      await expect(head).resolves.toMatchObject({
+        type: way === 'aborted' ? 'aborted' : 'rate_limited',
+      });
+      await expect(next).resolves.toBe(400);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+});
