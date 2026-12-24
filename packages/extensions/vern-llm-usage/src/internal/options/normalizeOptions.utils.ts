@@ -18,6 +18,7 @@ import {
 import type { ResolvedConfig, UsageMiddlewareOptions } from '../../types/index.js';
 
 export const DEFAULT_MAX_PRICE_AGE_DAYS = 90;
+export const DEFAULT_STORE_TIMEOUT_MS = 1000;
 
 export function normalizeOptions(options: UsageMiddlewareOptions): ResolvedConfig {
   // Checked as `unknown` so the guard does not narrow `options`.
@@ -57,6 +58,11 @@ export function normalizeOptions(options: UsageMiddlewareOptions): ResolvedConfi
     timeZone: normalizeTimeZone(options.timeZone),
     onStoreError: normalizeOnStoreError(options.onStoreError),
     store: normalizeStore(options.store),
+    storeTimeoutMs: positiveNumber(
+      options.storeTimeoutMs,
+      'storeTimeoutMs',
+      DEFAULT_STORE_TIMEOUT_MS,
+    ),
     prices: hasPrices ? normalizePrices(options.prices) : undefined,
     priceFor: options.priceFor,
     normalizeModel: options.normalizeModel,

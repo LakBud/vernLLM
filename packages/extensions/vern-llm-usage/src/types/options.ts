@@ -57,6 +57,14 @@ export interface UsageMiddlewareOptions {
    */
   onStoreError?: 'allow' | 'deny';
 
+  /**
+   * The longest a call waits for the store, in milliseconds. A call's `signal` or `deadlineMs` ends
+   * the wait sooner. A reserve still pending follows `onStoreError`, and its hold is released if it
+   * lands later. A commit or release still pending no longer holds back the call, and finishes on
+   * its own. Defaults to 1,000, like the wait vern-llm gives a shared circuit breaker store.
+   */
+  storeTimeoutMs?: number;
+
   /** Where budget spend lives. Defaults to `memoryUsageStore()`, which is per process. */
   store?: UsageStore;
 

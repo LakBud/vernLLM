@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { redisCache } from '../../src/cache.js';
 import { fakeRedisClient } from '../helpers.js';
@@ -71,21 +71,29 @@ describe('redisCache', () => {
     expect(redis.del).toHaveBeenCalledWith('vernllm:cache:k');
   });
 
-  it('rejects a value that is not JSON-serializable instead of writing "undefined" to Redis', async () => {
+  it('skips a value that is not JSON-serializable instead of writing "undefined" to Redis', async () => {
     const redis = fakeRedisClient();
 
-    const cache = redisCache(redis);
-    await expect(cache.set('k', undefined, 60)).rejects.toThrow(TypeError);
-    await expect(cache.set('k', undefined, 60)).rejects.toThrow(/not JSON-serializable/);
+    const cache = redisCache(redis, { logger: 'silent' });
+    await expect(cache.set('k', undefined, 60)).resolves.toBeUndefined();
+    await expect(cache.set('k', () => {}, 60)).resolves.toBeUndefined();
 
     expect(redis.set).not.toHaveBeenCalled();
   });
+});
 
-  it('rejects a function value the same way as undefined', async () => {
+describe('redisCache with a logger that throws', () => {
+  it('still drops the older value', async () => {
     const redis = fakeRedisClient();
+    const warn = vi.fn(() => {
+      throw new Error('logger broke');
+    });
+    const cache = redisCache(redis, { logger: { debug: vi.fn(), warn, error: vi.fn() } });
 
-    const cache = redisCache(redis);
-    await expect(cache.set('k', () => {}, 60)).rejects.toThrow(TypeError);
+    await expect(cache.set('k', new Date(), 60)).rejects.toThrow('logger broke');
+
+    expect(warn).toHaveBeenCalledOnce();
+    expect(redis.del).toHaveBeenCalledWith('vernllm:cache:k');
     expect(redis.set).not.toHaveBeenCalled();
   });
 });

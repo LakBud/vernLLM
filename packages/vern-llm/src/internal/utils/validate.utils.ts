@@ -17,3 +17,10 @@ export function validateRatio(value: number, label: string): void {
     throw new RangeError(`${label} must be a finite number between 0 and 1, got ${value}`);
   }
 }
+
+/** Throws `RangeError` for a `NaN` timeout, which would otherwise pass for one that is off. */
+export function validateTimeoutMs(value: number | undefined, label: string): void {
+  if (Number.isNaN(value)) {
+    throw new RangeError(`${label} must be a number, got NaN`);
+  }
+}

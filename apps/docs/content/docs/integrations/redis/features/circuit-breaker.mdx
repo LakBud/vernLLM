@@ -120,7 +120,9 @@ Redis, so this adapter accepts only the shapes in the options table. Every bad o
 `RangeError`. The rolling window is split into 10 sub buckets, the same as core's. `open()`, `close()`
 and `getFailureBreakdown()` are supported, and like `getState()` they reflect this process's local
 cache, which converges through the subscriber or the poll. `readState()`, used by
-`llm.readCircuitStates()`, asks Redis for the live state instead and refreshes that cache.
+`llm.readCircuitStates()`, asks Redis for the live state instead and refreshes that cache. As in core,
+both report an open circuit past its cooldown as `half-open`, so a router reading health sends it a
+call again. The trial itself still waits for that call.
 
 ## Shutting down
 

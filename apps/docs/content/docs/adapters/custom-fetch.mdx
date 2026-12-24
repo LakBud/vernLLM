@@ -217,7 +217,7 @@ If your provider frames its stream differently, newline-delimited JSON (NDJSON) 
 envelope, for example, override `parseStreamFrames` to split the raw bytes into events yourself:
 
 ```ts title="fromfetch-streaming-ndjson.ts"
-import { VernLLM } from 'vern-llm';
+import { LLMError, VernLLM } from 'vern-llm';
 import { fromFetch } from 'vern-llm/adapters';
 
 const llm = new VernLLM({
@@ -229,6 +229,12 @@ const llm = new VernLLM({
     parseStreamFrames: async function* (chunks) {
       const decoder = new TextDecoder();
       let buffer = '';
+      let done = false;
+      const parse = (line: string) => {
+        const event = JSON.parse(line);
+        if (event.done) done = true; // this provider's end marker
+        return event;
+      };
 
       for await (const chunk of chunks) {
         buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
@@ -238,13 +244,17 @@ const llm = new VernLLM({
         buffer = lines.pop() ?? '';
 
         for (const line of lines) {
-          if (line.trim()) yield JSON.parse(line);
+          if (line.trim()) yield parse(line);
         }
       }
 
       buffer += decoder.decode(); // flush any held-back trailing bytes
 
-      if (buffer.trim()) yield JSON.parse(buffer);
+      if (buffer.trim()) yield parse(buffer);
+
+      if (!done) {
+        throw new LLMError('The stream was cut off', 'network', { code: 'stream_incomplete' });
+      }
     },
     mapStreamEvent: (event) => {
       const parsed = event as { text?: string };
@@ -255,6 +265,15 @@ const llm = new VernLLM({
   model: 'example-model-v1',
 });
 ```
+
+### Cut streams
+
+VernLLM can't tell a cut stream from a finished one here, because it doesn't know how your provider
+marks the end. The default SSE framing accepts a stream that ends without `[DONE]`. If your provider
+sends an end marker, check for it in `parseStreamFrames` and throw when it is missing, as the parser
+above does. For SSE, wrap the exported `parseSseStream` and look for the provider's last event, since
+`[DONE]` itself never reaches you. The same applies to your own [`createStream`](/docs/customization/provider). An
+`LLMError('network')` with code `stream_incomplete` behaves like the one the SDK adapters throw.
 
 ### A different transport for streaming
 

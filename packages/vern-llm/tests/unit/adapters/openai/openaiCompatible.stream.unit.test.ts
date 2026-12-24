@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { fromOpenAICompatible, fromMistral } from '../../../../src/adapters/index.js';
+import { openAIStop } from '../../../helpers.js';
 
 async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
@@ -38,6 +39,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
       fakeOpenAIStream([
         { choices: [{ delta: { refusal: "I can't help with that." } }] },
         { choices: [{ delta: { content: null, refusal: null } }] },
+        openAIStop,
       ]),
     );
     const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
@@ -49,7 +51,10 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
       ),
     );
 
-    expect(chunks).toEqual([{ type: 'refusal', delta: "I can't help with that." }]);
+    expect(chunks).toEqual([
+      { type: 'refusal', delta: "I can't help with that." },
+      { type: 'finish', reason: 'stop' },
+    ]);
   });
 
   it('translates content deltas into text-delta WireStreamChunks', async () => {
@@ -57,6 +62,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
       fakeOpenAIStream([
         { choices: [{ delta: { content: 'Hello, ' } }] },
         { choices: [{ delta: { content: 'world!' } }] },
+        openAIStop,
       ]),
     );
     const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
@@ -75,6 +81,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
     expect(chunks).toEqual([
       { type: 'text-delta', delta: 'Hello, ' },
       { type: 'text-delta', delta: 'world!' },
+      { type: 'finish', reason: 'stop' },
     ]);
   });
 
@@ -97,6 +104,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
             { delta: { tool_calls: [{ index: 0, function: { arguments: 'ty":"NYC"}' } }] } },
           ],
         },
+        openAIStop,
       ]),
     );
     const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
@@ -127,6 +135,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
         name: undefined,
         argumentsDelta: 'ty":"NYC"}',
       },
+      { type: 'finish', reason: 'stop' },
     ]);
   });
 
@@ -140,6 +149,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
           choices: [{ delta: {} }],
           usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
         },
+        openAIStop,
       ]);
     });
     const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
@@ -172,6 +182,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
             prompt_tokens_details: { cache_write_tokens: 10 },
           },
         },
+        openAIStop,
       ]),
     );
     const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
@@ -201,6 +212,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
           choices: [{ delta: {} }],
           usage: { prompt_tokens: 5, completion_tokens: 1, cost: 0.002 },
         },
+        openAIStop,
       ]),
     );
     const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
@@ -224,7 +236,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
     let receivedParams: Record<string, unknown> | undefined;
     const create = vi.fn(async (params: Record<string, unknown>) => {
       receivedParams = params;
-      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }]);
+      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }, openAIStop]);
     });
     const adapted = fromOpenAICompatible(
       { chat: { completions: { create } } },
@@ -246,7 +258,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
     let receivedParams: Record<string, unknown> | undefined;
     const create = vi.fn(async (params: Record<string, unknown>) => {
       receivedParams = params;
-      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }]);
+      return fakeOpenAIStream([{ choices: [{ delta: { content: 'hi' } }] }, openAIStop]);
     });
     const adapted = fromMistral({ chat: { completions: { create } } });
 
@@ -264,7 +276,7 @@ describe('fromOpenAICompatible().chat.completions.createStream', () => {
     let receivedMessages: unknown;
     const create = vi.fn(async (params: Record<string, unknown>) => {
       receivedMessages = params.messages;
-      return fakeOpenAIStream([]);
+      return fakeOpenAIStream([openAIStop]);
     });
     const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
 

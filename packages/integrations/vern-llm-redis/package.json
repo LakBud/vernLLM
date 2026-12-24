@@ -177,14 +177,14 @@
   "size-limit": [
     {
       "path": "dist/index.mjs",
-      "limit": "14.5 KB",
+      "limit": "16 KB",
       "ignore": [
         "vern-llm"
       ]
     },
     {
       "path": "dist/index.cjs",
-      "limit": "15 KB",
+      "limit": "16.5 KB",
       "ignore": [
         "vern-llm"
       ]

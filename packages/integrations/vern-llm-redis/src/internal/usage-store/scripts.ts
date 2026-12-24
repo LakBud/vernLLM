@@ -7,9 +7,12 @@
  *   missing, `0` released.
  * - `exp`: sorted set of hold ids by expiry, swept lazily by the next script.
  *
- * ARGV[1] of every script is `{prefix}:`.
+ * KEYS[1] of every script is `exp`. The other keys are named after it, since a client may put its own
+ * prefix in front of KEYS, as ioredis does with `keyPrefix`, and never in front of ARGV.
  */
 const SERVER_NOW = `
+local expKey = KEYS[1]
+local prefix = string.sub(expKey, 1, -4)
 if redis.replicate_commands then redis.replicate_commands() end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -68,16 +71,17 @@ end
 /**
  * Holds an amount on every scope or none. Before any write it refuses an amount it could not add
  * exactly, and a scope it could not add to, since Redis keeps the writes of a script that fails
- * partway, which would strand a hold no record frees. KEYS: exp, hold, scopes... ARGV: prefix, ttlMs, graceMs,
- * nanoUsd, tokens, then per scope unit ('u'|'t'), limit, resetsAtMs.
+ * partway, which would strand a hold no record frees. A hold that is already there is a repeat of the
+ * same command, which ioredis sends again when it reconnects before the reply, so it is answered
+ * and not held twice. KEYS: exp, hold, scopes... ARGV: ttlMs, graceMs, nanoUsd, tokens, then per
+ * scope unit ('u'|'t'), limit, resetsAtMs.
  * Returns `{1, used1, used2, ...}`, each scope's spend plus holds after this hold, or
  * `{0, scopeIndex, remaining}` for the first scope without room.
  */
 export const RESERVE_SCRIPT = `${SERVER_NOW}
-local expKey, rkey = KEYS[1], KEYS[2]
-local prefix = ARGV[1]
-local ttl, grace = tonumber(ARGV[2]), tonumber(ARGV[3])
-local nanoUsd, tokens = tonumber(ARGV[4]), tonumber(ARGV[5])
+local rkey = KEYS[2]
+local ttl, grace = tonumber(ARGV[1]), tonumber(ARGV[2])
+local nanoUsd, tokens = tonumber(ARGV[3]), tonumber(ARGV[4])
 local count = #KEYS - 2
 ${WHOLE}
 if not (whole(nanoUsd) and whole(tokens)) then
@@ -86,9 +90,22 @@ end
 ${SWEEP}
 sweep()
 
+-- Each scope's spend plus holds, as they are now.
+local function held()
+  local reply = { 1 }
+  for i = 1, count do
+    local usd = ARGV[4 + (i - 1) * 3 + 1] == 'u'
+    local v = redis.call('HMGET', KEYS[2 + i], usd and 'su' or 'st', usd and 'ru' or 'rt')
+    reply[i + 1] = (tonumber(v[1]) or 0) + (tonumber(v[2]) or 0)
+  end
+  return reply
+end
+
+if redis.call('EXISTS', rkey) == 1 then return held() end
+
 for i = 1, count do
   local skey = KEYS[2 + i]
-  local base = 5 + (i - 1) * 3
+  local base = 4 + (i - 1) * 3
   local unit, limit = ARGV[base + 1], tonumber(ARGV[base + 2])
   local v = redis.pcall('HMGET', skey, 'su', 'st', 'ru', 'rt')
   if v.err then
@@ -109,26 +126,22 @@ for i = 1, count do
 end
 
 redis.call('HSET', rkey, 'u', nanoUsd, 't', tokens, 'n', count)
-local reply = { 1 }
 for i = 1, count do
   local skey = KEYS[2 + i]
-  local resetsAt = tonumber(ARGV[5 + (i - 1) * 3 + 3])
+  local resetsAt = tonumber(ARGV[4 + (i - 1) * 3 + 3])
   redis.call('HINCRBY', skey, 'ru', nanoUsd)
   redis.call('HINCRBY', skey, 'rt', tokens)
   redis.call('PEXPIREAT', skey, resetsAt + grace)
   redis.call('HSET', rkey, 's' .. i, skey, 'e' .. i, resetsAt + grace)
-  local unit = ARGV[5 + (i - 1) * 3 + 1]
-  local v = redis.call('HMGET', skey, unit == 'u' and 'su' or 'st', unit == 'u' and 'ru' or 'rt')
-  reply[i + 1] = (tonumber(v[1]) or 0) + (tonumber(v[2]) or 0)
 end
 redis.call('PEXPIRE', rkey, ttl + grace)
 redis.call('ZADD', expKey, now + ttl, string.sub(rkey, #prefix + 3))
-return reply
+return held()
 `;
 
 /**
  * Frees a hold and, for a commit, adds the real spend, even after the hold expired.
- * KEYS: exp, hold. ARGV: prefix, id, record ('1' to add spend), nanoUsd, tokens.
+ * KEYS: exp, hold. ARGV: id, record ('1' to add spend), nanoUsd, tokens.
  * Returns 1 when it applied, 2 when this same settle already applied, 3 for a commit that found a
  * scope missing before its window ended, so a budget lost the spend, and 0 when it could not
  * apply: a hold the store no longer has, or a commit for a hold that was released.
@@ -144,10 +157,10 @@ return reply
  * which a repeat answers from.
  */
 export const SETTLE_SCRIPT = `${SERVER_NOW}
-local expKey, rkey = KEYS[1], KEYS[2]
-local prefix, id = ARGV[1], ARGV[2]
-local record = ARGV[3] == '1'
-local nanoUsd, tokens = tonumber(ARGV[4]), tonumber(ARGV[5])
+local rkey = KEYS[2]
+local id = ARGV[1]
+local record = ARGV[2] == '1'
+local nanoUsd, tokens = tonumber(ARGV[3]), tonumber(ARGV[4])
 ${WHOLE}
 if record and not (whole(nanoUsd) and whole(tokens)) then
   return redis.error_reply('usage store: commit amounts must be whole numbers of at least 0')
@@ -234,10 +247,9 @@ export function parseSettle(reply: unknown): boolean {
   throw new Error(`Unexpected usage store script reply: ${JSON.stringify(reply)}`);
 }
 
-/** Reads a scope. KEYS: exp, scope. ARGV: prefix. Returns spent and reserved, nano dollars then tokens. */
+/** Reads a scope. KEYS: exp, scope. Returns spent and reserved, nano dollars then tokens. */
 export const READ_SCRIPT = `${SERVER_NOW}
-local expKey, skey = KEYS[1], KEYS[2]
-local prefix = ARGV[1]
+local skey = KEYS[2]
 ${SWEEP}
 sweep()
 

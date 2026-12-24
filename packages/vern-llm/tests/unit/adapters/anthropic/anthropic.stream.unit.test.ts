@@ -1,6 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { type AnthropicClient, fromAnthropic } from '../../../../src/adapters/index.js';
+import { anthropicStop } from '../../../helpers.js';
+
+import type { WireStreamChunk } from '../../../../src/types/index.js';
 
 async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
@@ -50,7 +53,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello, ' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'world!' } },
       { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', usage: { output_tokens: 3 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
       { type: 'message_stop' },
     ]);
     const adapted = fromAnthropic(client);
@@ -65,6 +68,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
     expect(chunks).toEqual([
       { type: 'text-delta', delta: 'Hello, ' },
       { type: 'text-delta', delta: 'world!' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -83,7 +87,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       { type: 'content_block_start', index: 0, content_block: { type: 'text' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } },
       { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', usage: { output_tokens: 1 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
       { type: 'message_stop' },
     ]);
     const adapted = fromAnthropic(client);
@@ -114,7 +118,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
           },
         },
       },
-      { type: 'message_delta', usage: { output_tokens: 2 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
       { type: 'message_stop' },
     ]);
 
@@ -161,21 +165,33 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       expect(chunks.map((chunk) => chunk.type)).toEqual(['refusal', 'finish', 'usage']);
     });
 
-    it.each([['end_turn'], [null], [undefined]])(
-      'yields no refusal chunk for stop_reason %s',
-      async (stopReason) => {
-        const chunks = await run([
-          { type: 'message_start', message: { usage: { input_tokens: 5 } } },
-          {
-            type: 'message_delta',
-            delta: { stop_reason: stopReason },
-            usage: { output_tokens: 2 },
-          },
-        ]);
+    const events = (stopReason: string | null | undefined) => [
+      { type: 'message_start', message: { usage: { input_tokens: 5 } } },
+      { type: 'message_delta', delta: { stop_reason: stopReason }, usage: { output_tokens: 2 } },
+    ];
 
-        expect(chunks.map((chunk) => chunk.type)).toEqual(
-          stopReason ? ['finish', 'usage'] : ['usage'],
-        );
+    it('yields no refusal chunk for stop_reason end_turn', async () => {
+      const chunks = await run(events('end_turn'));
+
+      expect(chunks.map((chunk) => chunk.type)).toEqual(['finish', 'usage']);
+    });
+
+    it.each([[null], [undefined]])(
+      'yields no refusal chunk, then fails as cut off, for stop_reason %s',
+      async (stopReason) => {
+        const { client } = makeFakeStreamingAnthropicClient(events(stopReason));
+        const chunks: WireStreamChunk[] = [];
+        const read = async () => {
+          for await (const chunk of fromAnthropic(client).chat.completions.createStream!(
+            { model: 'claude-x', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] },
+            { signal: new AbortController().signal },
+          )) {
+            chunks.push(chunk);
+          }
+        };
+
+        await expect(read()).rejects.toMatchObject({ code: 'stream_incomplete' });
+        expect(chunks.map((chunk) => chunk.type)).toEqual(['usage']);
       },
     );
   });
@@ -184,7 +200,9 @@ describe('fromAnthropic().chat.completions.createStream', () => {
     const run = async (start: unknown, delta: unknown) => {
       const events = [
         ...(start === undefined ? [] : [{ type: 'message_start', message: { usage: start } }]),
-        ...(delta === undefined ? [] : [{ type: 'message_delta', usage: delta }]),
+        delta === undefined
+          ? anthropicStop
+          : { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: delta },
         { type: 'message_stop' },
       ];
       const { client } = makeFakeStreamingAnthropicClient(events as never);
@@ -267,7 +285,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
     it('keeps the start counts when message_delta has no usage key at all', async () => {
       const { client } = makeFakeStreamingAnthropicClient([
         { type: 'message_start', message: { usage: start } },
-        { type: 'message_delta' },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
         { type: 'message_stop' },
       ] as never);
 
@@ -290,7 +308,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       { type: 'content_block_start', index: 0, content_block: { type: 'text' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } },
       { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', usage: {} },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: {} },
       { type: 'message_stop' },
     ]);
     const adapted = fromAnthropic(client);
@@ -316,7 +334,11 @@ describe('fromAnthropic().chat.completions.createStream', () => {
           { type: 'content_block_start', index: 0, content_block: { type: 'text' } },
           { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } },
           { type: 'content_block_stop', index: 0 },
-          { type: 'message_delta', usage: { output_tokens: 1 } },
+          {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: 1 },
+          },
           { type: 'message_stop' },
         ]),
         response: {
@@ -351,7 +373,11 @@ describe('fromAnthropic().chat.completions.createStream', () => {
           { type: 'content_block_start', index: 0, content_block: { type: 'text' } },
           { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } },
           { type: 'content_block_stop', index: 0 },
-          { type: 'message_delta', usage: { output_tokens: 1 } },
+          {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: 1 },
+          },
           { type: 'message_stop' },
         ]),
         response: { headers: { get: () => null } },
@@ -379,7 +405,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       { type: 'ping' },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: ', world!' } },
       { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', usage: { output_tokens: 3 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
       { type: 'message_stop' },
     ]);
     const adapted = fromAnthropic(client);
@@ -395,6 +421,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       { type: 'text-delta', delta: 'Hello' },
       { type: 'ping' },
       { type: 'text-delta', delta: ', world!' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -426,7 +453,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
         delta: { type: 'input_json_delta', partial_json: 'ty":"NYC"}' },
       },
       { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', usage: { output_tokens: 4 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } },
     ]);
     const adapted = fromAnthropic(client);
 
@@ -455,6 +482,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       { type: 'tool_call_delta', index: 0, id: 'toolu_1', name: 'get_weather' },
       { type: 'tool_call_delta', index: 0, argumentsDelta: '{"ci' },
       { type: 'tool_call_delta', index: 0, argumentsDelta: 'ty":"NYC"}' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -485,7 +513,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
         index: 0,
         delta: { type: 'input_json_delta', partial_json: '"42"}' },
       },
-      { type: 'message_delta', usage: { output_tokens: 2 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
     ]);
     const adapted = fromAnthropic(client);
 
@@ -507,6 +535,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
     expect(chunks).toEqual([
       { type: 'text-delta', delta: '{"answer":' },
       { type: 'text-delta', delta: '"42"}' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -550,7 +579,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
         index: 1,
         delta: { type: 'input_json_delta', partial_json: '{"answer":"42"}' },
       },
-      { type: 'message_delta', usage: { output_tokens: 2 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
     ]);
     const adapted = fromAnthropic(client);
 
@@ -574,6 +603,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
     // "Sure, I'll extract that.{"answer":"42"}", which isn't valid JSON.
     expect(chunks).toEqual([
       { type: 'text-delta', delta: '{"answer":"42"}' },
+      { type: 'finish', reason: 'stop' },
       {
         type: 'usage',
         usage: {
@@ -599,7 +629,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
         index: 0,
         delta: { type: 'input_json_delta', partial_json: '{"answer":"42"}' },
       },
-      { type: 'message_delta', usage: { output_tokens: 2 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
     ]);
     const adapted = fromAnthropic(client);
 
@@ -624,7 +654,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
   it('rejects with LLMError(validation) when the stream ends without emitting the forced tool or any text-delta', async () => {
     const { client } = makeFakeStreamingAnthropicClient([
       { type: 'message_start', message: { usage: { input_tokens: 5 } } },
-      { type: 'message_delta', usage: { output_tokens: 0 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 0 } },
     ]);
     const adapted = fromAnthropic(client);
 
@@ -684,7 +714,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
       { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } },
       { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', usage: { output_tokens: 1 } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
       { type: 'message_stop' },
     ]);
     const adapted = fromAnthropic(client);

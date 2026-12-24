@@ -33,7 +33,6 @@ import {
   fromStepFun,
   fromMiniMax,
   fromLambdaLabs,
-  fromSnowflakeCortex,
   fromAnyscale,
   fromLepton,
   fromInferenceNet,
@@ -42,6 +41,7 @@ import {
   from01AI,
 } from '../../../../src/adapters/index.js';
 import { readRateLimitHint } from '../../../../src/internal/utils/rate-limit/rateLimitHint.utils.js';
+import { openAIStop } from '../../../helpers.js';
 
 describe('fromOpenAICompatible and its aliases', () => {
   it('delegates create() to the underlying client, forwarding params/options untouched for string content', async () => {
@@ -336,6 +336,7 @@ describe('fromOpenAICompatible and its aliases', () => {
       const create = vi.fn(async () => ({
         async *[Symbol.asyncIterator]() {
           yield { choices: [{ delta: { content: 'ok' } }] };
+          yield openAIStop;
         },
       }));
       const adapted = fromOpenAICompatible({ chat: { completions: { create } } });
@@ -440,7 +441,6 @@ describe('fromOpenAICompatible and its aliases', () => {
     ['fromStepFun', fromStepFun],
     ['fromMiniMax', fromMiniMax],
     ['fromLambdaLabs', fromLambdaLabs],
-    ['fromSnowflakeCortex', fromSnowflakeCortex],
     ['fromAnyscale', fromAnyscale],
     ['fromLepton', fromLepton],
     ['fromInferenceNet', fromInferenceNet],

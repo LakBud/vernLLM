@@ -282,13 +282,7 @@ export class RateLimiter implements RateLimiterAdapter {
         },
         reject: (error) => {
           cleanup();
-
-          // The removed waiter may have been the head a wake was scheduled for, so drain now rather
-          // than waiting on a stale timer.
-          if (this.wakeTimer) {
-            clearTimeout(this.wakeTimer);
-            this.wakeTimer = undefined;
-          }
+          // The removed waiter may have been the head, so the ones behind it may fit now.
           this.drain();
 
           rejectPromise(error);
@@ -353,8 +347,15 @@ export class RateLimiter implements RateLimiterAdapter {
     return { ok: true };
   }
 
-  /** Drains the queue head first. Stops at the first waiter that still can't proceed, so no one is starved out of turn. */
+  /**
+   * Drains the queue head first. Stops at the first waiter that still can't proceed, so no one is
+   * starved out of turn.
+   */
   private drain(): void {
+    // A pending wake was timed for the head and bucket levels of an earlier drain, so it could now
+    // be far too late. Whatever still waits is timed again below.
+    clearTimeout(this.wakeTimer);
+
     while (this.queue.length > 0) {
       const waiter = this.queue[0] as Waiter;
       const attempt = this.tryAcquireBuckets(waiter.estimatedTokens);
@@ -377,10 +378,9 @@ export class RateLimiter implements RateLimiterAdapter {
 
   /**
    * Schedules one recheck for when the bucket blocking the head should have capacity. No-op for a
-   * concurrency block or while a wake is pending.
+   * concurrency block. Only `drain()` calls it, after clearing the previous one.
    */
   private scheduleWake(reason: RateLimitReason, estimatedTokens: number): void {
-    if (this.wakeTimer) return;
     if (reason === 'concurrency') return;
 
     const bucket = this.buckets.find((entry) => entry.reason === reason)?.bucket;
@@ -396,10 +396,7 @@ export class RateLimiter implements RateLimiterAdapter {
     // just reschedules.
     const delay = Math.min(Math.max(1, Math.ceil(ms)), MAX_TIMER_DELAY_MS);
 
-    this.wakeTimer = setTimeout(() => {
-      this.wakeTimer = undefined;
-      this.drain();
-    }, delay);
+    this.wakeTimer = setTimeout(() => this.drain(), delay);
   }
 
   /**

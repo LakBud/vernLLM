@@ -152,7 +152,7 @@ which target answered, usage carries the call's `context`, and a failure carries
 3. **Isolate every target.** Each provider gets its own retries, breaker, limiter, and budget, and
    none are inherited.
 4. **Never choose for you.** VernLLM runs the order you give it and never reorders on its own.
-5. **Fail open where it's safe, closed where it isn't.** A broken cache only costs speed. A broken
+5. **Fail open where it's safe, closed where it isn't.** A failed cache read or write only costs speed. A broken
    rate limiter stops calls instead of flooding a provider.
 6. **Report, don't interfere.** Events are fire and forget, so a throwing handler can never change
    what a call does.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { LLMError, type WireStreamChunk } from '../../../../src/index.js';
+import { LLMError, type VernLLMOptions, type WireStreamChunk } from '../../../../src/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
 import { createMockStreamingClient, drain, isPending } from '../../../helpers.js';
 
@@ -376,6 +376,54 @@ describe('VernLLM.call, stream: true, per-chunk idle timeout', () => {
 
     const [, options] = createStream.mock.calls[0] as [unknown, { signal: AbortSignal }];
     expect(options.signal.aborted).toBe(true);
+  });
+});
+
+describe('VernLLM.call, stream: true, a client that ignores its signal and stalls', () => {
+  /** Yields `head`, then never settles another pull. A generator's `return()` waits for that pull too. */
+  function stallingLlm(head: WireStreamChunk, options: Partial<VernLLMOptions>) {
+    const { client, createStream } = createMockStreamingClient([[]]);
+    createStream.mockImplementation(async function* () {
+      yield head;
+      await new Promise(() => {});
+    });
+
+    return new VernLLM({
+      client,
+      model: 'm',
+      maxRetries: 0,
+      rateLimit: { maxConcurrent: 1 },
+      ...options,
+    });
+  }
+
+  const text: WireStreamChunk = { type: 'text-delta', delta: 'hi' };
+
+  it('settles on an idle timeout and frees the slot for the next call', async () => {
+    const llm = stallingLlm(text, { chunkIdleTimeoutMs: 20 });
+
+    for (let call = 0; call < 2; call++) {
+      const { finalResult } = await llm.call({ userContent: 'hi', stream: true });
+      await expect(finalResult).rejects.toMatchObject({ type: 'timeout', code: 'idle_timeout' });
+    }
+  });
+
+  it.each([
+    ['after content', text],
+    ['after a ping, before any content', { type: 'ping' } as WireStreamChunk],
+  ])('settles on an abort %s and frees the slot for the next call', async (_label, head) => {
+    const llm = stallingLlm(head, { chunkIdleTimeoutMs: 0 });
+
+    for (let call = 0; call < 2; call++) {
+      const controller = new AbortController();
+      const { finalResult } = await llm.call({
+        userContent: 'hi',
+        stream: true,
+        signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(), 5);
+      await expect(finalResult).rejects.toMatchObject({ type: 'aborted' });
+    }
   });
 });
 

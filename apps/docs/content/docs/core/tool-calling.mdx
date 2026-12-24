@@ -745,7 +745,7 @@ provider's native mechanism:
 
 <Callout>
   Gemini 3 and later provide a native call ID for each function call. On earlier models, VernLLM's
-  Gemini adapter synthesizes a unique ID when the same tool is called more than once in a turn, so
-  parallel calls can still be told apart when results come back. Function responses use the original
-  function name associated with each tool call.
+  Gemini adapter synthesizes an ID for every call, unique across turns, so calls can be told apart
+  when results come back. Function responses use the original function name associated with each
+  tool call.
 </Callout>

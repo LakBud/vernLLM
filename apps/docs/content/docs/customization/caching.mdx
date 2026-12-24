@@ -76,3 +76,8 @@ const llm = new VernLLM({ client: openai, model: 'gpt-4o', cache: new UpstashCac
   broken `set`/`delete` is swallowed. Either way the failure is reported via `logger.warn`, not
   silently ignored, so configure a `logger` if you want visibility into a misbehaving adapter.
 </Callout>
+
+<Callout>
+  A `get` or `set` that hangs behaves differently from one that throws, see [Slow or failing
+  caches](/docs/core/caching#slow-or-failing-caches) in Core.
+</Callout>

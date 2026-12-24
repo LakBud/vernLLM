@@ -88,7 +88,8 @@ The hold is what a budget counts while the call is in flight. It is priced at th
 ## When the store fails
 
 `settle` and `release` resolve to `{ fields, stored }`. `stored` is `false` when the store did not
-confirm the write, such as Redis being down. The call is already counted in `totals()`, but the
+confirm the write, such as Redis being down or not answering within
+[`storeTimeoutMs`](/docs/extensions/usage/features/budgets#when-the-store-fails). The call is already counted in `totals()`, but the
 shared budget may not have its spend: a write that never reached the store did not add it, while one
 that lost only its reply did.
 

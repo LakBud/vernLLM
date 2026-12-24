@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { fromGemini, type GeminiClient } from '../../../../src/adapters/index.js';
+import { geminiStop } from '../../../helpers.js';
 
 async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
@@ -44,11 +45,16 @@ function makeFakeStreamingGeminiClient(chunks: unknown[], onReturn?: () => void 
   };
 }
 
+/** Matches an id VernLLM made for a call the provider sent none for. */
+const madeId = (name: string) =>
+  expect.stringMatching(new RegExp(`^${name}_[0-9a-f]{16}$`)) as string;
+
 describe('fromGemini().chat.completions.createStream', () => {
   it('translates part.text into text-delta WireStreamChunks', async () => {
     const { client } = makeFakeStreamingGeminiClient([
       { candidates: [{ content: { parts: [{ text: 'Hello, ' }] } }] },
       { candidates: [{ content: { parts: [{ text: 'world!' }] } }] },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -66,12 +72,14 @@ describe('fromGemini().chat.completions.createStream', () => {
     expect(chunks).toEqual([
       { type: 'text-delta', delta: 'Hello, ' },
       { type: 'text-delta', delta: 'world!' },
+      { type: 'finish', reason: 'stop' },
     ]);
   });
 
   it('defaults arguments to "{}" and id to undefined when a streamed functionCall has no args, name, or native id', async () => {
     const { client } = makeFakeStreamingGeminiClient([
       { candidates: [{ content: { parts: [{ functionCall: {} }] } }] },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -103,6 +111,7 @@ describe('fromGemini().chat.completions.createStream', () => {
           },
         ],
       },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -127,11 +136,12 @@ describe('fromGemini().chat.completions.createStream', () => {
       {
         type: 'tool_call_delta',
         index: 0,
-        id: 'get_weather#0',
+        id: madeId('get_weather'),
         name: 'get_weather',
         argumentsDelta: '{"city":"NYC"}',
         complete: true,
       },
+      { type: 'finish', reason: 'stop' },
     ]);
   });
 
@@ -148,6 +158,7 @@ describe('fromGemini().chat.completions.createStream', () => {
           },
         ],
       },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -185,6 +196,7 @@ describe('fromGemini().chat.completions.createStream', () => {
           },
         ],
       },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -208,7 +220,8 @@ describe('fromGemini().chat.completions.createStream', () => {
     const ids = chunks
       .filter((c) => c.type === 'tool_call_delta')
       .map((c) => (c as { id?: string }).id);
-    expect(ids).toEqual(['get_weather#0', 'get_weather#1']);
+    expect(ids).toEqual([madeId('get_weather'), madeId('get_weather')]);
+    expect(new Set(ids).size).toBe(2);
   });
 
   it('emits a single usage WireStreamChunk after the stream completes, from the last chunk carrying usageMetadata', async () => {
@@ -221,6 +234,7 @@ describe('fromGemini().chat.completions.createStream', () => {
         candidates: [{ content: { parts: [{ text: ' there' }] } }],
         usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 },
       },
+      geminiStop,
     ]);
     const adapted = fromGemini(client);
 
@@ -254,6 +268,7 @@ describe('fromGemini().chat.completions.createStream', () => {
           totalTokenCount: 102,
         },
       },
+      geminiStop,
     ]);
 
     const chunks = await collect(

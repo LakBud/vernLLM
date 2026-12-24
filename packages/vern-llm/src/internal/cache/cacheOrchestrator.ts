@@ -6,6 +6,7 @@ import { onEarlyExit } from '../execution/utils/stream/earlyExit.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
 import { errorMessage, logError } from '../utils/logger.utils.js';
 import { createInFlightRegistry } from './utils/inFlightRegistry.utils.js';
+import { createPendingWrites } from './utils/pendingWrites.utils.js';
 import { buildReplayChunks, buildReplayChunksFromPromise } from './utils/replay.utils.js';
 import {
   abortableChunks,
@@ -27,29 +28,57 @@ export class CacheOrchestrator {
   private readonly inFlight = createInFlightRegistry<unknown>();
   /** The shared abort owned by each in-flight promise's participants. */
   private readonly sharedAborts = new WeakMap<Promise<unknown>, SharedAbort>();
+  private readonly writes = createPendingWrites({
+    set: async (key, value, ttl) => this.cache.set(key, value, ttl),
+    remove: (key) => this.removeKey(key),
+    onError: (error) => this.logger.warn(`[VernLLM] cache write failed: ${errorMessage(error)}`),
+  });
 
   constructor(
     private readonly cache: CacheAdapter<unknown>,
     private readonly logger: Logger,
   ) {}
 
-  /** Resolves a cache key through the adapter when it supports normalization. */
-  async resolveCacheKey(key: string): Promise<string> {
-    return this.cache.resolveKey ? await this.cache.resolveKey(key) : key;
+  /**
+   * Resolves a cache key through the adapter when it supports normalization. `signal` ends this
+   * caller's wait.
+   */
+  async resolveCacheKey(key: string, signal?: AbortSignal): Promise<string> {
+    return this.cache.resolveKey ? await raceAbort(this.cache.resolveKey(key), signal) : key;
   }
 
   /**
    * Removes a cached response by key when the configured cache adapter
    * supports deletion. Cache invalidation is the caller's responsibility;
-   * only the application knows when cached data is stale.
+   * only the application knows when cached data is stale. A write this instance still has pending
+   * for the key can't bring the value back.
    */
   async deleteCache(key: string): Promise<void> {
     if (!this.cache.delete) return;
 
+    let resolvedKey: string;
     try {
-      await this.cache.delete(await this.resolveCacheKey(key));
+      resolvedKey = await this.resolveCacheKey(key);
     } catch (error) {
       this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
+      return;
+    }
+
+    // Deleting first could let the write land afterwards and bring the value back.
+    await this.writes.retire(resolvedKey);
+    await this.removeKey(resolvedKey);
+  }
+
+  /** Deletes an already resolved key, logging instead of throwing. Resolves to whether it did. */
+  private async removeKey(key: string): Promise<boolean> {
+    if (!this.cache.delete) return false;
+
+    try {
+      await this.cache.delete(key);
+      return true;
+    } catch (error) {
+      this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
+      return false;
     }
   }
 
@@ -71,7 +100,8 @@ export class CacheOrchestrator {
   /**
    * Resolves `params.cacheKey` and reads the cache under that key in one
    * step. Shared by `runCached` and `runCachedStream`, which otherwise
-   * duplicated this exact prefix.
+   * duplicated this exact prefix. A miss while the answer is still being written is a hit.
+   * Each caller reads for itself, so its `signal` ends only its own wait.
    */
   private async resolveKeyAndReadCache<P extends { cacheKey: string }>(
     params: P,
@@ -80,7 +110,10 @@ export class CacheOrchestrator {
     const resolvedParams: P =
       resolvedKey === params.cacheKey ? params : { ...params, cacheKey: resolvedKey };
 
-    return { resolvedParams, cached: await this.getCached(resolvedKey) };
+    // Taken before the read too: the write can finish while a read that missed is on its way back.
+    const check = this.writes.reader(resolvedKey);
+
+    return { resolvedParams, cached: check(await this.getCached(resolvedKey)) };
   }
 
   /** The shared in-flight promise for `key`, if any, so callers can wait for it to settle. */
@@ -135,7 +168,10 @@ export class CacheOrchestrator {
    * @returns The cached value on a hit, or `fn()`'s result on a miss.
    */
   async runCached<T>(params: InternalCacheParams<T>): Promise<T> {
-    const { resolvedParams, cached } = await this.resolveKeyAndReadCache(params);
+    const { resolvedParams, cached } = await raceAbort(
+      this.resolveKeyAndReadCache(params),
+      params.signal,
+    );
 
     if (cached.hit) {
       params.onOutcome?.('hit');
@@ -159,7 +195,7 @@ export class CacheOrchestrator {
    */
   async runFresh<T>(params: InternalCacheParams<T> & { signal: AbortSignal }): Promise<T> {
     params.assertCanRun?.();
-    const cacheKey = await this.resolveCacheKey(params.cacheKey);
+    const cacheKey = await this.resolveCacheKey(params.cacheKey, params.signal);
 
     return withReservedUsage(
       params,
@@ -172,9 +208,14 @@ export class CacheOrchestrator {
 
   /**
    * Creates and registers the shared work synchronously, so a concurrent caller always sees it in
-   * time to join. `start` runs it at most once.
+   * time to join. `start` runs it at most once, and hands `onStart` a way to reach the work while
+   * it still runs.
    */
-  private createShared<V>(key: string, run: (signal: AbortSignal) => Promise<V>) {
+  private createShared<V>(
+    key: string,
+    run: (signal: AbortSignal) => Promise<V>,
+    onStart: InternalCacheParams<V>['onStart'],
+  ) {
     const shared = createSharedAbort();
     const { promise, resolve: resolveShared, reject: rejectShared } = createDeferred<V>();
 
@@ -190,6 +231,7 @@ export class CacheOrchestrator {
       started = true;
       const running = run(shared.signal);
       running.then(resolveShared, rejectShared);
+      onStart?.(() => (shared.running ? promise : undefined));
       return running;
     };
 
@@ -220,6 +262,7 @@ export class CacheOrchestrator {
     const { shared, promise, start, onTriggerFailed } = this.createShared<T>(
       params.cacheKey,
       (signal) => this.runAndCache(params, signal),
+      params.onStart,
     );
     const release = shared.join();
 
@@ -245,12 +288,15 @@ export class CacheOrchestrator {
   /** Runs `fn` and writes its result to the cache. */
   private async runAndCache<T>(params: InternalCacheParams<T>, signal: AbortSignal): Promise<T> {
     const result = await params.fn(signal);
-    await this.writeCache(params.cacheKey, result, params.ttl);
+    this.writeCache(params.cacheKey, result, params.ttl);
     return result;
   }
 
-  /** Writes to the cache, logging instead of throwing on adapter failure. */
-  private async writeCache(key: string, value: unknown, ttl: number): Promise<void> {
+  /**
+   * Writes to the cache without holding back the answer, logging instead of throwing on adapter
+   * failure. Call it before handing `value` to a caller, who may change it.
+   */
+  private writeCache(key: string, value: unknown, ttl: number): void {
     // Never handed to the adapter: a custom one could turn a NaN expiry into
     // an entry that is never evicted. The warning is the only sign the
     // caller gets that nothing is being cached.
@@ -261,11 +307,7 @@ export class CacheOrchestrator {
       return;
     }
 
-    try {
-      await this.cache.set(key, value, ttl);
-    } catch (error) {
-      this.logger.warn(`[VernLLM] cache write failed: ${errorMessage(error)}`);
-    }
+    this.writes.track(key, value, ttl);
   }
 
   /**
@@ -278,7 +320,10 @@ export class CacheOrchestrator {
     params: InternalCacheStreamParams<T>,
     hasTools: boolean,
   ): Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> }> {
-    const { resolvedParams, cached } = await this.resolveKeyAndReadCache(params);
+    const { resolvedParams, cached } = await raceAbort(
+      this.resolveKeyAndReadCache(params),
+      params.signal,
+    );
 
     if (cached.hit) {
       params.onOutcome?.('hit');
@@ -314,7 +359,7 @@ export class CacheOrchestrator {
     params: InternalCacheStreamParams<T> & { signal: AbortSignal },
   ): Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> }> {
     params.assertCanRun?.();
-    const cacheKey = await this.resolveCacheKey(params.cacheKey);
+    const cacheKey = await this.resolveCacheKey(params.cacheKey, params.signal);
     const left = new AbortController();
     const signal = AbortSignal.any([params.signal, left.signal]);
 
@@ -322,9 +367,9 @@ export class CacheOrchestrator {
       params,
       async () => {
         const opened = await params.openStream(signal);
-        const finalResult = opened.finalResult.then(async (value) => {
+        const finalResult = opened.finalResult.then((value) => {
           // Failed calls aren't cached, matching `runAndCache`.
-          await this.writeCache(cacheKey, value, params.ttl);
+          this.writeCache(cacheKey, value, params.ttl);
           return value;
         });
 
@@ -350,14 +395,17 @@ export class CacheOrchestrator {
     let openedStream: Promise<Opened> | undefined;
 
     const openShared = (signal: AbortSignal): Promise<Opened> => {
-      openedStream ??= params.openStream(signal).then((opened) => ({
-        chunks: opened.chunks,
-        finalResult: opened.finalResult.then(async (value) => {
+      openedStream ??= params.openStream(signal).then((opened) => {
+        const finalResult = opened.finalResult.then((value) => {
           // Failed calls aren't cached, matching `runAndCache`.
-          await this.writeCache(params.cacheKey, value, params.ttl);
+          this.writeCache(params.cacheKey, value, params.ttl);
           return value;
-        }),
-      }));
+        });
+        // Before any caller reacts, so none of them sees the stream as still running.
+        void finalResult.then(shared.settle, shared.settle);
+
+        return { chunks: opened.chunks, finalResult };
+      });
 
       return openedStream;
     };
@@ -365,6 +413,7 @@ export class CacheOrchestrator {
     const { shared, promise, start, onTriggerFailed } = this.createShared<T>(
       params.cacheKey,
       async (signal) => (await openShared(signal)).finalResult,
+      params.onStart,
     );
     const release = shared.join();
 

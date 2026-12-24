@@ -2,6 +2,7 @@ import { RollingRatio } from './internal/rollingRatio.js';
 import {
   attributeFailure,
   buildCooldownBackoff,
+  claimOf,
   claimsCurrentTrial,
   keyFor,
   newBucket,
@@ -19,6 +20,12 @@ import type { MiddlewareStateBag } from './types/middleware.js';
 export interface CircuitBreakerCallContext {
   requestId: string;
   state: MiddlewareStateBag;
+  /**
+   * Identifies one admission: the same object on `assertClosed` and on the outcome or release that
+   * follows. One call has several when it hedges or falls back, all sharing one `state`, so track a
+   * trial slot by this. Set on every call VernLLM makes to a breaker during a call.
+   */
+  claim?: object;
   signal?: AbortSignal;
   /** Omitted for calls before any attempt exists, like `assertClosed`'s pre-dispatch check. */
   attempt?: number;
@@ -241,7 +248,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
    * recreated with no history and a per bucket generation would restart.
    */
   private generation = 0;
-  /** Each call's generation at admission, keyed by its `state`, so its outcome can be told apart from a later generation's. */
+  /** Each admission's generation, keyed by its claim, so its outcome can be told apart from a later generation's. */
   private readonly admittedInGeneration = new WeakMap<object, number>();
 
   constructor(options: CircuitBreakerOptions = {}) {
@@ -290,7 +297,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
         failures: 0,
         holders: new WeakSet(),
       };
-      if (context) bucket.trial.holders.add(context.state);
+      if (context) bucket.trial.holders.add(claimOf(context));
       this.markAdmitted(context);
       this.transition(bucket, 'half-open', model, context);
       return;
@@ -306,7 +313,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     }
 
     bucket.trial.slotsRemaining -= 1;
-    if (context) bucket.trial.holders.add(context.state);
+    if (context) bucket.trial.holders.add(claimOf(context));
     this.markAdmitted(context);
   }
 
@@ -322,7 +329,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket.trial, context)) {
       // Outcome recorded, so this call's permit is spent: a later
       // `releaseTrial` for the same call must not hand its slot back.
-      if (context) bucket.trial.holders.delete(context.state);
+      if (context) bucket.trial.holders.delete(claimOf(context));
       bucket.trial.successes += 1;
       this.settleTrialIfComplete(bucket, model, context);
       return;
@@ -353,7 +360,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     if (this.isFromEarlierGeneration(bucket, context)) return;
 
     if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket.trial, context)) {
-      if (context) bucket.trial.holders.delete(context.state);
+      if (context) bucket.trial.holders.delete(claimOf(context));
       bucket.trial.failures += 1;
       attributeFailure(bucket, code);
       this.settleTrialIfComplete(bucket, model, context);
@@ -386,7 +393,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     if (!bucket || bucket.state !== 'half-open' || !bucket.trial) return;
     if (!claimsCurrentTrial(bucket.trial, context)) return;
 
-    bucket.trial.holders.delete(context.state);
+    bucket.trial.holders.delete(claimOf(context));
     bucket.trial.slotsRemaining += 1;
   }
 
@@ -455,7 +462,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   }
 
   private markAdmitted(context: CircuitBreakerCallContext | undefined): void {
-    if (context) this.admittedInGeneration.set(context.state, this.generation);
+    if (context) this.admittedInGeneration.set(claimOf(context), this.generation);
   }
 
   /**
@@ -467,7 +474,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     context: CircuitBreakerCallContext | undefined,
   ): boolean {
     if (!context) return false;
-    const admitted = this.admittedInGeneration.get(context.state);
+    const admitted = this.admittedInGeneration.get(claimOf(context));
     return admitted !== undefined && admitted < bucket.openedInGeneration;
   }
 
