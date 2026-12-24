@@ -75,6 +75,13 @@ export interface UsageMiddleware extends VernLLMMiddleware {
 
   /** Frees the hold with no spend, and still counts the call. Never throws, and retries like `settle`. */
   release(hold: UsageHold): Promise<UsageSettlement>;
+
+  /**
+   * Waits for the budget writes that calls stopped waiting for after `storeTimeoutMs`. Await it
+   * before the process exits, or that spend can be lost. Never throws, and a write that fails is
+   * logged. It waits as long as the store takes, so give it a limit of your own.
+   */
+  flush(): Promise<void>;
 }
 
 export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddleware {
@@ -168,6 +175,8 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
     totals: (filter = {}, totalsOptions = {}) => registry.read(filter, totalsOptions, Date.now()),
 
     remaining: createRemaining(config, store),
+
+    flush: () => gate.flush(),
 
     ...standalone,
   };

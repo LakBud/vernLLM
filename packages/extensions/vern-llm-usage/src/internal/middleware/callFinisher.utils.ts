@@ -171,8 +171,10 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
       function bounded(pending: Promise<StoreOutcome>): Promise<StoreOutcome> {
         return gate.wait(pending, ctx.signal).then((end) => {
           if (end === 'timeout') {
+            // Once the write has its outcome, only the warning check is left to wait for.
+            const operation = reported || unknownSpend ? 'commit' : 'release';
             guard.report(
-              reported || unknownSpend ? 'commit' : 'release',
+              outcome ? 'warning' : operation,
               new Error('usage store has not answered yet'),
             );
           }

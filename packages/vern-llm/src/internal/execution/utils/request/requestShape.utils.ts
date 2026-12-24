@@ -30,20 +30,79 @@ export function unbuildableRequest(error: unknown): LLMError {
   });
 }
 
-/** `params` with its own copy of `history`, so what the caller does to theirs can't reach a retry. */
-export function withOwnHistory<P extends Pick<CallParams<unknown>, 'history'>>(params: P): P {
-  // History may come from untyped code. A malformed one is left for the request to reject.
-  if (!Array.isArray(params.history)) return params;
+/** Every field a call takes. A record, so the compiler rejects one that is missing. */
+const CALL_FIELDS = Object.keys({
+  systemPrompt: true,
+  userContent: true,
+  history: true,
+  temperature: true,
+  jsonMode: true,
+  maxTokens: true,
+  requestId: true,
+  signal: true,
+  deadlineMs: true,
+  chunkIdleTimeoutMs: true,
+  model: true,
+  reasoningEffort: true,
+  budgetTokens: true,
+  jsonSchema: true,
+  schema: true,
+  tools: true,
+  toolChoice: true,
+  stream: true,
+  meta: true,
+  context: true,
+  state: true,
+  targets: true,
+  reserveUsage: true,
+  refundUsage: true,
+} satisfies Record<keyof CallParams, true>) as (keyof CallParams)[];
 
-  return { ...params, history: params.history.map(copyTurn) };
+/**
+ * `params` with its own copy of `history`, so what the caller does to theirs can't reach a retry. A
+ * class instance becomes a plain object, so the copies made later keep all of it.
+ */
+export function withOwnHistory<P extends Pick<CallParams<unknown>, 'history'>>(params: P): P {
+  const own = isPlain(params) ? params : readFields(params);
+  // History may come from untyped code. A malformed one is left for the request to reject.
+  if (!Array.isArray(own.history)) return own;
+
+  return { ...own, history: own.history.map(copyTurn) };
 }
 
-/** Copies a plain object only: spreading a class instance would drop what its getters return. */
-function copyTurn<T>(turn: T): T {
-  if (!turn) return turn;
+/** Whether spreading `value` keeps all of it. A class instance would lose its getters. */
+function isPlain(value: object): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
 
-  const prototype: unknown = Object.getPrototypeOf(turn);
-  return prototype === Object.prototype || prototype === null ? { ...turn } : turn;
+/** Copies a plain object only, and passes a class instance on as it is. */
+function copyTurn<T>(turn: T): T {
+  return turn && isPlain(turn) ? { ...turn } : turn;
+}
+
+/** A class instance as a plain object. Reads no inherited field but those a call takes. */
+function readFields<P extends object>(params: P): P {
+  const fields = { ...params } as Record<string, unknown>;
+  for (const key of CALL_FIELDS) {
+    if (key in fields || !(key in params)) continue;
+    const value: unknown = params[key as keyof P];
+    // A hook written as a method still needs the instance.
+    fields[key] = typeof value === 'function' ? value.bind(params) : value;
+  }
+  return fields as P;
+}
+
+/**
+ * Throws when a schema can't be sent. A provider SDK serializes the request only as it sends it,
+ * too late to blame the caller. Checked on every request, since a reused schema can have changed.
+ */
+export function assertSerializable(
+  tools: CallParams<unknown>['tools'],
+  jsonSchema: CallParams<unknown>['jsonSchema'],
+): void {
+  tools?.forEach((tool) => JSON.stringify(tool.parameters));
+  JSON.stringify(jsonSchema?.schema);
 }
 
 /**

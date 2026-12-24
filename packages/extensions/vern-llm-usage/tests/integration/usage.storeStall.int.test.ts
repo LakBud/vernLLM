@@ -1,5 +1,5 @@
 import { VernLLM } from 'vern-llm';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { memoryUsageStore, usageMiddleware, type UsageStore } from '../../src/index.js';
 import {
@@ -14,6 +14,23 @@ import {
 const tokens = { prompt_tokens: 1000, completion_tokens: 1000, total_tokens: 2000 };
 const SPEND = 0.002;
 const call = { userContent: 'q', jsonMode: false as const, context: { t: 'a' } };
+
+const STORE_TIMEOUT_MS = 30;
+
+// Midday, so no call and the budget read after it fall on different UTC days.
+beforeEach(() => void vi.useFakeTimers({ now: new Date('2026-01-15T12:00:00Z') }));
+afterEach(() => void vi.useRealTimers());
+
+/** What `pending` settles to once `ms` pass. */
+async function after<T>(ms: number, pending: Promise<T>): Promise<T> {
+  // Observed at once, since it can reject while the clock moves.
+  pending.catch(() => {});
+  await vi.advanceTimersByTimeAsync(ms);
+  return pending;
+}
+
+/** What `pending` settles to once the wait for the store has ended. */
+const timedOut = <T>(pending: Promise<T>) => after(STORE_TIMEOUT_MS, pending);
 
 type Method = 'reserve' | 'commit' | 'release' | 'read';
 
@@ -53,7 +70,7 @@ function stallingStore(...stalled: Method[]) {
   const answer = async (error?: Error) => {
     stalled.length = 0;
     waiting.splice(0).forEach((finish) => finish(error));
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await vi.advanceTimersByTimeAsync(0);
   };
 
   return { store, answer, open: () => open.size };
@@ -71,7 +88,7 @@ function setup(
     logger: log.logger,
     attribute: ['t'],
     budgets: [{ key: 't', limitUsd: 1, per: 'day' }],
-    storeTimeoutMs: 30,
+    storeTimeoutMs: STORE_TIMEOUT_MS,
     store,
     ...options,
   });
@@ -89,17 +106,24 @@ function setup(
 /** Longer than a test waits, so only the signal or the deadline can end the wait. */
 const SLOW = { storeTimeoutMs: 60_000 };
 
+/** Like `AbortSignal.timeout`, which ignores the fake clock. */
+function abortedAfter(ms: number): AbortSignal {
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+
 describe('a store that stalls on reserve', () => {
   it.each([
     ['deadlineMs', () => ({ deadlineMs: 10 }), { code: 'deadline_exceeded' }],
-    ['signal', () => ({ signal: AbortSignal.timeout(10) }), { type: 'aborted' }],
+    ['signal', () => ({ signal: abortedAfter(10) }), { type: 'aborted' }],
   ])(
     'does not outlast the %s, and frees the hold that lands late',
     async (_label, extra, error) => {
       const stall = stallingStore('reserve');
       const { llm, client } = setup(stall.store, { ...SLOW, onStoreError: 'deny' });
 
-      await expect(llm.call({ ...call, ...extra() })).rejects.toMatchObject(error);
+      await expect(after(10, llm.call({ ...call, ...extra() }))).rejects.toMatchObject(error);
       expect(client.calls).toHaveLength(0);
 
       await stall.answer();
@@ -111,7 +135,7 @@ describe('a store that stalls on reserve', () => {
     const stall = stallingStore('reserve');
     const { llm, budget, log } = setup(stall.store);
 
-    await expect(llm.call(call)).resolves.toBe('a');
+    await expect(timedOut(llm.call(call))).resolves.toBe('a');
     await stall.answer();
 
     expect(stall.open()).toBe(0);
@@ -123,7 +147,7 @@ describe('a store that stalls on reserve', () => {
     const stall = stallingStore('reserve');
     const { llm, client } = setup(stall.store, { onStoreError: 'deny' });
 
-    await expect(llm.call(call)).rejects.toMatchObject({
+    await expect(timedOut(llm.call(call))).rejects.toMatchObject({
       code: 'budget_exceeded',
       cause: { message: 'usage store did not answer within 30ms' },
     });
@@ -134,7 +158,7 @@ describe('a store that stalls on reserve', () => {
     const stall = stallingStore('reserve');
     const { llm, log } = setup(stall.store);
 
-    await llm.call(call);
+    await timedOut(llm.call(call));
     await stall.answer(new Error('late'));
 
     expect(log.errors()).toHaveLength(2);
@@ -146,7 +170,7 @@ describe('a store that stalls on reserve', () => {
       budgets: [{ key: 't', limitUsd: 1e-9, per: 'day' }],
     });
 
-    await llm.call(call);
+    await timedOut(llm.call(call));
     await stall.answer();
 
     expect(log.errors()).toHaveLength(1);
@@ -158,7 +182,7 @@ describe('a store that stalls after the answer arrived', () => {
     const stall = stallingStore('commit');
     const { llm, budget, usage, log } = setup(stall.store);
 
-    await expect(llm.call(call)).resolves.toBe('a');
+    await expect(timedOut(llm.call(call))).resolves.toBe('a');
     expect(usage.totals().estimatedCostUsd).toBe(SPEND);
     expect((await budget()).spent).toBe(0);
 
@@ -171,14 +195,14 @@ describe('a store that stalls after the answer arrived', () => {
     const stall = stallingStore('commit');
     const { llm } = setup(stall.store, SLOW);
 
-    await expect(llm.call({ ...call, deadlineMs: 20 })).resolves.toBe('a');
+    await expect(after(20, llm.call({ ...call, deadlineMs: 20 }))).resolves.toBe('a');
   });
 
   it('logs a commit that fails late', async () => {
     const stall = stallingStore('commit');
     const { llm, log } = setup(stall.store);
 
-    await llm.call(call);
+    await timedOut(llm.call(call));
     await stall.answer(new Error('late'));
 
     expect(log.errors()).toHaveLength(2);
@@ -188,7 +212,7 @@ describe('a store that stalls after the answer arrived', () => {
     const stall = stallingStore('release');
     const { llm, log } = setup(stall.store, {}, createMockClient([new Error('down')]));
 
-    await expect(llm.call(call)).rejects.toThrow('LLM request failed');
+    await expect(timedOut(llm.call(call))).rejects.toThrow('LLM request failed');
     await stall.answer();
 
     expect(stall.open()).toBe(0);
@@ -197,9 +221,14 @@ describe('a store that stalls after the answer arrived', () => {
 
   it('does not hold the answer for a stalled warning read', async () => {
     const stall = stallingStore('read');
-    const { llm } = setup(stall.store, { warnAt: 0.5 });
+    const { llm, log, budget } = setup(stall.store, { warnAt: 0.5 });
 
-    await expect(llm.call(call)).resolves.toBe('a');
+    await expect(timedOut(llm.call(call))).resolves.toBe('a');
+
+    // The commit landed, so only the check is reported.
+    await stall.answer();
+    expect((await budget()).spent).toBe(SPEND);
+    expect(log.errors()).toEqual(['[VernLLM] usage: warning failed']);
   });
 
   it('records a stream whose commit lands late', async () => {
@@ -219,6 +248,37 @@ describe('a store that stalls after the answer arrived', () => {
   });
 });
 
+describe('flush', () => {
+  it('waits for the commit a returned call left behind', async () => {
+    const stall = stallingStore('commit');
+    const { llm, usage, budget } = setup(stall.store);
+    await timedOut(llm.call(call));
+
+    let flushed = false;
+    const flushing = usage.flush().then(() => (flushed = true));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(flushed).toBe(false);
+
+    await stall.answer();
+    await flushing;
+    expect(await budget()).toMatchObject({ spent: SPEND, reserved: 0 });
+  });
+
+  it('resolves when the write it waits for fails, and at once with nothing pending', async () => {
+    const stall = stallingStore('commit');
+    const { llm, usage, log } = setup(stall.store);
+    await expect(usage.flush()).resolves.toBeUndefined();
+    await timedOut(llm.call(call));
+
+    const flushing = usage.flush();
+    await stall.answer(new Error('late'));
+
+    await expect(flushing).resolves.toBeUndefined();
+    expect(log.errors()).toHaveLength(2);
+    await expect(usage.flush()).resolves.toBeUndefined();
+  });
+});
+
 describe('a standalone hold on a stalled store', () => {
   const targets = [{ name: 'openai', model: 'm' }];
   const report = { model: 'm', promptTokens: 1000, completionTokens: 1000 };
@@ -228,7 +288,7 @@ describe('a standalone hold on a stalled store', () => {
     const { usage } = setup(stall.store);
     const hold = await usage.reserve({ targets, context: { t: 'a' } });
 
-    await expect(usage.settle(hold, report)).resolves.toMatchObject({ stored: false });
+    await expect(timedOut(usage.settle(hold, report))).resolves.toMatchObject({ stored: false });
     await stall.answer();
     await expect(usage.settle(hold, report)).resolves.toMatchObject({ stored: true });
   });
@@ -240,7 +300,7 @@ describe('a standalone hold on a stalled store', () => {
     const hold = await usage.reserve({ targets, context: { t: 'a' } });
 
     for (let i = 0; i < 3; i++) {
-      await expect(usage.settle(hold, report)).resolves.toMatchObject({ stored: false });
+      await expect(timedOut(usage.settle(hold, report))).resolves.toMatchObject({ stored: false });
     }
     expect(commit).toHaveBeenCalledTimes(1);
 
@@ -255,7 +315,7 @@ describe('a standalone hold on a stalled store', () => {
     const commit = vi.spyOn(stall.store, 'commit');
     const { usage } = setup(stall.store);
     const hold = await usage.reserve({ targets, context: { t: 'a' } });
-    await usage.settle(hold, report);
+    await timedOut(usage.settle(hold, report));
 
     await stall.answer(new Error('store down'));
     await expect(usage.settle(hold, report)).resolves.toMatchObject({ stored: true });
@@ -267,7 +327,7 @@ describe('a standalone hold on a stalled store', () => {
     const stall = stallingStore('reserve');
     const { usage } = setup(stall.store, { onStoreError: 'deny' });
 
-    await expect(usage.reserve({ targets, context: { t: 'a' } })).rejects.toMatchObject({
+    await expect(timedOut(usage.reserve({ targets, context: { t: 'a' } }))).rejects.toMatchObject({
       code: 'budget_exceeded',
     });
   });

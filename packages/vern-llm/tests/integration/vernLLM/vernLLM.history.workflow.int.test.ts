@@ -740,6 +740,65 @@ describe('VernLLM workflow, history the caller changes while the call runs', () 
     ]);
   });
 
+  it('reads a class instance request in full, while copying its history', async () => {
+    class Base {
+      #content = 'x';
+      get userContent() {
+        return this.#content;
+      }
+      get history() {
+        return history;
+      }
+    }
+    class Request extends Base {
+      #reserved = 0;
+      systemPrompt = 'own';
+      get userContent() {
+        return `${super.userContent}!`;
+      }
+      async reserveUsage() {
+        reserved = ++this.#reserved;
+      }
+    }
+    let reserved = 0;
+    const history = turns();
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'm' });
+
+    const pending = llm.call(new Request());
+    carryOn(history);
+
+    await expect(pending).resolves.toBe('ok');
+    expect(sent(create)).toEqual([['own', 'a', 'b', 'x!']]);
+    expect(reserved).toBe(1);
+  });
+
+  it.each<[string, (llm: VernLLM, request: { userContent: string }) => Promise<unknown>]>([
+    ['call', (llm, request) => llm.call(request)],
+    [
+      'call with a deadline',
+      (llm, request) => llm.call(Object.assign(request, { deadlineMs: 1_000 })),
+    ],
+    ['cachedCall', (llm, request) => llm.cachedCall({ cacheKey: 'k', ttl: 60, call: request })],
+  ])(
+    'reads only its own fields from a class instance without history, in %s',
+    async (_label, run) => {
+      class Request {
+        get userContent() {
+          return 'x';
+        }
+        get unrelated(): string {
+          throw new Error('not loaded');
+        }
+      }
+      const { client, create } = createMockClient([textResponse('ok')]);
+      const llm = new VernLLM({ client, model: 'm' });
+
+      await expect(run(llm, new Request())).resolves.toBe('ok');
+      expect(sent(create)).toEqual([['x']]);
+    },
+  );
+
   it('copies a turn with no prototype like any plain object', async () => {
     const { client, create } = createMockClient([textResponse('ok')]);
     const llm = new VernLLM({ client, model: 'm' });

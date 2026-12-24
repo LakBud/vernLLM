@@ -1,5 +1,5 @@
 import { createStateKey, VernLLM, type VernLLMMiddleware, type WireStreamChunk } from 'vern-llm';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware } from '../../src/index.js';
 import {
@@ -59,15 +59,21 @@ function setup(
     logger: 'silent',
     middleware: [probe.middleware, usage, ...extra],
   });
-  const budget = async () => (await usage.remaining({ t: 'a' }))[0]!;
+  const budget = async (t = 'a') => (await usage.remaining({ t }))[0]!;
   return { llm, usage, spy, budget, fields: probe.fields };
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 const aborted = { type: 'aborted' };
 
+// The daily budget must not change windows mid test. Timers stay real, for the deadlines.
+beforeEach(
+  () => void vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-15T12:00:00Z') }),
+);
+afterEach(() => void vi.useRealTimers());
+
 describe('a cachedCall caller that leaves a shared call', () => {
-  it('charges the shared call once when the first caller aborts and a joiner stays', async () => {
+  it('charges the first caller, not the joiner that stays, when it aborts', async () => {
     const mock = heldClient();
     const { llm, usage, spy, budget } = setup(mock.client);
     const leaver = new AbortController();
@@ -75,7 +81,7 @@ describe('a cachedCall caller that leaves a shared call', () => {
     const leader = llm.cachedCall(params({ signal: leaver.signal }));
     // Only once the leader has started the shared request.
     await tick();
-    const joiner = llm.cachedCall(params());
+    const joiner = llm.cachedCall(params({ call: { ...call, context: { t: 'b' } } }));
     await tick();
     leaver.abort();
     await expect(leader).rejects.toMatchObject(aborted);
@@ -90,10 +96,12 @@ describe('a cachedCall caller that leaves a shared call', () => {
     expect(mock.calls).toHaveLength(1);
     expect(usage.totals({ t: 'a' })).toMatchObject({
       estimatedCostUsd: SPEND,
-      calls: 2,
-      joins: 1,
+      calls: 1,
+      joins: 0,
     });
-    expect(await budget()).toMatchObject({ spent: SPEND, reserved: 0 });
+    expect(usage.totals({ t: 'b' })).toMatchObject({ estimatedCostUsd: 0, calls: 1, joins: 1 });
+    expect(await budget('a')).toMatchObject({ spent: SPEND, reserved: 0 });
+    expect(await budget('b')).toMatchObject({ spent: 0, reserved: 0 });
     expect(spy.log().filter((entry) => entry === 'commit')).toHaveLength(1);
     expect(spy.open()).toBe(0);
   });

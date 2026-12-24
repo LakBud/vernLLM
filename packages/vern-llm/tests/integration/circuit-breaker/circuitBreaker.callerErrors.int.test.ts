@@ -108,6 +108,26 @@ describe('VernLLM workflow, circuit breaker ignores caller side errors', () => {
     await expect(llm.call({ userContent: 'u' })).resolves.toBe('ok');
   });
 
+  it.each<[string, (schema: Record<string, unknown>) => Partial<CallParams<unknown>>]>([
+    [
+      'tool parameters',
+      (schema) => ({ tools: [{ name: 't', description: 't', parameters: schema }] }),
+    ],
+    ['a jsonSchema', (schema) => ({ jsonMode: false, jsonSchema: { name: 'n', schema } })],
+  ])('checks %s again when a reused object was changed', async (_label, using) => {
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'm', logger: 'silent', maxRetries: 0 });
+    const schema: Record<string, unknown> = { type: 'object' };
+    const send = () => llm.call({ userContent: 'u', ...using(schema) }).catch((e: unknown) => e);
+
+    await send();
+    expect(create).toHaveBeenCalledTimes(1);
+    schema.self = schema;
+
+    expect(await send()).toMatchObject({ type: 'invalid_params' });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it('a 5xx still opens the circuit', async () => {
     const { client } = createMockClient([new FakeApiError('down', 503)]);
 

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   InMemoryCacheAdapter,
@@ -373,6 +373,29 @@ describe('cachedCall does not wait for a cache write', () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
+  it('does not serve it past its ttl to a slow read that missed, once written', async () => {
+    vi.useFakeTimers();
+    try {
+      let answer!: () => void;
+      let reads = 0;
+      const { llm, create } = build({
+        get: () =>
+          ++reads === 1 ? miss() : new Promise((resolve) => (answer = () => resolve(miss()))),
+        set: () => new Promise<void>((resolve) => setTimeout(resolve, 100)),
+      });
+      await llm.cachedCall({ ...params(), ttl: 1 });
+
+      const second = llm.cachedCall({ ...params(), ttl: 1 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      answer();
+
+      await expect(second).resolves.toBe('second');
+      expect(create).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('serves it to a read that began before the write landed and missed', async () => {
     let written!: () => void;
     let answer!: () => void;
@@ -458,6 +481,20 @@ describe('cachedCall does not wait for a cache write', () => {
 
     expect((await inner.get('k')).value).not.toBe('first');
     expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('deleteCache logs a resolveKey that fails, and deletes nothing', async () => {
+    const remove = vi.fn(async () => {});
+    const warn = vi.fn();
+    const resolveKey = () => Promise.reject(new Error('embed down'));
+    const { llm } = build(
+      { ...hung(), delete: remove, resolveKey },
+      { debug: vi.fn(), warn, error: vi.fn() },
+    );
+
+    await expect(llm.deleteCache('k')).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledWith('[VernLLM] cache delete failed: embed down');
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it('deleteCache does not wait on a hung write forever', async () => {
@@ -608,13 +645,80 @@ describe('cachedCall with a write slower than its ttl', () => {
   });
 });
 
+describe('cachedCall with a write that lands after it is no longer waited on', () => {
+  /** Runs a call whose write is given up on after 5 seconds but still runs. */
+  async function overdue(extra: Partial<CacheAdapter> = {}) {
+    const { inner, cache, writes } = manualStore();
+    const warn = vi.fn();
+    const logger = { debug: vi.fn(), warn, error: vi.fn() };
+    const { llm, create } = build({ ...cache, ...extra }, logger);
+    await llm.cachedCall(params());
+    await vi.advanceTimersByTimeAsync(5_000);
+    return { inner, llm, create, writes, warn };
+  }
+
+  const land = async (write: { land: () => Promise<void> } | undefined) => {
+    await write!.land();
+    await vi.advanceTimersByTimeAsync(0);
+  };
+
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  it('keeps the answer when nothing replaced it', async () => {
+    const { llm, create, writes } = await overdue();
+    await land(writes[0]);
+
+    await expect(llm.cachedCall(params())).resolves.toBe('first');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['after', 0],
+    ['before', 5_000],
+  ])('does not undo a deleteCache made %s the wait ended', async (_label, waitMs) => {
+    const { inner, cache, writes } = manualStore();
+    const { llm } = build(cache);
+    await llm.cachedCall(params());
+    await vi.advanceTimersByTimeAsync(waitMs ? 0 : 5_000);
+
+    const deleted = llm.deleteCache('k');
+    await vi.advanceTimersByTimeAsync(waitMs);
+    await deleted;
+    await land(writes[0]);
+
+    expect((await inner.get('k')).hit).toBe(false);
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+  });
+
+  it('does not bring an older answer back over a newer one', async () => {
+    const { inner, llm, writes } = await overdue();
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+    await land(writes[1]);
+    await land(writes[0]);
+
+    expect((await inner.get('k')).value).not.toBe('first');
+  });
+
+  it('logs a removal that fails', async () => {
+    const { llm, writes, warn } = await overdue({ delete: () => Promise.reject(new Error('no')) });
+    await llm.deleteCache('k');
+    await land(writes[0]);
+
+    expect(warn.mock.calls).toEqual([
+      ['[VernLLM] cache delete failed: no'],
+      ['[VernLLM] cache delete failed: no'],
+    ]);
+  });
+});
+
 describe('cachedCall serving an answer whose write is pending', () => {
   const items = () => createMockClient([jsonResponse({ items: [1] })]).client;
   const json = { cacheKey: 'k', ttl: 60, call: { userContent: 'hi', jsonMode: true as const } };
   const mutate = (value: unknown) => (value as { items: number[] }).items.push(2);
 
-  it('gives each caller its own copy', async () => {
-    const { cache } = manualStore();
+  it('gives each caller, and the adapter still writing, its own copy', async () => {
+    const { cache, writes } = manualStore();
     const llm = new VernLLM({ client: items(), model: 'test', cache, logger: 'silent' });
 
     const first = await llm.cachedCall(json);
@@ -622,6 +726,9 @@ describe('cachedCall serving an answer whose write is pending', () => {
     const second = await llm.cachedCall(json);
     expect(second).toEqual({ items: [1] });
     mutate(second);
+    await expect(llm.cachedCall(json)).resolves.toEqual({ items: [1] });
+
+    await writes[0]!.land();
     await expect(llm.cachedCall(json)).resolves.toEqual({ items: [1] });
   });
 
@@ -747,7 +854,7 @@ describe('cachedCall serving an answer whose write is pending', () => {
     expect(create).toHaveBeenCalledTimes(2);
   });
 
-  it('copies nothing when the write finishes at once', async () => {
+  it('copies the answer only once for a write that finishes at once', async () => {
     const clone = vi.spyOn(globalThis, 'structuredClone');
     try {
       const inner = new InMemoryCacheAdapter();
@@ -755,8 +862,8 @@ describe('cachedCall serving an answer whose write is pending', () => {
 
       await llm.cachedCall(json);
 
-      // The adapter's own copy on set.
-      expect(clone).toHaveBeenCalledTimes(1);
+      // The one handed to the adapter, and the adapter's own on set.
+      expect(clone).toHaveBeenCalledTimes(2);
     } finally {
       clone.mockRestore();
     }

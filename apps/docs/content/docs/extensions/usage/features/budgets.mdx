@@ -164,10 +164,21 @@ A store that does not answer is waited on for at most `storeTimeoutMs`, 1,000 by
 past the call's `signal` or `deadlineMs`:
 
 - **Before the call,** a reserve that takes longer counts as a failing store, so `onStoreError`
-  decides. A caller that aborts or runs out of time gets that error instead. Either way, a hold that
-  lands later is released.
+  decides. A caller that aborts or runs out of time gets that error instead. Either way, the
+  middleware tries to release a hold that lands later. If that release fails, the hold stays until
+  the store frees it at its `ttlMs`.
 - **After the answer,** the call returns without waiting any longer. The commit or release still
   runs, so the budget gets the spend when the store takes it, and a later failure is logged.
+
+A write still running when the process exits can be lost, and the store then frees the hold without
+counting the spend. Await `usage.flush()` before exiting, or hand it to your platform's `waitUntil`.
+It waits as long as the store takes, so set a limit of your own:
+
+```ts title="shutdown.ts"
+import { setTimeout as sleep } from 'node:timers/promises';
+
+await Promise.race([usage.flush(), sleep(5_000)]);
+```
 
 ## Streams
 

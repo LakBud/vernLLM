@@ -40,6 +40,9 @@ const RESERVATION_TTL_MS = 10 * 60 * 1000;
 export type StoreWrite = 'stored' | 'failed' | 'missing';
 
 export class BudgetGate {
+  /** Commits and releases the store has not answered yet, which a call may have stopped waiting for. */
+  private readonly unanswered = new Set<Promise<StoreWrite>>();
+
   constructor(
     private readonly config: Pick<
       ResolvedConfig,
@@ -177,6 +180,11 @@ export class BudgetGate {
     return this.safely('release', () => this.store.release(reservation.id));
   }
 
+  /** Waits for the writes the store has not answered yet. Never throws, and has no limit. */
+  async flush(): Promise<void> {
+    await Promise.all(this.unanswered);
+  }
+
   /** Runs a store write, reporting what did not apply. */
   private safely(
     operation: string,
@@ -196,7 +204,12 @@ export class BudgetGate {
     };
     try {
       const result = run();
-      return isThenable(result) ? Promise.resolve(result).then(done, failed) : done(result);
+      if (!isThenable(result)) return done(result);
+
+      const writing = Promise.resolve(result).then(done, failed);
+      this.unanswered.add(writing);
+      void writing.then(() => this.unanswered.delete(writing));
+      return writing;
     } catch (error) {
       return failed(error);
     }

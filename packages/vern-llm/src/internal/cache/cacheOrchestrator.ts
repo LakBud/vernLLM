@@ -3,7 +3,6 @@ import {
   withReservedUsageForStream,
 } from '../execution/utils/response/usage.utils.js';
 import { onEarlyExit } from '../execution/utils/stream/earlyExit.utils.js';
-import { snapshot } from '../utils/cache/clone.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
 import { errorMessage, logError } from '../utils/logger.utils.js';
 import { createInFlightRegistry } from './utils/inFlightRegistry.utils.js';
@@ -29,7 +28,11 @@ export class CacheOrchestrator {
   private readonly inFlight = createInFlightRegistry<unknown>();
   /** The shared abort owned by each in-flight promise's participants. */
   private readonly sharedAborts = new WeakMap<Promise<unknown>, SharedAbort>();
-  private readonly writes = createPendingWrites();
+  private readonly writes = createPendingWrites({
+    set: async (key, value, ttl) => this.cache.set(key, value, ttl),
+    remove: (key) => this.removeKey(key),
+    onError: (error) => this.logger.warn(`[VernLLM] cache write failed: ${errorMessage(error)}`),
+  });
 
   constructor(
     private readonly cache: CacheAdapter<unknown>,
@@ -47,22 +50,29 @@ export class CacheOrchestrator {
   /**
    * Removes a cached response by key when the configured cache adapter
    * supports deletion. Cache invalidation is the caller's responsibility;
-   * only the application knows when cached data is stale.
+   * only the application knows when cached data is stale. A write this instance still has pending
+   * for the key can't bring the value back.
    */
   async deleteCache(key: string): Promise<void> {
     if (!this.cache.delete) return;
 
+    let resolvedKey: string;
     try {
-      const resolvedKey = await this.resolveCacheKey(key);
-      const writing = this.writes.get(resolvedKey);
+      resolvedKey = await this.resolveCacheKey(key);
+    } catch (error) {
+      this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
+      return;
+    }
 
-      if (writing) {
-        // Deleting first could let the write land afterwards and bring the value back.
-        writing.answer = undefined;
-        await writing.settled;
-      }
+    // Deleting first could let the write land afterwards and bring the value back.
+    await this.writes.retire(resolvedKey);
+    await this.removeKey(resolvedKey);
+  }
 
-      await this.cache.delete(resolvedKey);
+  /** Deletes an already resolved key where the adapter can, logging instead of throwing. */
+  private async removeKey(key: string): Promise<void> {
+    try {
+      await this.cache.delete?.(key);
     } catch (error) {
       this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
     }
@@ -97,14 +107,11 @@ export class CacheOrchestrator {
       resolvedKey === params.cacheKey ? params : { ...params, cacheKey: resolvedKey };
 
     // Taken before the read too: the write can finish while a read that missed is on its way back.
-    const writing = this.writes.get(resolvedKey);
-    let cached = await this.getCached(resolvedKey);
-    const answer = cached.hit ? undefined : (this.writes.get(resolvedKey) ?? writing)?.answer;
-    // Each caller gets its own copy, and a value without one is not served.
-    const held = answer && snapshot(answer.value);
-    if (held) cached = { hit: true, value: held.value };
+    const pendingAnswer = this.writes.reader(resolvedKey);
+    const cached = await this.getCached(resolvedKey);
+    const held = cached.hit ? undefined : pendingAnswer();
 
-    return { resolvedParams, cached };
+    return { resolvedParams, cached: held ? { hit: true, value: held.value } : cached };
   }
 
   /** The shared in-flight promise for `key`, if any, so callers can wait for it to settle. */
@@ -279,15 +286,15 @@ export class CacheOrchestrator {
   /** Runs `fn` and writes its result to the cache. */
   private async runAndCache<T>(params: InternalCacheParams<T>, signal: AbortSignal): Promise<T> {
     const result = await params.fn(signal);
-    await this.writeCache(params.cacheKey, result, params.ttl);
+    this.writeCache(params.cacheKey, result, params.ttl);
     return result;
   }
 
   /**
    * Writes to the cache without holding back the answer, logging instead of throwing on adapter
-   * failure. Await it before handing `value` to a caller.
+   * failure. Call it before handing `value` to a caller, who may change it.
    */
-  private async writeCache(key: string, value: unknown, ttl: number): Promise<void> {
+  private writeCache(key: string, value: unknown, ttl: number): void {
     // Never handed to the adapter: a custom one could turn a NaN expiry into
     // an entry that is never evicted. The warning is the only sign the
     // caller gets that nothing is being cached.
@@ -298,13 +305,7 @@ export class CacheOrchestrator {
       return;
     }
 
-    await this.writes.track(
-      key,
-      value,
-      ttl,
-      async (input) => this.cache.set(key, input, ttl),
-      (error) => this.logger.warn(`[VernLLM] cache write failed: ${errorMessage(error)}`),
-    );
+    this.writes.track(key, value, ttl);
   }
 
   /**
@@ -364,9 +365,9 @@ export class CacheOrchestrator {
       params,
       async () => {
         const opened = await params.openStream(signal);
-        const finalResult = opened.finalResult.then(async (value) => {
+        const finalResult = opened.finalResult.then((value) => {
           // Failed calls aren't cached, matching `runAndCache`.
-          await this.writeCache(cacheKey, value, params.ttl);
+          this.writeCache(cacheKey, value, params.ttl);
           return value;
         });
 
@@ -393,9 +394,9 @@ export class CacheOrchestrator {
 
     const openShared = (signal: AbortSignal): Promise<Opened> => {
       openedStream ??= params.openStream(signal).then((opened) => {
-        const finalResult = opened.finalResult.then(async (value) => {
+        const finalResult = opened.finalResult.then((value) => {
           // Failed calls aren't cached, matching `runAndCache`.
-          await this.writeCache(params.cacheKey, value, params.ttl);
+          this.writeCache(params.cacheKey, value, params.ttl);
           return value;
         });
         // Before any caller reacts, so none of them sees the stream as still running.
