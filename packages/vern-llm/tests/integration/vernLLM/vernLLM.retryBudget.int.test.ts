@@ -13,34 +13,53 @@ import { createMockClient, FakeApiError, jsonResponse } from '../../helpers.js';
  * budget partway through its own retries.
  */
 describe('retry budget end to end', () => {
-  it('cuts a call off with retry_budget_exhausted once retries exceed the configured ratio, breaker never trips', async () => {
-    const { client } = createMockClient([new FakeApiError('down', 500)]);
+  it('a call the budget cuts off still counts its provider failure toward the breaker', async () => {
+    const { client, create } = createMockClient([new FakeApiError('down', 500)]);
 
     const llm = new VernLLM({
       client,
       model: 'test-model',
       maxRetries: 5,
       baseDelayMs: 1,
-      // threshold 1, not just "high enough": any single counted failure
-      // would trip this breaker, so a closed breaker below actually
-      // proves retry_budget_exhausted is excluded from breaker
-      // accounting, rather than merely being too rare to reach a large
-      // threshold.
-      circuitBreaker: { threshold: 1, cooldownMs: 10_000 },
-      retryBudget: { windowMs: 60_000, minCalls: 4, retryRatio: 0.5 },
+      circuitBreaker: { threshold: 2, cooldownMs: 10_000 },
+      retryBudget: { windowMs: 60_000, minCalls: 1, retryRatio: 0 },
     });
+
+    for (let i = 0; i < 2; i++) {
+      await expect(llm.call({ userContent: 'hello' })).rejects.toMatchObject({
+        code: 'retry_budget_exhausted',
+        type: 'rate_limited',
+      });
+    }
+
+    // Once per call, under the provider's own code.
+    expect(llm.getCircuitState()).toBe('open');
+    expect(llm.getFailureBreakdown()).toEqual({ server_error: 2 });
+    await expect(llm.call({ userContent: 'hello' })).rejects.toMatchObject({
+      code: 'circuit_cooling_down',
+    });
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('a half open trial whose retry the budget denies reopens the circuit', async () => {
+    const { client, create } = createMockClient([new FakeApiError('down', 503)]);
+
+    const llm = new VernLLM({
+      client,
+      model: 'test-model',
+      maxRetries: 1,
+      baseDelayMs: 1,
+      circuitBreaker: { threshold: 5, cooldownMs: 20 },
+      retryBudget: { windowMs: 60_000, minCalls: 1, retryRatio: 0 },
+    });
+    llm.openCircuit();
+    await new Promise((resolve) => setTimeout(resolve, 40));
 
     await expect(llm.call({ userContent: 'hello' })).rejects.toMatchObject({
       code: 'retry_budget_exhausted',
-      type: 'rate_limited',
     });
-
-    // The breaker's own gate never fired: at threshold 1, any counted
-    // failure would have opened it, so staying closed here proves
-    // retry_budget_exhausted is genuinely excluded from breaker
-    // accounting, not just that the underlying real failures never
-    // individually reached the breaker.
-    expect(llm.getCircuitStates()[0]?.state).toBe('closed');
+    expect(llm.getCircuitState()).toBe('open');
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('a breaker can still trip on its own while a configured budget never does', async () => {

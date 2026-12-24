@@ -288,27 +288,37 @@ describe('runAttemptLoop, retry budget', () => {
     expect(recordAttemptSpy).toHaveBeenNthCalledWith(3, true);
   });
 
-  it('does not count a budget-exhausted terminal error toward the breaker, since it is not retryable', async () => {
-    const breaker = new CircuitBreaker({ threshold: 5, cooldownMs: 1000 });
-    const recordFailureSpy = vi.spyOn(breaker, 'recordFailure');
-    const budget = new RetryBudget({ windowMs: 60_000, minCalls: 1, retryRatio: 0 });
-    const fn = vi.fn(async () => {
-      throw new LLMError('provider down', 'api', { code: 'server_error' });
-    });
+  it('judges a budget stop by the failure it stopped, so a 400 releases and a 5xx counts', async () => {
+    const outcomes = [];
+    for (const status of [503, 400]) {
+      const breaker = new CircuitBreaker({ threshold: 5, cooldownMs: 1000 });
+      const recordFailure = vi.spyOn(breaker, 'recordFailure');
+      const releaseTrial = vi.spyOn(breaker, 'releaseTrial');
 
-    await expect(
-      runAttemptLoop(
-        baseParams({
-          fn,
-          maxRetries: 3,
-          breaker,
-          budget,
-          countsTowardBreaker: (error) => error.countsTowardBreaker,
-        }),
-      ),
-    ).rejects.toThrow();
+      await expect(
+        runAttemptLoop(
+          baseParams({
+            fn: async () => {
+              throw new LLMError('failed', 'api', { status });
+            },
+            maxRetries: 3,
+            breaker,
+            budget: new RetryBudget({ windowMs: 60_000, minCalls: 1, retryRatio: 0 }),
+            countsTowardBreaker: (error) => error.countsTowardBreaker,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'retry_budget_exhausted' });
+      outcomes.push([
+        status,
+        recordFailure.mock.calls.map((call) => call[2]),
+        releaseTrial.mock.calls.length,
+      ]);
+    }
 
-    expect(recordFailureSpy).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([
+      [503, ['server_error'], 0],
+      [400, [], 1],
+    ]);
   });
 
   it('fails open when an adapter throws something other than an LLMError, logging it and retrying', async () => {

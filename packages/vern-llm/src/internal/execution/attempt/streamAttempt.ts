@@ -77,7 +77,7 @@ export async function executeStreamCall<T>(
       rest: AsyncIterator<WireStreamChunk>;
     };
 
-    await dispatchToProvider(env, dispatch, params.signal, async () => {
+    await dispatchToProvider(env, dispatch, params.signal, args.onProviderFailure, async () => {
       const { iterator, first } = await withTimeout(
         async (attemptSignal) => {
           const streamIterator = createStream(request, { signal: attemptSignal })[
@@ -137,13 +137,18 @@ export async function executeStreamCall<T>(
           release = undefined;
         },
       );
+
+      // Some SDKs end an aborted stream without an error, so only a live call proves it was empty.
+      if (opened.head.done && !params.signal?.aborted) {
+        args.onProviderFailure?.(emptyStreamError());
+      }
     });
 
     const { head, rest } = opened;
 
     // Same error as an empty non-streaming response, so retry treats both alike.
     if (head.done) {
-      throw new LLMError('Empty LLM response', 'api');
+      throw emptyStreamError();
     }
 
     // Snapshot: `release` is cleared below once ownership passes to the stream.
@@ -237,6 +242,11 @@ export async function executeStreamCall<T>(
     // Only reached with a live release when opening the stream threw.
     release?.();
   }
+}
+
+/** A stream that ended before any content. */
+function emptyStreamError(): LLMError {
+  return new LLMError('Empty LLM response', 'api');
 }
 
 /**

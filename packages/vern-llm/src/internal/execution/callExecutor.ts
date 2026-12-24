@@ -1,6 +1,9 @@
 import { type RetryBudgetAdapter } from '../../retryBudget.js';
 import { resolveAdapterInfo } from '../utils/adapterInfo.utils.js';
-import { createBreakerClaims } from '../utils/circuit-breaker/breakerClaims.utils.js';
+import {
+  createBreakerClaims,
+  type DeferredFailure,
+} from '../utils/circuit-breaker/breakerClaims.utils.js';
 import {
   makeEventReporter,
   reportRejection,
@@ -291,6 +294,14 @@ export class CallExecutor {
     );
   }
 
+  /** The failure the attempt loop left for the fallback chain to settle, if any. Clears it. */
+  takeDeferredFailure(
+    state: MiddlewareStateBag,
+    signal: AbortSignal | undefined,
+  ): DeferredFailure | undefined {
+    return this.claims.takeDeferred(state, signal);
+  }
+
   /** Records a failure the attempt loop left to the fallback chain. */
   recordBreakerFailure(
     model: string | undefined,
@@ -337,7 +348,7 @@ export class CallExecutor {
         onAttempt,
         state,
         'error',
-        (attempt, onRequest, middlewareState, gateway) =>
+        (attempt, onRequest, middlewareState, gateway, onProviderFailure) =>
           executeCall(this.env, {
             params,
             requestId,
@@ -345,6 +356,7 @@ export class CallExecutor {
             onRequest,
             middlewareState,
             gateway,
+            onProviderFailure,
             onFinish,
           }),
       ),
@@ -373,10 +385,19 @@ export class CallExecutor {
         onAttempt,
         state,
         'stream-open error',
-        (attempt, onRequest, middlewareState, gateway) =>
+        (attempt, onRequest, middlewareState, gateway, onProviderFailure) =>
           executeStreamCall(
             this.env,
-            { params, requestId, attempt, onRequest, middlewareState, gateway, onFinish },
+            {
+              params,
+              requestId,
+              attempt,
+              onRequest,
+              middlewareState,
+              gateway,
+              onProviderFailure,
+              onFinish,
+            },
             onOpened,
           ),
       ),

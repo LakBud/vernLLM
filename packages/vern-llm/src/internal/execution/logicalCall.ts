@@ -4,7 +4,6 @@ import { callFactsFor, callScopeFor, noopEmit } from '../utils/callScope.utils.j
 import { chainFields } from '../utils/chain.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
 import { middlewareContextNames } from '../utils/middlewareLabels.utils.js';
-import { defersBreakerFailure } from './attempt/attemptEnvironment.js';
 import { describeTargets, type ResolvedTarget } from './targetOrder.js';
 import { normalizeError } from './utils/errors.utils.js';
 import { emitEvent } from './utils/middleware/middleware.utils.js';
@@ -19,7 +18,6 @@ import type {
   FallbackAttempt,
   FallbackOn,
   FinishReason,
-  LLMErrorSnapshot,
   MiddlewareStateBag,
   StreamChunk,
   TargetInfo,
@@ -103,8 +101,12 @@ export async function runFallbackChain<R>(
 ): Promise<FallbackChainOutcome<R>> {
   const fallbackAttempts: FallbackAttempt[] = [];
   // Connection failures left unrecorded until the chain knows whether the machine was offline.
-  const deferred: Array<{ executor: CallExecutor; model: string | undefined; attempt: number }> =
-    [];
+  const deferred: Array<{
+    executor: CallExecutor;
+    model: string | undefined;
+    attempt: number;
+    neverConnected: boolean;
+  }> = [];
   let offline = false;
 
   const { targets } = dependencies;
@@ -148,9 +150,16 @@ export async function runFallbackChain<R>(
       } catch (error) {
         const normalizedError = normalizeError(error, params.signal);
 
-        // The raw error, since an abort since then would hide the deferral behind a new error.
-        if (error instanceof LLMError && defersBreakerFailure(error)) {
-          deferred.push({ executor, model: targetModel, attempt: attemptCount });
+        const deferredFailure = executor.takeDeferredFailure(middlewareState, params.signal);
+
+        if (deferredFailure) {
+          deferred.push({
+            executor,
+            model: targetModel,
+            attempt: attemptCount,
+            // An abort leaves open whether the provider could be reached.
+            neverConnected: deferredFailure.neverConnected && normalizedError.type !== 'aborted',
+          });
         } else {
           // Whatever ended this target, a half-open trial it claimed and never
           // settled must not stay held. Idempotent, so this is also safe when
@@ -194,7 +203,7 @@ export async function runFallbackChain<R>(
           offline =
             targets.length > 1 &&
             deferred.length === targets.length &&
-            fallbackAttempts.every(({ error }) => neverConnected(error));
+            deferred.every((failure) => failure.neverConnected);
 
           // A lone target (or a chain that stopped on its first failure)
           // throws its own error, unchanged from pre-fallback behavior. A cancelled call throws
@@ -236,14 +245,6 @@ export async function runFallbackChain<R>(
       else executor.recordBreakerFailure(model, context, 'connection_failed');
     }
   }
-}
-
-/** Whether a target failed to connect on every attempt, so no provider ever answered it. */
-function neverConnected(error: LLMErrorSnapshot): boolean {
-  return (
-    error.code === 'connection_failed' &&
-    (error.attempts ?? []).every((attempt) => attempt.error.code === 'connection_failed')
-  );
 }
 
 /**
