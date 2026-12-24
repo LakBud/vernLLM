@@ -28,6 +28,7 @@ function setup(onStoreError: 'allow' | 'deny', store: UsageStore = memoryUsageSt
         },
       ],
       onStoreError,
+      storeTimeoutMs: 1_000,
       timeZone: 'UTC',
     },
     store,

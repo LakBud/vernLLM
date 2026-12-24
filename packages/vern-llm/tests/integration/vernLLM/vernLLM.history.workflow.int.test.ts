@@ -7,7 +7,9 @@ import {
   fromOpenAICompatible,
 } from '../../../src/adapters/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
-import { at } from '../../helpers.js';
+import { at, createMockClient, FakeApiError, textResponse } from '../../helpers.js';
+
+import type { ConversationTurn } from '../../../src/index.js';
 
 describe('VernLLM + adapter integration: conversation history', () => {
   describe('OpenAI-compatible', () => {
@@ -647,5 +649,176 @@ describe('VernLLM + adapter integration: conversation history', () => {
         }),
       );
     });
+  });
+});
+
+describe('VernLLM workflow, history the caller changes while the call runs', () => {
+  const turns = (): ConversationTurn[] => [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'b' },
+  ];
+
+  /** What the caller does right after starting the call: add the next turns and edit an old one. */
+  function carryOn(history: ConversationTurn[]) {
+    Object.assign(history[1]!, { content: 'EDITED' });
+    history.push({ role: 'user', content: 'x' }, { role: 'assistant', content: 'NEW' });
+    history.push({ role: 'user', content: 'dangling' });
+  }
+
+  const sent = (create: { mock: { calls: unknown[][] } }) =>
+    create.mock.calls.map(([params]) =>
+      (params as { messages: { content: unknown }[] }).messages.map((message) => message.content),
+    );
+
+  it('sends the same conversation on the first attempt, the retry and the fallback', async () => {
+    const primary = createMockClient([new FakeApiError('down', 503)]);
+    const fallback = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({
+      client: primary.client,
+      model: 'm',
+      maxRetries: 1,
+      baseDelayMs: 1,
+      fallback: { client: fallback.client, model: 'm2' },
+    });
+    const history = turns();
+
+    const pending = llm.call({ userContent: 'x', history });
+    carryOn(history);
+
+    await expect(pending).resolves.toBe('ok');
+    expect(sent(primary.create)).toEqual([
+      ['a', 'b', 'x'],
+      ['a', 'b', 'x'],
+    ]);
+    expect(sent(fallback.create)).toEqual([['a', 'b', 'x']]);
+  });
+
+  it('keeps the conversation a cachedCall started with', async () => {
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'm' });
+    const history = turns();
+
+    const pending = llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: { userContent: 'x', history },
+    });
+    carryOn(history);
+
+    await expect(pending).resolves.toBe('ok');
+    expect(sent(create)).toEqual([['a', 'b', 'x']]);
+  });
+
+  it('passes class instance turns through, keeping what their getters return', async () => {
+    class Turn {
+      #content: string;
+      constructor(
+        private readonly speaker: 'user' | 'assistant',
+        content: string,
+      ) {
+        this.#content = content;
+      }
+      get role() {
+        return this.speaker;
+      }
+      get content() {
+        return this.#content;
+      }
+    }
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'm' });
+    const history = [new Turn('user', 'a'), new Turn('assistant', 'b')] as ConversationTurn[];
+
+    await expect(llm.call({ userContent: 'x', history })).resolves.toBe('ok');
+    await expect(
+      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'x', history } }),
+    ).resolves.toBe('ok');
+
+    expect(sent(create)).toEqual([
+      ['a', 'b', 'x'],
+      ['a', 'b', 'x'],
+    ]);
+  });
+
+  it('reads a class instance request in full, while copying its history', async () => {
+    class Base {
+      #content = 'x';
+      get userContent() {
+        return this.#content;
+      }
+      get history() {
+        return history;
+      }
+    }
+    class Request extends Base {
+      #reserved = 0;
+      systemPrompt = 'own';
+      get userContent() {
+        return `${super.userContent}!`;
+      }
+      async reserveUsage() {
+        reserved = ++this.#reserved;
+      }
+    }
+    let reserved = 0;
+    const history = turns();
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'm' });
+
+    const pending = llm.call(new Request());
+    carryOn(history);
+
+    await expect(pending).resolves.toBe('ok');
+    expect(sent(create)).toEqual([['own', 'a', 'b', 'x!']]);
+    expect(reserved).toBe(1);
+  });
+
+  it.each<[string, (llm: VernLLM, request: { userContent: string }) => Promise<unknown>]>([
+    ['call', (llm, request) => llm.call(request)],
+    [
+      'call with a deadline',
+      (llm, request) => llm.call(Object.assign(request, { deadlineMs: 1_000 })),
+    ],
+    ['cachedCall', (llm, request) => llm.cachedCall({ cacheKey: 'k', ttl: 60, call: request })],
+  ])(
+    'reads only its own fields from a class instance without history, in %s',
+    async (_label, run) => {
+      class Request {
+        get userContent() {
+          return 'x';
+        }
+        get unrelated(): string {
+          throw new Error('not loaded');
+        }
+      }
+      const { client, create } = createMockClient([textResponse('ok')]);
+      const llm = new VernLLM({ client, model: 'm' });
+
+      await expect(run(llm, new Request())).resolves.toBe('ok');
+      expect(sent(create)).toEqual([['x']]);
+    },
+  );
+
+  it('copies a turn with no prototype like any plain object', async () => {
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'm' });
+    const turn = Object.assign(Object.create(null), { role: 'user', content: 'a' });
+    const history: ConversationTurn[] = [turn, { role: 'assistant', content: 'b' }];
+
+    const pending = llm.call({ userContent: 'x', history });
+    turn.content = 'EDITED';
+
+    await pending;
+    expect(sent(create)).toEqual([['a', 'b', 'x']]);
+  });
+
+  it('leaves a missing turn for the history check to reject', async () => {
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'm' });
+
+    await expect(llm.call({ userContent: 'x', history: [null as never] })).rejects.toMatchObject({
+      type: 'invalid_params',
+    });
+    expect(create).not.toHaveBeenCalled();
   });
 });

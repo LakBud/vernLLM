@@ -204,7 +204,7 @@ try {
 - **Ordered fallback**: when every target is open, the call fails fast with `FallbackExhaustedError`
 - **Client side rate limiting**: requests, tokens, and concurrency per target, with a wait queue that adapts after or ahead of a 429
 - **Timeouts**: per attempt, whole call via `deadlineMs`, stream idle, and reader stall
-- **Caching**: `cachedCall` shares one provider call across concurrent misses, treats a failing cache as a miss, and never caches a failed call
+- **Caching**: `cachedCall` shares one provider call across concurrent misses, treats a failing cache read as a miss, and never caches a failed call
 
 ### Observability
 

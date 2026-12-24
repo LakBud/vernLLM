@@ -134,7 +134,7 @@ export interface VernLLMOptions {
   middleware?: VernLLMMiddleware[];
   /**
    * Bounds `transform` and a function `enabled`. Overridable per middleware with `timeoutMs`. `<=
-   * 0` means unbounded. Default 5000.
+   * 0` or `Infinity` means unbounded, and `NaN` throws at construction. Default 5000.
    */
   middlewareTimeoutMs?: number;
 }

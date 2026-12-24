@@ -40,6 +40,7 @@ export interface ResolvedConfig {
   maxSeries: number;
   timeZone: string;
   onStoreError: 'allow' | 'deny';
+  storeTimeoutMs: number;
   store: UsageStore | undefined;
   logger: LoggerOption | undefined;
 }

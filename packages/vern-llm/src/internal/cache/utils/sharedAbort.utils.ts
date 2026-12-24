@@ -15,6 +15,8 @@ export interface SharedAbort {
   join(): () => void;
   /** Marks the shared operation settled, so a later release never aborts it. */
   settle(): void;
+  /** Whether the shared operation is still running: not settled, and not cancelled. */
+  readonly running: boolean;
 }
 
 export function createSharedAbort(): SharedAbort {
@@ -26,6 +28,9 @@ export function createSharedAbort(): SharedAbort {
     signal: controller.signal,
     get participants() {
       return participants;
+    },
+    get running() {
+      return !settled && !controller.signal.aborted;
     },
     join() {
       participants++;
