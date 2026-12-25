@@ -41,7 +41,9 @@ usageMiddleware({
 ```
 
 The zone applies to every budget and to `totals`. Daylight saving is followed, so a day can be 23 or
-25 hours long. A repeated hour is two windows. An unknown zone throws at construction.
+25 hours long. A repeated hour is two windows. A day with no midnight starts where the clock jumps
+to, and one with two midnights starts at the first. Every spelling of UTC, such as `'Etc/UTC'` or
+`'GMT'`, shares the windows of the default. An unknown zone throws at construction.
 
 ## How a call is checked
 
@@ -184,7 +186,28 @@ await Promise.race([usage.flush(), sleep(5_000)]);
 ## Streams
 
 A stream keeps its reservation until `finalResult` settles, then replaces it with the real spend.
-A stream that is aborted reports no usage, but the provider still bills what it generated. Its
-spend is unknown, so the hold stays as the spend: aborting a stream is not a way around a budget.
-The call is counted under `unknownSpendCalls` in the totals, which add nothing to the cost for it.
-A stream that fails some other way without reporting usage frees its hold.
+
+## Aborts and timeouts
+
+A provider can bill a request that was aborted or timed out, and never says how much. Once a request
+was sent and then cut off, the hold stays as the spend, so aborting is not a way around a budget.
+This covers plain calls and streams, a caller's `signal`, `deadlineMs` and request or idle timeouts.
+
+A call has one hold, however many requests it makes. If any of them was cut off, or was still running
+when the call ended, as with a hedge that lost, the spend is the hold or the reported cost, whichever
+is larger. A retry that succeeds after a timeout counts that way too.
+
+The hold is freed when nothing was sent: an abort while queued in the rate limiter, an open circuit,
+a middleware that blocks the call, or a refused budget. A request the provider answered with an error
+and no usage frees it too, and so does a connection that failed.
+
+One case is kept though nothing was sent. A `dispatch` hook of your own that runs inside this
+middleware, as any at the default position does, may still be waiting before `next()` when the call
+is aborted or passes its deadline. This middleware cannot tell that the request never went out.
+
+When middleware both outside and inside this one rerun a call, a cost can land on the wrong one of
+the parallel runs. The total can then be too high by up to a hold, or too low by the cost of an
+answer that landed on a run that was cut off.
+
+A cut off call is counted under `unknownSpendCalls` in the totals, which add nothing to the cost for
+the unknown part.

@@ -90,6 +90,12 @@ const emptyKinds = (): TokenKinds => ({
   reasoning: 0,
 });
 
+/** Whether we ended the request ourselves, before the provider answered with a status. */
+export function isCutOff(error: unknown): boolean {
+  const { type, status } = (error ?? {}) as { type?: unknown; status?: unknown };
+  return (type === 'aborted' || type === 'timeout') && status === undefined;
+}
+
 /**
  * The charges for one logical call. Money stays in integer nano dollars until `commit`. A call can
  * hold several charges: one per attempt that reported usage, wasted or not.
@@ -108,6 +114,10 @@ export class CallRecorder {
   private readonly priced: PricedCharge[] = [];
   private kept = 0;
   private ended = false;
+  /** Provider requests sent whose outcome is not known. */
+  private unanswered = 0;
+  /** The chains a stream opened in. Its cost only arrives if it is read to the end. */
+  private readonly streamChains = new Set<number>();
 
   /** Whether `commit` has settled the call, after which nothing more is recorded. */
   get done(): boolean {
@@ -117,6 +127,39 @@ export class CallRecorder {
   /** Which chain's result the call returned. The main chain unless told otherwise. */
   keep(chain: number): void {
     this.kept = chain;
+  }
+
+  /** Whether `chain` is the one whose result the call returned. */
+  returned(chain = 0): boolean {
+    return this.kept === chain;
+  }
+
+  /**
+   * Follows one provider request. One still running when the call ends, or cut off by an abort or a
+   * timeout, may be billed without ever saying what it cost.
+   */
+  async track(send: () => Promise<void>, streaming: boolean, chain = 0): Promise<void> {
+    this.unanswered++;
+    try {
+      await send();
+    } catch (error) {
+      // Any other failure is the provider's answer, or a request that never reached it.
+      if (!isCutOff(error)) this.unanswered--;
+      throw error;
+    }
+    this.unanswered--;
+    if (streaming) this.streamChains.add(chain);
+  }
+
+  /** Whether a stream opened, so a later cut off leaves its cost unknown. */
+  get streamed(): boolean {
+    return this.streamChains.size > 0;
+  }
+
+  /** Whether some request may be billed for a cost nobody reported. */
+  get costUnknown(): boolean {
+    // A stream of a chain that was not returned is cancelled unread.
+    return this.unanswered > 0 || [...this.streamChains].some((chain) => chain !== this.kept);
   }
 
   /**
