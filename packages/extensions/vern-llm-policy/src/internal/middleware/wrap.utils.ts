@@ -1,3 +1,5 @@
+import { isStreamResult, type JsonValue, type PreDispatchContext } from 'vern-llm';
+
 import { POLICY_CROSS_JOIN_EVENT, POLICY_DECISION_EVENT } from '../../events.js';
 import { policyFlagsKey } from '../../flags.js';
 import { decideCall, joinedRemoved, warnRuleErrors } from './decideCall.utils.js';
@@ -6,7 +8,6 @@ import { crossJoinEvent, decisionEvent } from './event.utils.js';
 import { checkDeclaredNames, type Live } from './live.js';
 
 import type { Decision, PolicyMiddleware } from '../../types/index.js';
-import type { JsonValue, PreDispatchContext } from 'vern-llm';
 
 type Wrap = NonNullable<PolicyMiddleware['wrap']>;
 
@@ -58,7 +59,14 @@ export function createWrap(getLive: () => Live): Wrap {
 
     // Removal is final inside, except for a `cachedCall` join, which shares someone else's call.
     const result = await next({ targets: decision.allowed });
-    reportJoin(live, ctx, result, decision);
+    const report = () => reportJoin(live, ctx, result, decision);
+    if (result.cache === 'join' && isStreamResult(result.value)) {
+      // `meta` names who opened the stream. Who answered is known when it ends, so the report
+      // waits for that without holding the stream back. A failed stream handed over no answer.
+      void result.value.finalResult.then(report, () => {});
+    } else {
+      report();
+    }
     return result;
   };
 }

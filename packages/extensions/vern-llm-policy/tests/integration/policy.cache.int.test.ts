@@ -1,7 +1,16 @@
+import { InMemoryCacheAdapter, VernLLM, type LLMClient } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
 import { policyMiddleware } from '../../src/index.js';
-import { captureLogger, fakeContext, gate, harness, request, until } from '../helpers.js';
+import {
+  captureLogger,
+  fakeContext,
+  gate,
+  harness,
+  request,
+  serverError,
+  until,
+} from '../helpers.js';
 
 const call = { userContent: 'hi', jsonMode: false as const };
 const params = (context?: Record<string, string>) => ({
@@ -121,6 +130,104 @@ describe('cachedCall and policy', () => {
       await Promise.all([first, joiner]);
 
       expect(named(events, 'policy.cross_join')).toEqual([]);
+    });
+  });
+
+  describe('a streamed join on a stream that has opened but not answered', () => {
+    const noB = { id: 'no-b', forbid: { name: 'b' }, when: { context: { region: 'eu' } } };
+
+    /** `primary` opens with a keep alive and holds, so a join lands before anyone has answered. */
+    async function joinOpened(
+      primaryAnswers: boolean,
+      joinerSignal?: AbortSignal,
+      rule: typeof noB | typeof euRule = noB,
+    ) {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const target = (answers: boolean, text: string): LLMClient => ({
+        chat: {
+          completions: {
+            create: () => Promise.reject(serverError()),
+            createStream: () =>
+              (async function* () {
+                yield { type: 'ping' as const };
+                await held;
+                if (!answers) throw serverError();
+                yield { type: 'text-delta' as const, delta: text };
+              })(),
+          },
+        },
+      });
+      const events: string[] = [];
+      let decisions = 0;
+      const llm = new VernLLM({
+        client: target(primaryAnswers, 'from primary'),
+        name: 'primary',
+        model: 'm',
+        maxRetries: 0,
+        logger: 'silent',
+        cache: new InMemoryCacheAdapter(),
+        fallback: [{ client: target(true, 'from b'), name: 'b', model: 'm' }],
+        middleware: [policyMiddleware({ logger: 'silent', rules: [rule] })],
+        onEvent: (event) => {
+          if (event.kind !== 'custom') return;
+          if (event.name === 'policy.decision') decisions++;
+          else events.push(event.name);
+        },
+      });
+      const stream = (region: string, signal?: AbortSignal) =>
+        llm.cachedCall({
+          cacheKey: 'shared',
+          ttl: 60_000,
+          call: { ...call, stream: true as const, context: { region }, signal },
+        });
+
+      const first = await stream('us');
+      const joiner = await stream('eu', joinerSignal);
+      expect(decisions).toBe(2);
+      return { events, release, first, joiner };
+    }
+
+    it('reports the target that answered in the end, once, without the chunks being read', async () => {
+      const { events, release, first, joiner } = await joinOpened(false);
+      expect(events).toEqual([]);
+
+      release();
+      await Promise.all([first.finalResult, joiner.finalResult]);
+
+      expect(events).toEqual(['policy.cross_join']);
+    });
+
+    it('says nothing when the target that answered is one the joiner may use', async () => {
+      const { events, release, joiner } = await joinOpened(true);
+
+      release();
+      expect(await joiner.finalResult).toBe('from primary');
+
+      expect(events).toEqual([]);
+    });
+
+    it('says nothing about a removed target that opened the stream and did not answer', async () => {
+      const { events, release, joiner } = await joinOpened(false, undefined, euRule);
+
+      release();
+      expect(await joiner.finalResult).toBe('from b');
+
+      expect(events).toEqual([]);
+    });
+
+    it('says nothing to a joiner that left before any answer reached it', async () => {
+      const controller = new AbortController();
+      const { events, release, first, joiner } = await joinOpened(false, controller.signal);
+
+      controller.abort();
+      await swallow(joiner.finalResult);
+      release();
+      await first.finalResult;
+
+      expect(events).toEqual([]);
     });
   });
 
