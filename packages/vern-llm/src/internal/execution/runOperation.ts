@@ -3,6 +3,7 @@ import { callFactsFor, callScopeFor, noopEmit } from '../utils/callScope.utils.j
 import { logError } from '../utils/logger.utils.js';
 import { modelForTarget } from './logicalCall.js';
 import { describeTargets, narrowTargets, type ResolvedTarget } from './targetOrder.js';
+import { noteStream } from './utils/contentArrival.utils.js';
 import { ChainSet, type Chain, type KeptChain } from './utils/middleware/chains.utils.js';
 import {
   emitEvent,
@@ -122,7 +123,7 @@ export async function runOperation(
   const reruns = { count: 0 };
 
   // Each level takes the order left by the levels outside it, and the chain it runs in.
-  let next: Inner = coreOperation;
+  let next: Inner = (current, chain) => coreOperation(current, chain).then(noteStream);
 
   for (let middlewareIndex = wrapOrder.length - 1; middlewareIndex >= 0; middlewareIndex--) {
     const middleware = wrapOrder[middlewareIndex]!;

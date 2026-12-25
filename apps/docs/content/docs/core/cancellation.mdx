@@ -64,7 +64,15 @@ Pass `Infinity`, or omit `deadlineMs`, for no deadline.
 
 Middleware reads when the deadline runs out as `ctx.deadlineAt`, in epoch milliseconds, absent without a deadline. See [Call facts](/docs/core/middleware#call-facts).
 
-A deadline only bounds getting to a final result: choosing a target, retrying, and opening a stream. Once a stream has actually opened, `deadlineMs` no longer applies to it: `timeoutMs` only bounds opening the stream and receiving its first chunk, and every gap after that is bounded separately by `chunkIdleTimeoutMs`. Neither option, nor `deadlineMs`, imposes a total time limit on the rest of an already-opened stream. See [Per-chunk idle timeout](/docs/core/streaming#per-chunk-idle-timeout) for the full contract.
+Neither needs the client to honor the signal. The call rejects at once, and whatever the client answers later is dropped: it is not cached or reported as usage, and a late stream is closed. The provider may still bill that request.
+
+As after `timeoutMs`, the rate limit slot is freed at once, so a client that ignores the signal can have more requests running than `maxConcurrent`. The late answer's usage is not reported either, so the usage package keeps its estimate as spend and marks it unknown.
+
+A deadline only bounds getting to an answer: choosing a target, retrying, and waiting for a stream's first content. Content is text or a tool call. A keep alive ping, a thinking block or a refusal is not. So a stream that `call()` or `cachedCall()` returns without content keeps the deadline until its content arrives, and `finalResult` and `chunks` reject with `deadline_exceeded` if it passes first. Once a returned stream has content the deadline stops, even while a `dispatch` hook is still working, and `chunkIdleTimeoutMs` bounds every later gap. See [Per-chunk idle timeout](/docs/core/streaming#per-chunk-idle-timeout).
+
+A `wrap` still working after `next()` has not let the call return, so the deadline can still pass and end a stream that already has content. A `wrap` can copy the result from `next()`, as long as it keeps the `meta` or the stream in `value`. One that replaces both hides which stream it returns, and the deadline then stops when the call returns.
+
+A passed deadline is not itself counted toward the circuit breaker, while a `timeoutMs` timeout is.
 
 ## Chains and cancellation
 
@@ -74,13 +82,15 @@ also fires when the call's `signal` or `deadlineMs` does. When the `wrap` settle
 result it didn't return is cancelled, pending ones included, and a cancelled chain never counts
 toward the circuit breaker.
 
+Until the call returns, the deadline covers every chain, and all of them end when it passes, a stream with content included. After the return only the chain that the returned stream came from matters. A deadline that has stopped never starts again, so it does not bound a chain started later.
+
 ## Cached calls and cancellation
 
 `cachedCall()` also accepts a caller-provided `signal`.
 
 Each coalesced caller has its own signal and cancellation lifecycle. Aborting one coalesced caller does not cancel the shared in-flight operation for other callers.
 
-This covers the top level `signal`, `call.signal`, and `call.deadlineMs`. Each only ends that caller's wait, and takes effect right away, also while the cache is being read. The read itself is not cancelled. The shared provider request is aborted once every coalesced caller has left.
+This covers the top level `signal`, `call.signal`, and `call.deadlineMs`. Each only ends that caller's wait, and takes effect right away, also while the cache is being read. The read itself is not cancelled. The shared provider request is aborted once every coalesced caller has left. A caller that joins a shared stream has its deadline until that stream has content.
 
 ```ts title="cached-abort.ts"
 const controller = new AbortController();

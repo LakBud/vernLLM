@@ -38,6 +38,7 @@ export async function executeStreamCall<T>(
   env: AttemptEnvironment,
   args: AttemptArgs<T>,
   onOpened?: () => void,
+  onContent?: () => void,
 ): Promise<{
   chunks: AsyncIterable<StreamChunk>;
   finalResult: Promise<T | CallWithToolsResult<T>>;
@@ -75,33 +76,65 @@ export async function executeStreamCall<T>(
     ? AbortSignal.any([params.signal, streamController.signal])
     : streamController.signal;
 
+  /** Reports the usage of a stream that failed before content, and frees its slot with it. */
+  const reportFailedOpen = (wireUsage: WireUsageChunk, error: unknown, terminal: boolean) => {
+    const usage = toTokenUsage(wireUsage, {
+      requestId,
+      model,
+      providerName: env.providerName,
+      isFallback: env.isFallback,
+    });
+    const normalized = normalizeError(error, params.signal, undefined, env.maxRetryAfterMs);
+
+    if (normalized.type !== 'aborted') {
+      env.usageReporter.reportFailure(
+        usage,
+        normalized,
+        attempt,
+        gateway.buildAttemptContext(attempt, params.signal, state),
+        terminal,
+      );
+    }
+
+    release?.(env.usageReporter.actualTokensFor(usage));
+    release = undefined;
+  };
+
   try {
     const chunkIdleTimeoutMs = params.chunkIdleTimeoutMs ?? env.chunkIdleTimeoutMs;
-    let opened!: {
-      head: IteratorResult<WireStreamChunk>;
-      rest: AsyncIterator<WireStreamChunk>;
-    };
+    let opened!: OpenedRead;
 
     await dispatchToProvider(env, dispatch, params.signal, args.onProviderFailure, async () => {
+      let streamIterator: AsyncIterator<WireStreamChunk> | undefined;
+
       const { iterator, first } = await withTimeout(
         async (attemptSignal) => {
-          const streamIterator = createStream(request, { signal: attemptSignal })[
-            Symbol.asyncIterator
-          ]();
+          streamIterator = createStream(request, { signal: attemptSignal })[Symbol.asyncIterator]();
           let firstResult = await streamIterator.next();
 
           // A hint comes from headers, before any body. Counting it as the
           // open would skip retries and fallback on a failed first chunk.
-          while (!firstResult.done && firstResult.value.type === 'rate_limit_hint') {
+          while (
+            !attemptSignal.aborted &&
+            !firstResult.done &&
+            firstResult.value.type === 'rate_limit_hint'
+          ) {
             env.limiter?.reactToRateLimitHint(firstResult.value.hint);
             firstResult = await streamIterator.next();
           }
+
+          // A client that ignores the signal can open after the attempt was given up on.
+          if (attemptSignal.aborted) closeIterator(streamIterator, streamController);
 
           return { iterator: streamIterator, first: firstResult };
         },
         env.timeoutMs,
         combinedExternal,
-      );
+      ).catch((error: unknown) => {
+        // Now too, for a stream whose `return` can end a `next` that never settles.
+        if (streamIterator) closeIterator(streamIterator, streamController);
+        throw error;
+      });
 
       // A ping counts as open, so a thinking phase longer than `timeoutMs`
       // only needs pings to stay open.
@@ -119,29 +152,11 @@ export async function executeStreamCall<T>(
         params.signal,
         env.limiter,
         env.logger,
-        (wireUsage, error) => {
-          const usage = toTokenUsage(wireUsage, {
-            requestId,
-            model,
-            providerName: env.providerName,
-            isFallback: env.isFallback,
-          });
-          const normalized = normalizeError(error, params.signal, undefined, env.maxRetryAfterMs);
-
-          if (normalized.type !== 'aborted') {
-            env.usageReporter.reportFailure(
-              usage,
-              normalized,
-              attempt,
-              gateway.buildAttemptContext(attempt, params.signal, state),
-              true,
-            );
-          }
-
-          release?.(env.usageReporter.actualTokensFor(usage));
-          release = undefined;
-        },
+        (wireUsage, error) => reportFailedOpen(wireUsage, error, true),
       );
+
+      // Said here, so a `dispatch` hook still working after `next()` does not count as waiting.
+      if (!opened.head.done) onContent?.();
 
       // Some SDKs end an aborted stream without an error, so only a live call proves it was empty.
       if (opened.head.done && !params.signal?.aborted) {
@@ -149,11 +164,13 @@ export async function executeStreamCall<T>(
       }
     });
 
-    const { head, rest } = opened;
+    const { head, rest, emptyUsage } = opened;
 
-    // Same error as an empty non-streaming response, so retry treats both alike.
+    // Same error and report as an empty non-streaming response, so both are treated alike.
     if (head.done) {
-      throw emptyStreamError();
+      const error = emptyStreamError();
+      if (emptyUsage) reportFailedOpen(emptyUsage, error, false);
+      throw error;
     }
 
     // Snapshot: `release` is cleared below once ownership passes to the stream.
@@ -262,7 +279,15 @@ export async function executeStreamCall<T>(
 
 /** A stream that ended before any content. */
 function emptyStreamError(): LLMError {
-  return new LLMError('Empty LLM response', 'api');
+  return new LLMError('Empty LLM response', 'api', { code: 'empty_response' });
+}
+
+/** Where `readUntilContent` stopped. */
+interface OpenedRead {
+  head: IteratorResult<WireStreamChunk>;
+  rest: AsyncIterator<WireStreamChunk>;
+  /** The usage of a stream that ended with no content. */
+  emptyUsage?: WireUsageChunk;
 }
 
 /**
@@ -280,12 +305,17 @@ async function readUntilContent(
   limiter: RateLimiterAdapter | undefined,
   logger: Logger,
   onFailedUsage: (usage: WireUsageChunk, error: unknown) => void,
-): Promise<{ head: IteratorResult<WireStreamChunk>; rest: AsyncIterator<WireStreamChunk> }> {
+): Promise<OpenedRead> {
   const held: WireStreamChunk[] = [];
   let current = first;
   let refused = false;
   let schemaFailed = false;
   let incomplete = false;
+  const lastUsage = (): WireUsageChunk | undefined =>
+    held.reduce<WireUsageChunk | undefined>(
+      (last, chunk) => (chunk.type === 'usage' ? chunk.usage : last),
+      undefined,
+    );
 
   try {
     while (!current.done && !isContentChunk(current.value)) {
@@ -318,13 +348,14 @@ async function readUntilContent(
   } catch (error) {
     closeIterator(iterator, streamController);
 
-    const lastUsage = [...held].reverse().find((chunk) => chunk.type === 'usage');
-    if (lastUsage?.type === 'usage') onFailedUsage(lastUsage.usage, error);
+    const usage = lastUsage();
+    if (usage) onFailedUsage(usage, error);
 
     throw error;
   }
 
-  if (current.done || held.length === 0) return { head: current, rest: iterator };
+  if (current.done) return { head: current, rest: iterator, emptyUsage: lastUsage() };
+  if (held.length === 0) return { head: current, rest: iterator };
 
   // Replays the held chunks, then the content chunk, then the live stream.
   const queue: WireStreamChunk[] = [...held.slice(1), current.value];

@@ -5,6 +5,8 @@ import { chainFields } from '../utils/chain.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
 import { middlewareContextNames } from '../utils/middlewareLabels.utils.js';
 import { describeTargets, type ResolvedTarget } from './targetOrder.js';
+import { noteContent } from './utils/contentArrival.utils.js';
+import { stampDeadlineCode } from './utils/deadline.utils.js';
 import { normalizeError } from './utils/errors.utils.js';
 import { emitEvent } from './utils/middleware/middleware.utils.js';
 
@@ -415,7 +417,10 @@ export async function executeLogicalStreamCall<T>(
   const { promise: opened, resolve: resolveOpened } = createDeferred<Opened>();
   let finishReason: FinishReason | undefined;
 
-  const chain = runFallbackChain(
+  // Resolved at this chain's first content, or when it ends without any.
+  const { promise: content, resolve: contentArrived } = createDeferred<void>();
+
+  const running = runFallbackChain(
     dependencies,
     params,
     requestId,
@@ -434,13 +439,22 @@ export async function executeLogicalStreamCall<T>(
         (reason) => {
           finishReason = reason;
         },
+        contentArrived,
       );
     },
     soleTarget,
   );
 
+  // Stamped here too, since the stream may already be with the caller when the deadline passes.
+  const chain = running.catch((error: unknown) => {
+    throw stampDeadlineCode(error, params.signal);
+  });
+
   // Handled through `finalResult` and `chunks` once the stream has opened.
-  chain.catch(() => {});
+  chain.then(
+    () => contentArrived(),
+    () => contentArrived(),
+  );
 
   const first = await Promise.race([
     opened.then((value) => ({ kind: 'opened' as const, value })),
@@ -459,6 +473,7 @@ export async function executeLogicalStreamCall<T>(
     params.signal,
   );
   if (params.meta) params.meta.current = meta;
+  noteContent(meta, content);
 
   const finalResult = chain.then(async (outcome) => {
     // Same object the caller already holds, so a reopened stream shows up in it.

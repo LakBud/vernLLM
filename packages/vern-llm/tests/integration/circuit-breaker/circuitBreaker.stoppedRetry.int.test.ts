@@ -172,7 +172,7 @@ describe('breaker outcome of a call whose retry VernLLM stopped', () => {
 
     it.each([
       ['a 400', new FakeApiError('bad request', 400), {}],
-      ['an empty stream', [], { unknown: 1 }],
+      ['an empty stream', [], { empty_response: 1 }],
     ])('judges %s for a stream too', async (_name, answer, breakdown) => {
       const { signal, middleware } = abortAfter(2);
       const { client } = createMockStreamingClient([down(), answer]);
