@@ -163,7 +163,7 @@ export type WireStreamChunk =
       delta?: string;
     }
   | {
-      /** Why generation stopped, as the provider spells it. Never reaches callers; core maps it onto `FinishReason`. */
+      /** Why generation stopped, as the provider spells it. Never reaches callers; core maps it onto `FinishReason`, or fails the call on `'schema_enforcement_failed'`. */
       type: 'finish';
       reason: string;
     }

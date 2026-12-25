@@ -81,6 +81,9 @@ export type LLMErrorCode =
   | 'tool_arguments_parse_failed'
   | 'stream_frame_invalid'
   | 'response_truncated'
+  // Schema (validation)
+  /** The provider gave up on matching the schema, so its answer is unusable. Not retried, but another target may do better. */
+  | 'schema_enforcement_failed'
   // Soft failure (api, default; a custom code can also override the type)
   | 'soft_failure_detected';
 

@@ -3,7 +3,8 @@ import { raceAbort } from '../../cache/utils/sharedAbort.utils.js';
 import { finalizeResponse } from '../responseFinalizer.js';
 import { buildStreamResult, closeIterator } from '../streamAccumulator.js';
 import { normalizeError } from '../utils/errors.utils.js';
-import { refusalError } from '../utils/response/responseShape.utils.js';
+import { isSchemaFailure } from '../utils/response/finishReason.utils.js';
+import { refusalError, schemaEnforcementError } from '../utils/response/responseShape.utils.js';
 import { toTokenUsage } from '../utils/response/usage.utils.js';
 import { withChunkIdleTimeout, withTimeout } from '../utils/retry/retry.utils.js';
 import {
@@ -196,7 +197,7 @@ export async function executeStreamCall<T>(
 
         releaseAtOpen?.(env.usageReporter.actualTokensFor(usage));
       },
-      finalize: (textAcc, wireToolCalls, usage, thinking, finishReason) => {
+      finalize: (textAcc, wireToolCalls, usage, thinking, finishReason, schemaFailed) => {
         const actualTokens = env.usageReporter.actualTokensFor(usage);
 
         try {
@@ -212,6 +213,8 @@ export async function executeStreamCall<T>(
             finalizeDependencies(env, gateway, model),
             finishReason === 'length',
             thinking,
+            undefined,
+            schemaFailed,
           );
 
           releaseAtOpen?.(actualTokens, true);
@@ -268,6 +271,7 @@ async function readUntilContent(
   const held: WireStreamChunk[] = [];
   let current = first;
   let refused = false;
+  let schemaFailed = false;
 
   try {
     while (!current.done && !isContentChunk(current.value)) {
@@ -278,6 +282,7 @@ async function readUntilContent(
       } else if (chunk.type !== 'ping') {
         // A refusal is held too, so one that comes before text is still seen by the accumulator.
         if (chunk.type === 'refusal') refused = true;
+        if (chunk.type === 'finish') schemaFailed = isSchemaFailure(chunk.reason);
         held.push(chunk);
       }
 
@@ -291,6 +296,7 @@ async function readUntilContent(
 
     // Read to the end first so the usage chunk after a refusal is reported. Content wins.
     if (current.done && refused) throw refusalError();
+    if (current.done && schemaFailed) throw schemaEnforcementError();
   } catch (error) {
     closeIterator(iterator, streamController);
 

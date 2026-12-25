@@ -110,8 +110,10 @@ VernLLM can't detect a cut stream for you, and would return the partial text as 
 throw new LLMError('The stream was cut off', 'network', { code: 'stream_incomplete' });
 ```
 
-Set `finish_reason: 'length'` on a choice when the provider stopped at `max_tokens`. Output that then
-fails to parse becomes a retryable `response_truncated` error.
+Set `finish_reason: 'length'` on a choice when the provider stopped at its token limit. Output that
+then fails to parse becomes a retryable `response_truncated` error. Set
+`'schema_enforcement_failed'` when the provider could not match the schema, and the call fails with
+[that code](/docs/core/error-handling#error-codes).
 
 This is what `fromFetch`, `fromAnthropic`, `fromGemini`, and `fromBedrock` each compile down to
 internally. Implementing it directly is more work than `fromFetch`, but avoids the intermediate

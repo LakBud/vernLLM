@@ -31,3 +31,12 @@ export function assertForcedJsonSchemaToolInputIsObject(
     );
   }
 }
+
+/**
+ * A cut off tool input as the unfinished JSON a stream would have given, since the SDK hands over a
+ * closed object with fields missing. `{}` was started, so it is unfinished too. `''` when there is no
+ * tool, or its input is not an object.
+ */
+export function cutOffJson(input: unknown): string {
+  return input !== null && typeof input === 'object' ? JSON.stringify(input).slice(0, -1) : '';
+}

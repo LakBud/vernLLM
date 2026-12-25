@@ -136,8 +136,8 @@ the total less `cacheReadTokens`. See [Rate Limiting](/docs/core/rate-limiting#c
 
 ## Models that reject a forced tool_choice
 
-Claude Fable 5.1 and later, Opus 5.5 and later, and every Claude major 6 and later reject a
-`tool_choice` that forces tool use. On those models `fromAnthropic`:
+Claude Fable and Mythos 5.1 and later, Opus and Sonnet 5.5 and later, and every Claude major 6
+and later reject a `tool_choice` that forces tool use. On those models `fromAnthropic`:
 
 | Request                                | Result                                                                               |
 | -------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -207,6 +207,21 @@ A response with `stop_reason: 'refusal'` and no content or tool calls fails once
 with no retry and no fallback by default. A `refusal` stop reason that arrives after text, on a
 stream or not, returns the text as it is, with `meta.current.finishReason` set to `refusal`. See
 [Error Handling](/docs/core/error-handling) and [Why the answer stopped](/docs/core/provider-fallback#why-the-answer-stopped).
+
+## Structured output that fails
+
+With `jsonSchema`, these stop reasons can fail the call:
+
+- `schema_enforcement_failed`: Claude could not match the schema. The call fails with
+  [`schema_enforcement_failed`](/docs/core/error-handling#error-codes), which is not retried and
+  moves on to the next fallback, unless a stream already sent content.
+- `max_tokens`: a partial answer fails with the retryable `response_truncated`.
+- `model_context_window_exceeded`: a partial answer fails with a `parse` error that is not retried,
+  since the same request would fill the window again.
+
+A cut off answer where the forced tool never started is an empty response, which is retried and
+falls back. Where the schema is sent as a forced tool, a call without streaming treats JSON that
+happens to be complete as partial, since the response can't show that it is.
 
 ## Multimodal input
 

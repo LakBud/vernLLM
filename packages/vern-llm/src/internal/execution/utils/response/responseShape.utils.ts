@@ -106,6 +106,13 @@ export function refusalError(): LLMError {
   });
 }
 
+/** The provider gave up on matching the schema. Whatever it sent is left out of the error. */
+export function schemaEnforcementError(): LLMError {
+  return new LLMError('The provider could not match the schema', 'validation', {
+    code: 'schema_enforcement_failed',
+  });
+}
+
 /** Everything `shapeResponse` needs beyond the raw response itself. */
 export interface ShapeResponseParams<T> {
   rawContent: string | null | undefined;

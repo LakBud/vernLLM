@@ -1,6 +1,6 @@
 import { readRateLimitHint } from '../../utils/rate-limit/rateLimitHint.utils.js';
 import { finalizeResponse } from '../responseFinalizer.js';
-import { toFinishReason } from '../utils/response/finishReason.utils.js';
+import { isSchemaFailure, toFinishReason } from '../utils/response/finishReason.utils.js';
 import { withTimeout } from '../utils/retry/retry.utils.js';
 import {
   finalizeDependencies,
@@ -79,6 +79,7 @@ export async function executeCall<T>(
         truncated,
         thinking,
         refusal,
+        isSchemaFailure(choice?.finish_reason),
       );
     } catch (error) {
       // Reconcile usage and free the slot, but never grow AIMD for a

@@ -1,6 +1,7 @@
 import { finishReason, mapFinishReason } from '../internal/finishReason.js';
 import {
   assertForcedJsonSchemaToolInputIsObject,
+  cutOffJson,
   throwMissingForcedJsonSchemaTool,
 } from '../internal/forcedJsonSchemaTool.js';
 import { refusalReason } from '../internal/refusalReason.js';
@@ -8,19 +9,20 @@ import { refusalReason } from '../internal/refusalReason.js';
 import type { ThinkingBlock, WireToolCall } from '../../types/index.js';
 import type { AnthropicResponse, AnthropicUsage } from './types.js';
 
-/** `stop_reason` values that mean the model declined. */
 const FINISH_REASONS = {
   end_turn: 'stop',
   stop_sequence: 'stop',
   max_tokens: 'length',
   tool_use: 'tool_calls',
   refusal: 'refusal',
+  schema_enforcement_failed: 'schema_enforcement_failed',
 } as const;
 
-/** The shared finish reason for a `stop_reason`. */
+/** The wire finish reason for a `stop_reason`. */
 export const claudeFinishReason = (reason: string | null | undefined) =>
   mapFinishReason(reason, FINISH_REASONS);
 
+/** `stop_reason` values that mean the model declined. */
 export const REFUSAL_STOP_REASONS: ReadonlySet<string> = new Set(['refusal']);
 
 const finite = (value: number | null | undefined) =>
@@ -93,7 +95,14 @@ export function toWireResponse(response: AnthropicResponse, toolName: string | u
       (block) => block.type === 'tool_use' && block.name === toolName,
     );
 
-    if (toolUse) {
+    const stop = claudeFinishReason(response.stop_reason);
+
+    if (stop === 'schema_enforcement_failed') {
+      // Core fails it with its own code, whatever came back.
+      text = '';
+    } else if (stop === 'length' || response.stop_reason === 'model_context_window_exceeded') {
+      text = cutOffJson(toolUse?.input);
+    } else if (toolUse) {
       assertForcedJsonSchemaToolInputIsObject('Anthropic', toolName, toolUse.input);
 
       text = JSON.stringify(toolUse.input);

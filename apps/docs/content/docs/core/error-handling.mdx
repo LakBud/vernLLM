@@ -119,6 +119,16 @@ The currently defined tool contract codes are:
 | `tool_choice_none_violated` | `validation` | The provider returned `tool_calls` despite `toolChoice: 'none'`. See [Tool Calling](/docs/core/tool-calling). |
 | `unexpected_tool_calls`     | `validation` | The provider returned `tool_calls` when no `tools` were sent with the call at all.                            |
 
+The currently defined schema code is:
+
+| Code                        | Error type   | Meaning                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_enforcement_failed` | `validation` | The provider could not match the schema (`stop_reason: 'schema_enforcement_failed'` on Claude), so nothing it sent is used. Never retried, but unlike other `validation` errors it moves on to the next [fallback](/docs/core/provider-fallback), unless a stream already sent content. Never counts toward the breaker. Tokens are billed and reported through `onUsageFailure`. |
+
+On a stream, text or tool call chunks can arrive before this error. Discard them. Amazon Bedrock
+usually reports the same case as its own error, see
+[Bedrock](/docs/integrations/bedrock#structured-output-that-fails).
+
 The currently defined caller input codes are:
 
 | Code                        | Error type       | Meaning                                                                                                                                                                                                                                                                                                                                                                                |
@@ -226,9 +236,9 @@ The currently defined connectivity codes are:
 
 The currently defined parsing code is:
 
-| Code                 | Error type | Meaning                                                                                                                                                         |
-| -------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `response_truncated` | `parse`    | The provider stopped at `max_tokens` and the output couldn't be parsed. Retryable, and never counts toward the breaker. The original parse error is on `cause`. |
+| Code                 | Error type | Meaning                                                                                                                                                            |
+| -------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `response_truncated` | `parse`    | The provider stopped at its token limit and the output couldn't be parsed. Retryable, and never counts toward the breaker. The original parse error is on `cause`. |
 
 The currently defined stream reader code is:
 

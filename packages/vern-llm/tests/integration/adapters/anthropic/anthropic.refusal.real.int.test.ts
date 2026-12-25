@@ -1,14 +1,14 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { fromAnthropic } from '../../../../src/adapters/claude/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
 import { drain } from '../../../helpers.js';
 import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../../realSdkServer.js';
 
-import type { CallMeta } from '../../../../src/types/index.js';
+import type { CallMeta, LLMError, TokenUsage } from '../../../../src/types/index.js';
 
-describe('Anthropic provider refusals (real @anthropic-ai/sdk client)', () => {
+describe('Anthropic stop reasons that fail a call (real @anthropic-ai/sdk client)', () => {
   let server: RealSdkServer | undefined;
 
   afterEach(async () => {
@@ -123,6 +123,8 @@ describe('Anthropic provider refusals (real @anthropic-ai/sdk client)', () => {
     }
   });
 
+  const toolUse = (input: unknown) => ({ type: 'tool_use', id: 'tu_1', name: 'Summary', input });
+
   const summarySchema = {
     name: 'Summary',
     schema: { type: 'object', properties: { headline: { type: 'string' } } },
@@ -233,5 +235,309 @@ describe('Anthropic provider refusals (real @anthropic-ai/sdk client)', () => {
     await expect(llm.call({ userContent: 'hi', jsonMode: false })).rejects.toMatchObject({
       code: 'empty_response',
     });
+  });
+
+  /** A primary with `responses`, a fallback that answers, and what was reported on the way. */
+  async function structured(
+    responses: Parameters<typeof startRealSdkServer>[0],
+    options: { model: string; maxRetries: number; parseJson?: (content: string) => unknown },
+  ) {
+    server = await startRealSdkServer(responses);
+    const failures: Array<{ usage: TokenUsage; error: LLMError }> = [];
+    const answered = vi.fn(async () => ({
+      choices: [{ message: { content: '{"headline":"from fallback"}' } }],
+    }));
+    const streamed = vi.fn(async function* () {
+      yield { type: 'text-delta' as const, delta: '{"headline":"from fallback"}' };
+      yield { type: 'finish' as const, reason: 'stop' };
+    });
+    const llm = new VernLLM({
+      client: fromAnthropic(
+        new Anthropic({ apiKey: 'test-key', baseURL: server.url, maxRetries: 0 }),
+      ),
+      ...options,
+      baseDelayMs: 0,
+      circuitBreaker: { threshold: 1 },
+      fallback: {
+        client: { chat: { completions: { create: answered, createStream: streamed } } },
+        model: 'other',
+      },
+      onUsageFailure: (usage, error) => failures.push({ usage, error }),
+    });
+
+    return { llm, answered, streamed, failures };
+  }
+
+  describe('schema_enforcement_failed', () => {
+    const native = { model: 'claude-opus-5-6', maxRetries: 3 };
+
+    it.each([
+      ['no content', []],
+      ['JSON cut short', [{ type: 'text', text: '{"headline":"par' }]],
+      ['JSON that parses', [{ type: 'text', text: '{"headline":""}' }]],
+      ['a leftover tool call', [{ type: 'tool_use', id: 'tu_1', name: 'lookup', input: {} }]],
+    ])('goes straight to the fallback with %s', async (_, content) => {
+      const { llm, answered, failures } = await structured(
+        [{ body: message(content, 'schema_enforcement_failed') }],
+        native,
+      );
+
+      await expect(llm.call({ userContent: 'hi', jsonSchema: summarySchema })).resolves.toEqual({
+        headline: 'from fallback',
+      });
+      expect(server?.requests).toHaveLength(1);
+      expect(answered).toHaveBeenCalledOnce();
+      expect(llm.getCircuitState()).toBe('closed');
+      expect(failures).toMatchObject([
+        {
+          usage: { promptTokens: 12, completionTokens: 6 },
+          error: { type: 'validation', code: 'schema_enforcement_failed' },
+        },
+      ]);
+    });
+
+    it('fails with its own code when a forced tool never matched', async () => {
+      const { llm, failures } = await structured(
+        [{ body: message([], 'schema_enforcement_failed') }],
+        { model: 'claude-test', maxRetries: 3 },
+      );
+
+      await llm.call({ userContent: 'hi', jsonSchema: summarySchema });
+
+      expect(server?.requests).toHaveLength(1);
+      expect(failures).toMatchObject([{ error: { code: 'schema_enforcement_failed' } }]);
+    });
+
+    it.each(['claude-opus-5-6', 'claude-test'])(
+      'sends a stream with no content to a fallback that can stream, on %s',
+      async (model) => {
+        const { llm, streamed, failures } = await structured(
+          [{ raw: refusalStream('schema_enforcement_failed') }],
+          { model, maxRetries: 3 },
+        );
+
+        const { chunks, finalResult } = await llm.call({
+          userContent: 'hi',
+          jsonSchema: summarySchema,
+          stream: true,
+        });
+        await drain(chunks);
+
+        await expect(finalResult).resolves.toEqual({ headline: 'from fallback' });
+        expect(server?.requests).toHaveLength(1);
+        expect(streamed).toHaveBeenCalledOnce();
+        expect(llm.getCircuitState()).toBe('closed');
+        expect(failures).toMatchObject([
+          { usage: { promptTokens: 12, completionTokens: 6 }, error: { type: 'validation' } },
+        ]);
+      },
+    );
+
+    it('fails a stream whose text had already reached the caller', async () => {
+      const { llm, failures } = await structured(
+        [{ raw: refusalStream('schema_enforcement_failed', '{"headline":""}') }],
+        native,
+      );
+
+      const { chunks, finalResult } = await llm.call({
+        userContent: 'hi',
+        jsonSchema: summarySchema,
+        stream: true,
+      });
+
+      // Like a parse failure: the chunks end cleanly and only finalResult rejects.
+      await drain(chunks);
+      await expect(finalResult).rejects.toMatchObject({ code: 'schema_enforcement_failed' });
+      expect(llm.getCircuitState()).toBe('closed');
+      expect(failures).toMatchObject([{ usage: { completionTokens: 6 } }]);
+    });
+  });
+
+  describe('a forced json_schema tool that was cut off', () => {
+    it('is retried as truncated when part of its input came', async () => {
+      const { llm, answered, failures } = await structured(
+        [
+          { body: message([toolUse({ headline: 'Half a' })], 'max_tokens') },
+          { body: message([toolUse({ headline: 'Whole answer' })], 'tool_use') },
+        ],
+        { model: 'claude-test', maxRetries: 1 },
+      );
+
+      await expect(llm.call({ userContent: 'hi', jsonSchema: summarySchema })).resolves.toEqual({
+        headline: 'Whole answer',
+      });
+      expect(answered).not.toHaveBeenCalled();
+      expect(failures).toMatchObject([
+        { usage: { completionTokens: 6 }, error: { type: 'parse', code: 'response_truncated' } },
+      ]);
+    });
+  });
+
+  it('counts an empty input cut off at max_tokens as truncated, leaving the circuit closed', async () => {
+    const input = {};
+    const stopReason = 'max_tokens';
+    const { llm, failures } = await structured([{ body: message([toolUse(input)], stopReason) }], {
+      model: 'claude-test',
+      maxRetries: 0,
+    });
+
+    await expect(llm.call({ userContent: 'hi', jsonSchema: summarySchema })).rejects.toMatchObject({
+      type: 'parse',
+      code: 'response_truncated',
+    });
+    expect(llm.getCircuitState()).toBe('closed');
+    expect(failures).toMatchObject([{ error: { code: 'response_truncated' } }]);
+  });
+
+  it.each([100, 'text', null, true])(
+    'treats a cut off input of %j as an empty response',
+    async (input) => {
+      const { llm, failures } = await structured(
+        [{ body: message([toolUse(input)], 'max_tokens') }],
+        {
+          model: 'claude-test',
+          maxRetries: 0,
+        },
+      );
+
+      await expect(llm.call({ userContent: 'hi', jsonSchema: summarySchema })).resolves.toEqual({
+        headline: 'from fallback',
+      });
+      expect(failures).toMatchObject([{ error: { code: 'empty_response' } }]);
+    },
+  );
+
+  describe('cut off with nothing usable', () => {
+    /** A stream with one content block that got no deltas, such as a tool block with no JSON. */
+    const openBlockStream = (block: unknown, stopReason: string) =>
+      sseRaw([
+        {
+          event: 'message_start',
+          data: { type: 'message_start', message: { usage: { input_tokens: 12 } } },
+        },
+        {
+          event: 'content_block_start',
+          data: { type: 'content_block_start', index: 0, content_block: block },
+        },
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: stopReason, stop_sequence: null },
+            usage: { output_tokens: 6 },
+          },
+        },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ]);
+
+    const thinking = { type: 'thinking', thinking: 'hm', signature: 'sig' };
+    const forced = 'claude-test';
+    const native = 'claude-opus-5-6';
+
+    describe.each(['max_tokens', 'model_context_window_exceeded'])('at %s', (stopReason) => {
+      it.each([
+        ['no tool', forced, false, { body: message([], stopReason) }],
+        ['no input', forced, false, { body: message([toolUse(undefined)], stopReason) }],
+        ['only thinking', native, false, { body: message([thinking], stopReason) }],
+        ['no tool block', forced, true, { raw: refusalStream(stopReason) }],
+        [
+          'a tool block with no JSON',
+          forced,
+          true,
+          { raw: openBlockStream(toolUse({}), stopReason) },
+        ],
+        ['only thinking', native, true, { raw: openBlockStream(thinking, stopReason) }],
+      ])(
+        'retries, then goes to the fallback with %s on %s (stream %s)',
+        async (_, model, stream, response) => {
+          const { llm, answered, streamed } = await structured([response], {
+            model,
+            maxRetries: 1,
+            // Repairs anything into an object, which must never stand in for an answer.
+            parseJson: (text) => (text.endsWith('}') ? JSON.parse(text) : {}),
+          });
+
+          const result = await llm.call({ userContent: 'hi', jsonSchema: summarySchema, stream });
+          const value =
+            stream && typeof result === 'object' && result && 'finalResult' in result
+              ? await result.finalResult
+              : result;
+
+          expect(value).toEqual({ headline: 'from fallback' });
+          expect(server?.requests).toHaveLength(2);
+          expect(stream ? streamed : answered).toHaveBeenCalledOnce();
+        },
+      );
+    });
+  });
+
+  describe('model_context_window_exceeded', () => {
+    it.each([
+      ['partly filled', { headline: 'Half a' }],
+      ['empty', {}],
+    ])('fails a forced tool whose input is %s once, as a parse error', async (_, input) => {
+      const { llm, answered, failures } = await structured(
+        [
+          {
+            body: message([toolUse(input)], 'model_context_window_exceeded'),
+          },
+        ],
+        { model: 'claude-test', maxRetries: 2 },
+      );
+
+      const error = await llm
+        .call({ userContent: 'hi', jsonSchema: summarySchema })
+        .catch((thrown: unknown) => thrown);
+
+      expect(error).toMatchObject({ type: 'parse', code: undefined });
+      expect(server?.requests).toHaveLength(1);
+      expect(answered).not.toHaveBeenCalled();
+      expect(failures).toHaveLength(1);
+    });
+
+    it('returns text, with finishReason other', async () => {
+      const { llm } = await structured(
+        [{ body: message([{ type: 'text', text: 'Partial' }], 'model_context_window_exceeded') }],
+        { model: 'claude-test', maxRetries: 2 },
+      );
+      const meta: { current?: CallMeta } = {};
+
+      await expect(llm.call({ userContent: 'hi', meta })).resolves.toBe('Partial');
+      expect(meta.current?.finishReason).toBe('other');
+    });
+  });
+
+  it.each([
+    ['schema_enforcement_failed', false],
+    ['schema_enforcement_failed', true],
+    ['max_tokens', false],
+    ['max_tokens', true],
+  ])('never caches an answer that stopped on %s (stream %s)', async (stopReason, stream) => {
+    server = await startRealSdkServer([
+      stream
+        ? { raw: refusalStream(stopReason, '{"headline":"par') }
+        : { body: message([toolUse({ headline: 'Half a' })], stopReason) },
+    ]);
+    const llm = new VernLLM({
+      client: fromAnthropic(
+        new Anthropic({ apiKey: 'test-key', baseURL: server.url, maxRetries: 0 }),
+      ),
+      model: 'claude-test',
+      maxRetries: 0,
+    });
+    const run = async () => {
+      const result = await llm.cachedCall({
+        cacheKey: 'summary',
+        ttl: 60_000,
+        call: { userContent: 'hi', jsonSchema: summarySchema, stream },
+      });
+      if (typeof result === 'object' && result && 'finalResult' in result) {
+        await result.finalResult;
+      }
+    };
+
+    await expect(run()).rejects.toBeInstanceOf(Error);
+    await expect(run()).rejects.toBeInstanceOf(Error);
+    expect(server.requests).toHaveLength(2);
   });
 });

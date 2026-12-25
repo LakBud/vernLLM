@@ -1,7 +1,7 @@
 import { LLMError } from '../../types/errors.js';
 import { isToolCallResult } from '../../types/tools.js';
 import { normalizeError } from './utils/errors.utils.js';
-import { shapeResponse } from './utils/response/responseShape.utils.js';
+import { schemaEnforcementError, shapeResponse } from './utils/response/responseShape.utils.js';
 
 import type { Logger } from '../../logger.js';
 import type {
@@ -37,8 +37,9 @@ export interface FinalizeResponseDeps {
  * Shapes a complete response and reports the outcome: breaker and usage success when clean, a usage
  * failure otherwise. Breaker failures are decided a layer up, once retries run out.
  * `detectSoftFailure` runs inside the same `try`, so a soft failure takes the normal failure path.
- * With `truncated` set, a parse failure becomes the retryable `response_truncated`. `thinking` is
- * kept only on a tool call result, the one place it must go back.
+ * With `truncated` set, a parse failure becomes the retryable `response_truncated`. With
+ * `schemaFailed` set, nothing in the response is used. `thinking` is kept only on a tool call
+ * result, the one place it must go back.
  */
 export function finalizeResponse<T>(
   rawContent: string | null | undefined,
@@ -53,10 +54,13 @@ export function finalizeResponse<T>(
   truncated = false,
   thinking?: ThinkingBlock[],
   refusal?: string | null,
+  schemaFailed = false,
 ): T | CallWithToolsResult<T> {
   const { gateway, usageReporter, logger, redactText, parseJson, detectSoftFailure } = deps;
 
   try {
+    if (schemaFailed) throw schemaEnforcementError();
+
     const result = withThinking(
       shapeResponse<T>({
         rawContent,
@@ -128,7 +132,7 @@ function withThinking<T>(
 }
 
 /**
- * Replaces a parse failure on output that was cut off at `max_tokens`
+ * Replaces a parse failure on output that was cut off at its token limit
  * with a `response_truncated` error, keeping the original as `cause`.
  * Anything else, or a response that wasn't cut off, passes through.
  */
@@ -136,7 +140,7 @@ function asTruncationError(error: LLMError, truncated: boolean): LLMError {
   if (!truncated || error.type !== 'parse') return error;
 
   return new LLMError(
-    `Response was cut off at max_tokens before it could be parsed: ${error.message}`,
+    `Response was cut off at its token limit before it could be parsed: ${error.message}`,
     'parse',
     { code: 'response_truncated', cause: error },
   );
