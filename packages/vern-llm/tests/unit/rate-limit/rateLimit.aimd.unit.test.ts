@@ -543,4 +543,118 @@ describe('RateLimiter, AIMD', () => {
       );
     }
   });
+
+  it.each([
+    { start: 1000, expected: 100 },
+    { start: 100, expected: 100 },
+    { start: 60, expected: 60 },
+    { start: 50, expected: 50 },
+    { start: 10, expected: 50 },
+  ])(
+    'starts a requestsPerMinute of $start at $expected, inside minCapacity and maxCapacity',
+    ({ start, expected }) => {
+      vi.useFakeTimers();
+
+      const limiter = new RateLimiter({
+        requestsPerMinute: start,
+        aimd: { increaseBy: 1, decreaseFactor: 0.5, minCapacity: 50, maxCapacity: 100 },
+      });
+
+      expect(limiter.getState().requestsRemaining).toBe(expected);
+    },
+  );
+
+  it('refills at the clamped rate, not at requestsPerMinute', async () => {
+    vi.useFakeTimers();
+
+    const limiter = new RateLimiter({
+      requestsPerMinute: 1000,
+      aimd: { increaseBy: 0, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 60 },
+    });
+
+    for (let i = 0; i < 60; i++) await limiter.acquire(0);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(limiter.getState().requestsRemaining).toBe(1);
+  });
+
+  it('a rate limit signal never raises a ceiling configured below minCapacity', async () => {
+    vi.useFakeTimers();
+
+    const limiter = new RateLimiter({
+      requestsPerMinute: 10,
+      aimd: { increaseBy: 1, decreaseFactor: 0.5, minCapacity: 50, maxCapacity: 500 },
+    });
+    const before = limiter.getState().requestsRemaining as number;
+
+    limiter.signalRateLimit();
+    // A full window refills to the ceiling, which is what the 429 must not have raised.
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(limiter.getState().requestsRemaining).toBeLessThanOrEqual(before);
+  });
+
+  it('keeps a fractional ceiling usable and reports it', async () => {
+    vi.useFakeTimers();
+
+    const limiter = new RateLimiter({
+      requestsPerMinute: 3,
+      aimd: { increaseBy: 0, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 100 },
+    });
+
+    limiter.signalRateLimit(); // 3 -> 1.5
+
+    expect(limiter.getState().requestsRemaining).toBe(1.5);
+    await limiter.acquire(0);
+    expect(limiter.getState().requestsRemaining).toBe(0.5);
+
+    // Half a request at 1.5 per minute.
+    const next = limiter.acquire(0);
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(await isPending(next)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2);
+    await expect(next).resolves.toMatchObject({ reason: 'rpm' });
+  });
+
+  it('a shrink while a call waits makes it wait at the new rate', async () => {
+    vi.useFakeTimers();
+
+    const limiter = new RateLimiter({
+      requestsPerMinute: 60,
+      maxQueueMs: 0,
+      aimd: { increaseBy: 0, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 60 },
+    });
+    for (let i = 0; i < 60; i++) await limiter.acquire(0);
+
+    const next = limiter.acquire(0); // due in 1s at 60 per minute
+    limiter.signalRateLimit(); // 30 per minute, due in 2s
+
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(await isPending(next)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await isPending(next)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('wakes a waiting call when a success raises the ceiling, leaving no old wake behind', async () => {
+    vi.useFakeTimers();
+
+    const limiter = new RateLimiter({
+      requestsPerMinute: 2,
+      maxQueueMs: 0,
+      aimd: { increaseBy: 600, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 600 },
+    });
+    const inFlight = await limiter.acquire(0);
+    limiter.signalRateLimit(); // ceiling 1, one request left
+    await limiter.acquire(0);
+
+    const next = limiter.acquire(0); // due in 60s
+    inFlight.release(undefined, true); // ceiling 600, due in 100ms
+
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await isPending(next)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

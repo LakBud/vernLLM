@@ -290,6 +290,9 @@ const llm = new VernLLM({
 a rate-limit signal, bounded to `[minCapacity, maxCapacity]`. Requires `requestsPerMinute`, and
 throws without it.
 
+`requestsPerMinute` is where the ceiling starts. A value above `maxCapacity` starts at
+`maxCapacity`. In the in memory limiter, a value below `minCapacity` starts at `minCapacity`.
+
 **Reactive**, on a real 429, works for every adapter with no configuration beyond `aimd` itself:
 the ceiling shrinks by `decreaseFactor` before the retry/`Retry-After` handling above runs.
 

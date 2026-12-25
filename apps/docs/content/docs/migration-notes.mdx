@@ -38,6 +38,13 @@ What to update:
 
 See [Structured Output](/docs/core/structured-output#what-is-checked-up-front).
 
+## 3.3.0: AIMD starts inside its bounds
+
+With `aimd` set, the in memory limiter now starts at `requestsPerMinute` moved inside
+`[minCapacity, maxCapacity]`. Before, it started at `requestsPerMinute` as given. If yours was below
+`minCapacity`, it now allows more requests from the start, so lower `minCapacity` to keep the old
+rate. See [AIMD](/docs/core/rate-limiting#aimd).
+
 ## 3.3.0: Cut streams fail
 
 A stream that ends before the provider says its answer is complete now fails with

@@ -4,6 +4,7 @@ import {
   assertValidLimits,
   buildAimdOptions,
   buildEstimateFraction,
+  startingRequestsPerMinute,
 } from './internal/utils/rate-limit/rateLimitOptions.utils.js';
 import { defaultEstimateTokens } from './internal/utils/rate-limit/tokenEstimate.utils.js';
 import { LLMError } from './types/errors.js';
@@ -21,7 +22,10 @@ export type WireRequest = Parameters<LLMClient['chat']['completions']['create']>
 export type RateLimitReason = 'concurrency' | 'rpm' | 'tpm';
 
 export interface RateLimitOptions {
-  /** Max requests per minute. Omit or pass 0 for unlimited. Otherwise a finite number of at least 1. */
+  /**
+   * Max requests per minute. Omit or pass 0 for unlimited. Otherwise a finite number of at least 1.
+   * With `aimd` this is the ceiling's start, moved inside `[minCapacity, maxCapacity]`.
+   */
   requestsPerMinute?: number;
   /**
    * Max tokens per minute. Enforced against a pre-flight estimate, then
@@ -174,7 +178,12 @@ export class RateLimiter implements RateLimiterAdapter {
   constructor(options: RateLimitOptions) {
     assertValidLimits(options);
 
-    this.requests = buildPerMinuteBucket(options.requestsPerMinute);
+    // Before `aimd`, so a config wrong in both reports `estimateFraction` first.
+    this.estimateFraction = buildEstimateFraction(options.estimateFraction);
+    this.aimd = buildAimdOptions(options.aimd);
+    this.requests = buildPerMinuteBucket(
+      startingRequestsPerMinute(options.requestsPerMinute, this.aimd),
+    );
     this.tokens = buildPerMinuteBucket(options.tokensPerMinute);
 
     if (options.maxConcurrent) {
@@ -192,8 +201,6 @@ export class RateLimiter implements RateLimiterAdapter {
     this.maxQueueMs = options.maxQueueMs ?? 30_000;
     this.maxQueueSize = options.maxQueueSize ?? 0;
     this.estimateTokensFn = options.estimateTokens ?? defaultEstimateTokens;
-    this.estimateFraction = buildEstimateFraction(options.estimateFraction);
-    this.aimd = buildAimdOptions(options.aimd);
   }
 
   /**
