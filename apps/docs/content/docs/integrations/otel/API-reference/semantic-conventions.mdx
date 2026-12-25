@@ -24,7 +24,8 @@ under `gen_ai.*`, which the spec owns.
 | `server.address`, `server.port`                                       | Not emitted | No adapter exposes its endpoint.                                                                |
 | `max_tokens`, `temperature`, `output.type`, `request.reasoning.level` | Emitted     | From the wire request.                                                                          |
 | `top_p`, `top_k`, stop sequences, seed, penalties, choice count       | Not emitted | Not on the wire request.                                                                        |
-| `response.model`, `response.id`, `finish_reasons`                     | Not emitted | VernLLM does not surface them, and reporting the requested model there would be wrong.          |
+| `response.model`, `response.id`                                       | Not emitted | VernLLM does not surface them, and reporting the requested model there would be wrong.          |
+| `response.finish_reasons`                                             | Not emitted | The reason is only on the captured output message, see Content Capture.                         |
 | Input, output, and reasoning token usage                              | Emitted     | Reasoning tokens only when the provider reports them.                                           |
 | Cache read and cache write tokens                                     | Emitted     | Subsets of input tokens, only when the provider reports them. Not on the token usage metric.    |
 | `error.type` and span status                                          | Emitted     | Low cardinality, never the provider's message.                                                  |

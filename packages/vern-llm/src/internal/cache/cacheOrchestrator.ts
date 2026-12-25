@@ -1,12 +1,13 @@
+import { LLMError } from '../../types/errors.js';
 import {
   withReservedUsage,
   withReservedUsageForStream,
 } from '../execution/utils/response/usage.utils.js';
 import { onEarlyExit } from '../execution/utils/stream/earlyExit.utils.js';
-import { createDeferred } from '../utils/deferred.utils.js';
+import { createDeferred, type Deferred } from '../utils/deferred.utils.js';
 import { errorMessage, logError } from '../utils/logger.utils.js';
 import { createInFlightRegistry } from './utils/inFlightRegistry.utils.js';
-import { createPendingWrites } from './utils/pendingWrites.utils.js';
+import { createPendingWrites, type CallClaim } from './utils/pendingWrites.utils.js';
 import { buildReplayChunks, buildReplayChunksFromPromise } from './utils/replay.utils.js';
 import {
   abortableChunks,
@@ -16,9 +17,41 @@ import {
 } from './utils/sharedAbort.utils.js';
 
 import type { Logger } from '../../logger.js';
-import type { LLMError } from '../../types/errors.js';
-import type { CacheAdapter, StreamChunk, UsageHooks } from '../../types/index.js';
-import type { InternalCacheParams, InternalCacheStreamParams } from './utils/cache.utils.js';
+import type {
+  CacheAdapter,
+  RefundUsage,
+  ReserveUsage,
+  StreamChunk,
+  UsageHooks,
+} from '../../types/index.js';
+import type {
+  InternalCacheParams,
+  InternalCacheStreamParams,
+  MetaHolder,
+  SharedCallProbe,
+} from './utils/cache.utils.js';
+
+/** Whether a participant starts the shared work or follows it. */
+type Role = 'lead' | 'follow';
+
+/** One shared call for a key, from the first miss until it settles. */
+interface Flight<T> {
+  readonly promise: Promise<T>;
+  readonly shared: SharedAbort;
+  readonly claim: CallClaim;
+  readonly meta: MetaHolder;
+  /** The work has started, so everyone else on it is coalesced. */
+  started: boolean;
+  /** The provider answered. */
+  succeeded: boolean;
+  /** Everyone waiting for the work to start, first come first. Each is told its role once. */
+  readonly waiting: Set<Deferred<Role>>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (error: unknown) => void;
+  readonly settle: (succeeded: boolean) => void;
+}
+
+type OpenedStream<T> = { chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> };
 
 /**
  * Cache key resolution, reads, writes and coalescing of concurrent misses. Knows nothing about
@@ -26,8 +59,8 @@ import type { InternalCacheParams, InternalCacheStreamParams } from './utils/cac
  */
 export class CacheOrchestrator {
   private readonly inFlight = createInFlightRegistry<unknown>();
-  /** The shared abort owned by each in-flight promise's participants. */
-  private readonly sharedAborts = new WeakMap<Promise<unknown>, SharedAbort>();
+  /** The flight behind each in-flight promise. */
+  private readonly flights = new WeakMap<Promise<unknown>, Flight<unknown>>();
   private readonly writes = createPendingWrites({
     set: async (key, value, ttl) => this.cache.set(key, value, ttl),
     remove: (key) => this.removeKey(key),
@@ -50,23 +83,28 @@ export class CacheOrchestrator {
   /**
    * Removes a cached response by key when the configured cache adapter
    * supports deletion. Cache invalidation is the caller's responsibility;
-   * only the application knows when cached data is stale. A write this instance still has pending
-   * for the key can't bring the value back.
+   * only the application knows when cached data is stale. Neither a call now running for the key nor
+   * a write still pending in this instance can bring the value back.
    */
   async deleteCache(key: string): Promise<void> {
-    if (!this.cache.delete) return;
+    let resolvedKey = key;
+    // Without `resolveKey` nothing is awaited, so what runs now is retired at once.
+    if (this.cache.resolveKey) {
+      try {
+        resolvedKey = await this.cache.resolveKey(key);
+      } catch (error) {
+        this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
+        return;
+      }
+    }
 
-    let resolvedKey: string;
-    try {
-      resolvedKey = await this.resolveCacheKey(key);
-    } catch (error) {
-      this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
+    if (!this.cache.delete) {
+      this.writes.suppress(resolvedKey);
       return;
     }
 
     // Deleting first could let the write land afterwards and bring the value back.
     await this.writes.retire(resolvedKey);
-    await this.removeKey(resolvedKey);
   }
 
   /** Deletes an already resolved key, logging instead of throwing. Resolves to whether it did. */
@@ -98,59 +136,226 @@ export class CacheOrchestrator {
   }
 
   /**
-   * Resolves `params.cacheKey` and reads the cache under that key in one
-   * step. Shared by `runCached` and `runCachedStream`, which otherwise
-   * duplicated this exact prefix. A miss while the answer is still being written is a hit.
-   * Each caller reads for itself, so its `signal` ends only its own wait.
+   * Reads the cache for one caller, whose `signal` ends only its own wait. A miss while the answer
+   * is still being written is a hit.
    */
-  private async resolveKeyAndReadCache<P extends { cacheKey: string }>(
-    params: P,
-  ): Promise<{ resolvedParams: P; cached: { hit: boolean; value?: unknown } }> {
-    const resolvedKey = await this.resolveCacheKey(params.cacheKey);
-    const resolvedParams: P =
-      resolvedKey === params.cacheKey ? params : { ...params, cacheKey: resolvedKey };
+  private read(
+    key: string,
+    signal: AbortSignal | undefined,
+  ): Promise<{ hit: boolean; value?: unknown }> {
+    if (signal?.aborted) return Promise.reject(new LLMError('LLM request aborted', 'aborted'));
 
     // Taken before the read too: the write can finish while a read that missed is on its way back.
-    const check = this.writes.reader(resolvedKey);
+    const check = this.writes.reader(key);
 
-    return { resolvedParams, cached: check(await this.getCached(resolvedKey)) };
-  }
-
-  /** The shared in-flight promise for `key`, if any, so callers can wait for it to settle. */
-  inFlightFor(key: string): Promise<unknown> | undefined {
-    return this.inFlight.get(key);
+    return raceAbort(this.getCached(key).then(check), signal);
   }
 
   /**
-   * Returns the in-flight entry for `key` a new caller can still join, or
-   * `undefined`. An entry whose shared signal already fired is doomed, so
-   * it's skipped and the caller starts fresh work instead.
+   * Returns the flight for `key` a new caller can still join, or `undefined`. One that was cancelled
+   * is doomed, and one running when its key was deleted has an outdated answer, so the caller starts
+   * fresh work instead.
    */
-  private joinable<T>(key: string): { promise: Promise<T>; shared: SharedAbort } | undefined {
-    const promise = this.inFlight.get(key) as Promise<T> | undefined;
-    if (!promise) return undefined;
+  private joinable<T>(key: string): Flight<T> | undefined {
+    const promise = this.inFlight.get(key);
+    const flight = promise && (this.flights.get(promise) as Flight<T>);
+    if (!flight || flight.shared.signal.aborted || flight.claim.retired) return undefined;
 
-    const shared = this.sharedAborts.get(promise);
-    if (!shared || shared.signal.aborted) return undefined;
-
-    return { promise, shared };
+    return flight;
   }
 
   /**
-   * Joins another caller's in-flight work, reserving usage as a coalesced spend. This caller's
+   * Creates and registers a flight synchronously, so a concurrent caller always sees it in time to
+   * join. Whoever creates it leads it.
+   */
+  private createFlight<T>(key: string): Flight<T> {
+    const shared = createSharedAbort();
+    const { promise, resolve, reject } = createDeferred<T>();
+
+    const flight: Flight<T> = {
+      promise,
+      resolve,
+      reject,
+      shared,
+      claim: this.writes.claim(key),
+      meta: {},
+      started: false,
+      succeeded: false,
+      waiting: new Set(),
+      settle: (succeeded) => {
+        flight.succeeded ||= succeeded;
+        shared.settle();
+      },
+    };
+
+    // Registered first, so no participant sees a settled flight as running. It also keeps a
+    // rejection nobody else awaits quiet.
+    void promise.then(
+      () => {
+        flight.settle(true);
+        flight.claim.close();
+      },
+      () => {
+        flight.settle(false);
+        flight.claim.close();
+      },
+    );
+    this.flights.set(promise, flight as Flight<unknown>);
+    this.inFlight.track(key, promise);
+
+    return flight;
+  }
+
+  /** Gives the lead to whoever has waited longest, or fails the flight when nobody is left. */
+  private handOver<T>(flight: Flight<T>, error: unknown): void {
+    const [next] = flight.waiting;
+
+    if (!next) {
+      flight.reject(error);
+      return;
+    }
+    flight.waiting.delete(next);
+    next.resolve('lead');
+  }
+
+  /**
+   * Takes a place on `flight`, then waits until this participant can follow the work, or has to
+   * start it because whoever led did not. Leaves again if this caller gives up before that.
+   */
+  private async enter<T>(
+    flight: Flight<T>,
+    params: Pick<InternalCacheParams<T>, 'signal' | 'onShared'>,
+  ): Promise<{ role: Role; release: () => void }> {
+    params.onShared?.(flight.meta);
+    const release = flight.shared.join();
+    if (flight.started) return { role: 'follow', release };
+
+    const turn = createDeferred<Role>();
+    flight.waiting.add(turn);
+
+    try {
+      return { role: await raceAbort(turn.promise, params.signal), release };
+    } catch (error) {
+      release();
+      // No longer waiting before the work started means it was given the lead as it left.
+      const wasWaiting = flight.waiting.delete(turn);
+      if (!wasWaiting && !flight.started) this.handOver(flight, error);
+      throw error;
+    }
+  }
+
+  /** Marks the work as started and wakes everyone waiting to follow it. */
+  private begin<T>(flight: Flight<T>, onStart: InternalCacheParams<T>['onStart']): void {
+    flight.started = true;
+    for (const turn of flight.waiting) turn.resolve('follow');
+    flight.waiting.clear();
+    const probe: SharedCallProbe = () => (flight.shared.running ? flight.promise : undefined);
+    onStart?.(probe);
+  }
+
+  /**
+   * What the participant leading `flight` needs: `leave` for its failure, and `hooks` that know
+   * about the others.
+   *
+   * `leave` before the work started hands the lead to the next participant, or fails the flight
+   * when none is left. An abort does so at once, even while the reservation is pending. A refund
+   * after this participant started the work is held back while it still runs for others: it is made
+   * only if that call fails or is cancelled, and never once the provider has answered.
+   */
+  private leader<T, P extends UsageHooks & { signal?: AbortSignal }>(
+    flight: Flight<T>,
+    params: P,
+    release: () => void,
+  ) {
+    let leading = true;
+
+    const leave = (error: unknown) => {
+      release();
+      if (flight.started || !leading) return;
+      leading = false;
+      this.handOver(flight, error);
+    };
+
+    const reserve: ReserveUsage = (info) => {
+      const reservation = Promise.resolve(params.reserveUsage!(info));
+      // Any other failure reaches `leave` through the call itself, as the error its caller gets.
+      raceAbort(reservation, params.signal).catch((error: unknown) => {
+        if (params.signal?.aborted) leave(error);
+      });
+      return reservation;
+    };
+
+    const refund: RefundUsage = async (info) => {
+      // Handed over first, so a slow refund holds up nobody else.
+      leave(new LLMError('LLM request aborted', 'aborted'));
+
+      // Without the lead, whatever runs was started and reserved by someone else.
+      if (leading) {
+        if (flight.succeeded) return;
+        if (flight.shared.running) {
+          // Cancelled counts as failed, even where the provider never answers the cancel.
+          void raceAbort(flight.promise, flight.shared.signal)
+            .catch(() => params.refundUsage!(info))
+            .catch((error: unknown) =>
+              logError(this.logger, '[VernLLM] refundUsage failed after the shared call', error),
+            );
+          return;
+        }
+      }
+
+      await params.refundUsage!(info);
+    };
+
+    const hooks: UsageHooks = {
+      ...(params.reserveUsage && { reserveUsage: reserve }),
+      ...(params.refundUsage && { refundUsage: refund }),
+    };
+
+    return { hooks, leave };
+  }
+
+  /** Reserves as a full spend, then starts the shared call with this participant's own `fn`. */
+  private lead<T>(
+    flight: Flight<T>,
+    params: InternalCacheParams<T>,
+    release: () => void,
+  ): Promise<T> {
+    const { hooks, leave } = this.leader(flight, params, release);
+
+    const start = (): Promise<T> => {
+      this.runAndCache(params, flight).then(flight.resolve, flight.reject);
+      this.begin(flight, params.onStart);
+      return flight.promise;
+    };
+
+    const result = withReservedUsage(
+      hooks,
+      false,
+      () => raceAbort(start(), params.signal),
+      params.signal,
+      (logMessage, error) => logError(this.logger, logMessage, error),
+    );
+
+    void result.then(release, leave);
+
+    return result;
+  }
+
+  /**
+   * Follows work another participant started, reserving usage as a coalesced spend. This caller's
    * signal only ends its own wait.
    */
-  private joinInFlight<T, P extends UsageHooks & { signal?: AbortSignal }>(
-    params: P,
-    existing: Promise<T>,
-    shared: SharedAbort,
+  private follow<T>(
+    flight: Flight<T>,
+    params: UsageHooks & { signal?: AbortSignal; onOutcome?: (outcome: 'join') => void },
+    release: () => void,
   ): Promise<T> {
-    const release = shared.join();
+    params.onOutcome?.('join');
 
     const result = withReservedUsage(
       params,
       true,
-      () => raceAbort(existing, params.signal),
+      () => raceAbort(flight.promise, params.signal),
       params.signal,
       (logMessage, error) => logError(this.logger, logMessage, error),
     );
@@ -161,32 +366,52 @@ export class CacheOrchestrator {
   }
 
   /**
+   * A participant promoted to lead checks it can run at all, like the first one did before its
+   * flight existed.
+   */
+  private assertCanLead<T>(
+    flight: Flight<T>,
+    params: InternalCacheParams<T> | InternalCacheStreamParams<T>,
+    release: () => void,
+  ): void {
+    try {
+      params.assertCanRun?.();
+    } catch (error) {
+      this.leader(flight, params, release).leave(error);
+      throw error;
+    }
+  }
+
+  /**
    * The caching core behind `cachedCall()`. Concurrent misses for one key share a single in-flight
-   * call, aborted only once every waiting caller has left.
+   * call, aborted only once every waiting caller has left. Usage is reserved as a full spend by the
+   * caller that starts it, and as coalesced by the others once it has started.
    *
    * @param params Cache settings plus `fn`, the work to run on a miss. See `InternalCacheParams`.
    * @returns The cached value on a hit, or `fn()`'s result on a miss.
    */
   async runCached<T>(params: InternalCacheParams<T>): Promise<T> {
-    const { resolvedParams, cached } = await raceAbort(
-      this.resolveKeyAndReadCache(params),
-      params.signal,
-    );
+    const cached = await this.read(params.cacheKey, params.signal);
 
     if (cached.hit) {
       params.onOutcome?.('hit');
       return cached.value as T;
     }
 
-    const existing = this.joinable<T>(resolvedParams.cacheKey);
+    const existing = this.joinable<T>(params.cacheKey);
 
     if (existing) {
-      params.onOutcome?.('join');
-      return this.joinInFlight(resolvedParams, existing.promise, existing.shared);
+      const { role, release } = await this.enter(existing, params);
+      if (role === 'follow') return this.follow(existing, params, release);
+
+      this.assertCanLead(existing, params, release);
+      return this.lead(existing, params, release);
     }
 
     params.assertCanRun?.();
-    return this.registerTrigger(resolvedParams);
+    const flight = this.createFlight<T>(params.cacheKey);
+    params.onShared?.(flight.meta);
+    return this.lead(flight, params, flight.shared.join());
   }
 
   /**
@@ -195,108 +420,44 @@ export class CacheOrchestrator {
    */
   async runFresh<T>(params: InternalCacheParams<T> & { signal: AbortSignal }): Promise<T> {
     params.assertCanRun?.();
-    const cacheKey = await this.resolveCacheKey(params.cacheKey, params.signal);
+    const solo = { claim: this.writes.claim(params.cacheKey), meta: {} };
 
-    return withReservedUsage(
-      params,
-      false,
-      () => this.runAndCache({ ...params, cacheKey }, params.signal),
-      params.signal,
-      (logMessage, error) => logError(this.logger, logMessage, error),
-    );
-  }
-
-  /**
-   * Creates and registers the shared work synchronously, so a concurrent caller always sees it in
-   * time to join. `start` runs it at most once, and hands `onStart` a way to reach the work while
-   * it still runs.
-   */
-  private createShared<V>(
-    key: string,
-    run: (signal: AbortSignal) => Promise<V>,
-    onStart: InternalCacheParams<V>['onStart'],
-  ) {
-    const shared = createSharedAbort();
-    const { promise, resolve: resolveShared, reject: rejectShared } = createDeferred<V>();
-
-    void promise.then(shared.settle, shared.settle);
-    this.sharedAborts.set(promise, shared);
-    this.inFlight.track(key, promise);
-
-    let started = false;
-
-    // Called exactly once: by the trigger, or by `onTriggerFailed` when
-    // the trigger failed before calling it.
-    const start = (): Promise<V> => {
-      started = true;
-      const running = run(shared.signal);
-      running.then(resolveShared, rejectShared);
-      onStart?.(() => (shared.running ? promise : undefined));
-      return running;
-    };
-
-    /**
-     * Called when the trigger failed. If it never started the work, the
-     * work starts anyway for any participant still waiting on an abort,
-     * otherwise the shared promise fails with the trigger's error.
-     */
-    const onTriggerFailed = (error: unknown) => {
-      if (started) return;
-
-      // Before `start`, the trigger can only fail in usage reservation or
-      // an abort check, and both throw an LLMError.
-      if ((error as LLMError).type === 'aborted' && shared.participants > 0) {
-        // `start` already routes a rejection into the shared promise.
-        void start();
-        return;
-      }
-
-      rejectShared(error);
-    };
-
-    return { shared, promise, start, onTriggerFailed };
-  }
-
-  /** Starts the shared fn() call for a cache miss and tracks it in the in-flight registry until it settles. */
-  private registerTrigger<T>(params: InternalCacheParams<T>): Promise<T> {
-    const { shared, promise, start, onTriggerFailed } = this.createShared<T>(
-      params.cacheKey,
-      (signal) => this.runAndCache(params, signal),
-      params.onStart,
-    );
-    const release = shared.join();
-
-    const resultPromise = withReservedUsage(
-      params,
-      false,
-      () => raceAbort(start(), params.signal),
-      params.signal,
-      (logMessage, error) => logError(this.logger, logMessage, error),
-    );
-
-    void resultPromise.then(release, (error: unknown) => {
-      release();
-      onTriggerFailed(error);
-    });
-
-    // Observed so a shared rejection nobody else awaits stays quiet.
-    promise.catch(() => {});
-
-    return resultPromise;
+    try {
+      return await withReservedUsage(
+        params,
+        false,
+        () => this.runAndCache(params, { ...solo, shared: params }),
+        params.signal,
+        (logMessage, error) => logError(this.logger, logMessage, error),
+      );
+    } finally {
+      solo.claim.close();
+    }
   }
 
   /** Runs `fn` and writes its result to the cache. */
-  private async runAndCache<T>(params: InternalCacheParams<T>, signal: AbortSignal): Promise<T> {
-    const result = await params.fn(signal);
-    this.writeCache(params.cacheKey, result, params.ttl);
+  private async runAndCache<T>(
+    params: InternalCacheParams<T>,
+    work: { shared: { signal: AbortSignal }; claim: CallClaim; meta: MetaHolder },
+  ): Promise<T> {
+    const result = await params.fn(work.shared.signal, work.meta);
+    this.writeCache(params.cacheKey, result, params.ttl, work);
     return result;
   }
 
   /**
    * Writes to the cache without holding back the answer, logging instead of throwing on adapter
-   * failure. Call it before handing `value` to a caller, who may change it.
+   * failure. Call it before handing `value` to a caller, who may change it. Skips an answer that
+   * was cut off, and one whose key was deleted while it was made.
    */
-  private writeCache(key: string, value: unknown, ttl: number): void {
+  private writeCache(
+    key: string,
+    value: unknown,
+    ttl: number,
+    { claim, meta }: { claim: CallClaim; meta: MetaHolder },
+  ): void {
+    if (claim.retired || meta.current?.finishReason === 'length') return;
+
     // Never handed to the adapter: a custom one could turn a NaN expiry into
     // an entry that is never evicted. The warning is the only sign the
     // caller gets that nothing is being cached.
@@ -312,18 +473,15 @@ export class CacheOrchestrator {
 
   /**
    * Streaming counterpart to `runCached`. A hit returns the cached value with a one-shot replay of
-   * `chunks`, and no usage hooks fire. A miss with nothing in flight opens the stream and relays it
-   * live. A miss that finds work in flight replays once it resolves; streaming and plain calls for
-   * a key coalesce with each other.
+   * `chunks`, and no usage hooks fire. The caller that starts the work opens the stream and relays
+   * it live. One that follows replays once it resolves; streaming and plain calls for a key coalesce
+   * with each other.
    */
   async runCachedStream<T>(
     params: InternalCacheStreamParams<T>,
     hasTools: boolean,
-  ): Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> }> {
-    const { resolvedParams, cached } = await raceAbort(
-      this.resolveKeyAndReadCache(params),
-      params.signal,
-    );
+  ): Promise<OpenedStream<T>> {
+    const cached = await this.read(params.cacheKey, params.signal);
 
     if (cached.hit) {
       params.onOutcome?.('hit');
@@ -332,11 +490,16 @@ export class CacheOrchestrator {
       return { chunks: buildReplayChunks(value, hasTools), finalResult: Promise.resolve(value) };
     }
 
-    const existing = this.joinable<T>(resolvedParams.cacheKey);
+    const existing = this.joinable<T>(params.cacheKey);
 
     if (existing) {
-      params.onOutcome?.('join');
-      const finalResult = this.joinInFlight(resolvedParams, existing.promise, existing.shared);
+      const { role, release } = await this.enter(existing, params);
+      if (role === 'lead') {
+        this.assertCanLead(existing, params, release);
+        return this.leadStream(existing, params, release);
+      }
+
+      const finalResult = this.follow(existing, params, release);
 
       // Mirror the no-op catch in withReservedUsageForStream: buildReplayChunksFromPromise
       // doesn't await this promise until `chunks` is iterated, so a caller that only reads
@@ -348,7 +511,9 @@ export class CacheOrchestrator {
     }
 
     params.assertCanRun?.();
-    return this.registerStreamTrigger(resolvedParams);
+    const flight = this.createFlight<T>(params.cacheKey);
+    params.onShared?.(flight.meta);
+    return this.leadStream(flight, params, flight.shared.join());
   }
 
   /**
@@ -357,82 +522,84 @@ export class CacheOrchestrator {
    */
   async runFreshStream<T>(
     params: InternalCacheStreamParams<T> & { signal: AbortSignal },
-  ): Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> }> {
+  ): Promise<OpenedStream<T>> {
     params.assertCanRun?.();
-    const cacheKey = await this.resolveCacheKey(params.cacheKey, params.signal);
+    const solo = { claim: this.writes.claim(params.cacheKey), meta: {} };
     const left = new AbortController();
     const signal = AbortSignal.any([params.signal, left.signal]);
 
-    return withReservedUsageForStream(
-      params,
-      async () => {
-        const opened = await params.openStream(signal);
-        const finalResult = opened.finalResult.then((value) => {
-          // Failed calls aren't cached, matching `runAndCache`.
-          this.writeCache(cacheKey, value, params.ttl);
-          return value;
-        });
+    try {
+      return await withReservedUsageForStream(
+        params,
+        async () => {
+          const opened = await params.openStream(signal, solo.meta);
+          const finalResult = opened.finalResult.then((value) => {
+            // Failed calls aren't cached, matching `runAndCache`.
+            this.writeCache(params.cacheKey, value, params.ttl, solo);
+            return value;
+          });
 
-        finalResult.catch(() => {});
+          void finalResult.then(solo.claim.close, solo.claim.close);
 
-        return { chunks: onEarlyExit(opened.chunks, () => left.abort()), finalResult };
-      },
-      params.signal,
-      (logMessage, error) => logError(this.logger, logMessage, error),
-    );
+          return { chunks: onEarlyExit(opened.chunks, () => left.abort()), finalResult };
+        },
+        params.signal,
+        (logMessage, error) => logError(this.logger, logMessage, error),
+      );
+    } catch (error) {
+      solo.claim.close();
+      throw error;
+    }
   }
 
   /**
-   * Opens the shared stream for a miss and tracks it until it settles, caching on success only. The
-   * stream runs under the shared signal, so joiners keep it after the trigger leaves; the trigger's
-   * own `chunks` and `finalResult` stop at its signal.
+   * Streaming counterpart to `lead`. The stream runs under the shared signal, so followers keep it
+   * after the leader leaves; the leader's own `chunks` and `finalResult` stop at its signal.
    */
-  private registerStreamTrigger<T>(
+  private leadStream<T>(
+    flight: Flight<T>,
     params: InternalCacheStreamParams<T>,
-  ): Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> }> {
-    type Opened = { chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> };
+    release: () => void,
+  ): Promise<OpenedStream<T>> {
+    const { hooks, leave } = this.leader(flight, params, release);
 
-    let openedStream: Promise<Opened> | undefined;
-
-    const openShared = (signal: AbortSignal): Promise<Opened> => {
-      openedStream ??= params.openStream(signal).then((opened) => {
-        const finalResult = opened.finalResult.then((value) => {
-          // Failed calls aren't cached, matching `runAndCache`.
-          this.writeCache(params.cacheKey, value, params.ttl);
-          return value;
+    const open = async (): Promise<OpenedStream<T>> => {
+      const opened = await params
+        .openStream(flight.shared.signal, flight.meta)
+        .catch((error: unknown) => {
+          flight.settle(false);
+          throw error;
         });
-        // Before any caller reacts, so none of them sees the stream as still running.
-        void finalResult.then(shared.settle, shared.settle);
-
-        return { chunks: opened.chunks, finalResult };
+      const finalResult = opened.finalResult.then((value) => {
+        // Failed calls aren't cached, matching `runAndCache`.
+        this.writeCache(params.cacheKey, value, params.ttl, flight);
+        return value;
       });
+      // Before any caller reacts, so none of them sees the stream as still running.
+      void finalResult.then(
+        () => flight.settle(true),
+        () => flight.settle(false),
+      );
 
-      return openedStream;
+      return { chunks: opened.chunks, finalResult };
     };
 
-    const { shared, promise, start, onTriggerFailed } = this.createShared<T>(
-      params.cacheKey,
-      async (signal) => (await openShared(signal)).finalResult,
-      params.onStart,
-    );
-    const release = shared.join();
-
-    promise.catch(() => {});
-
     // Stopping `chunks` early leaves the shared stream the same way an
-    // abort does: this trigger's `finalResult` rejects as aborted, and the
-    // stream is cancelled only once no joiner is left waiting on it.
+    // abort does: this caller's `finalResult` rejects as aborted, and the
+    // stream is cancelled only once no follower is left waiting on it.
     const left = new AbortController();
-    const triggerSignal = params.signal
+    const leaderSignal = params.signal
       ? AbortSignal.any([params.signal, left.signal])
       : left.signal;
 
     const streamPromise = withReservedUsageForStream(
-      params,
+      hooks,
       async () => {
-        void start().catch(() => {});
-        const opened = await raceAbort(openShared(shared.signal), params.signal);
-        const finalResult = raceAbort(opened.finalResult, triggerSignal);
+        const opening = open();
+        opening.then((opened) => opened.finalResult).then(flight.resolve, flight.reject);
+        this.begin(flight, params.onStart);
+        const opened = await raceAbort(opening, params.signal);
+        const finalResult = raceAbort(opened.finalResult, leaderSignal);
         finalResult.catch(() => {});
 
         return {
@@ -444,14 +611,9 @@ export class CacheOrchestrator {
       (logMessage, error) => logError(this.logger, logMessage, error),
     );
 
-    const onFailed = (error: unknown) => {
-      release();
-      onTriggerFailed(error);
-    };
-
     streamPromise.then((opened) => {
-      opened.finalResult.then(release, onFailed);
-    }, onFailed);
+      opened.finalResult.then(release, leave);
+    }, leave);
 
     return streamPromise;
   }

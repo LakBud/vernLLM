@@ -31,10 +31,10 @@ export function createContentCapture(capture: ResolvedCapture, guard: Guard): Co
       span.setAttributes(attributes);
     },
 
-    captureOutput(span, value) {
+    captureOutput(span, value, finishReason) {
       if (!capture.output || !span.isRecording()) return;
 
-      const output = serializeOutput(value, capture, guard);
+      const output = serializeOutput(value, capture, guard, finishReason);
       if (output !== undefined) span.setAttribute(ATTR.outputMessages, output);
     },
   };

@@ -88,6 +88,19 @@ A coalesced caller can fail with `LLMError('quota_exceeded')` if its own reserva
 while the original trigger caller continues with the shared `fn` operation. Successful callers
 still receive the same resolved value or error from the shared operation.
 
+The trigger reserves first, and the others reserve once the shared request has started. If the
+trigger's reservation fails, or it leaves before the request starts, only that caller fails. The next
+one waiting reserves with `coalesced: false` and runs its own `call`. So one caller over budget
+never fails the rest, and each request is reserved in full exactly once.
+
+A trigger whose `signal` or `deadlineMs` ends while its `reserveUsage` is still pending hands over at
+once, and is refunded if that reservation succeeds later. Without either, the others wait for as long
+as `reserveUsage` takes, so set one when it calls a service that can hang.
+
+If the trigger leaves after the request started, its reservation is kept while other callers still
+get the answer. It is refunded if the request fails, or if they all leave too. Any other caller that
+leaves is refunded at once.
+
 </Callout>
 
 <Callout type="warn">
@@ -96,6 +109,15 @@ still receive the same resolved value or error from the shared operation.
   treated as a miss. `{ hit: true, value: null }` means "we have a cached result, and it's
   `null`." `{ hit: false, value: null }` means "nothing is cached for this key."
 </Callout>
+
+## Answers that are not cached
+
+An answer cut off at the token limit (`finishReason: 'length'`) that passes response processing is
+returned to every caller that waited for it, and is not cached, so the next call asks again. This
+needs an adapter that reports a finish reason.
+
+With `jsonMode`, cut off JSON usually can't be parsed. The request is then retried, and once retries
+run out every caller gets an `LLMError` with code `response_truncated` instead of an answer.
 
 ## Slow or failing caches
 
@@ -109,14 +131,18 @@ set one when the cache is across a network.
 Writes are not waited for: the answer returns at once, and a write that fails later is logged. While
 a write is pending, the same instance serves a copy of that answer as a hit, for up to 5 seconds or
 the `ttl` if shorter. A value that can't be copied, such as a class instance, is not served this way.
-A newer write for a key waits for the one before it, and `deleteCache` waits for them before
-deleting, each for at most 5 seconds after it starts. If a write slower than that lands after its key
-was deleted or written again, the key is deleted once more, where the adapter has `delete`. Until that
-old answer is removed, replaced or expired, the same instance treats a cached value for the key as a
-miss, so it never serves it. If the old write never settles, that lasts for the life of the instance.
+A newer write for a key waits for the write or delete before it, and `deleteCache` waits for a write
+that has started before deleting, each for at most 5 seconds after it starts. If a write slower than
+that lands after its key was deleted or written again, the key is deleted once more, where the
+adapter has `delete`. Until that old answer is removed, replaced or expired, the same instance treats
+a cached value for the key as a miss, so it never serves it. If the old write never settles, that
+lasts for the life of the instance.
 Other processes can still read the old answer until then, and a delete from another process can't stop
 a write still pending here. Where the process is frozen or exits right after the answer,
 such as some serverless runtimes, a pending write can be lost.
+
+A delete slower than 5 seconds can erase an answer stored while it ran. This instance keeps serving
+that answer, and stores it again for the rest of its `ttl` once the delete is done.
 
 ## Non-exact matching with `resolveKey`
 
@@ -135,9 +161,9 @@ interface CacheAdapter<T = unknown> {
 }
 ```
 
-When present, `resolveKey` runs once at the start of `cachedCall`, before the cache lookup and
-before the in-flight coalescing check. Its return value, not the original `cacheKey`, is what gets
-used for both. This means concurrent calls that `resolveKey` maps to the same string share one
+When present, `resolveKey` runs once per `cachedCall`, before the cache lookup and the in-flight
+coalescing check. Its return value, not the original `cacheKey`, is used for those and for the
+write, also by a rerun. This means concurrent calls that `resolveKey` maps to the same string share one
 in-flight call, the same way exact-match callers already do; without it, two calls that your
 adapter would consider "the same" for lookup purposes could still each trigger their own call if
 they happened to race.
@@ -236,6 +262,11 @@ you can remove the entry manually:
 await llm.deleteCache(`cv:${cvId}`);
 ```
 
+A request still running for the key when it is deleted answers the callers already waiting, but is
+not cached. A later caller starts a new request. An answer still waiting to be written is dropped too.
+This also holds for an adapter without `delete`, though an answer already stored or being written
+stays there. It covers this instance only.
+
 ## `cachedCall`: cached + retried in one call
 
 `cachedCall` combines cache lookup, cache writes, and concurrent miss coalescing with the normal
@@ -251,7 +282,8 @@ level instead.
 A `wrap` with `reruns: true` can run a chain again with
 [`next.again()`](/docs/core/middleware#running-a-chain-again). The main chain stays the cache path
 described above. A rerun is a fresh call for that caller: it never reads the cache or joins a
-shared call, reserves as a full spend, and writes its answer over the cached one.
+shared call, reserves as a full spend, and writes its answer over the cached one, unless it was cut
+off or the key was deleted while it ran.
 
 ### Usage hooks
 

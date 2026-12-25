@@ -61,23 +61,28 @@ function versionAtLeast(major: number, minor: number, atLeastMajor: number, atLe
   return major > atLeastMajor || (major === atLeastMajor && minor >= atLeastMinor);
 }
 
+/** The first version of each Claude family that rejects a `tool_choice` forcing tool use. */
+const FORCED_CHOICE_REJECTED_FROM: ReadonlyMap<string, readonly [number, number]> = new Map([
+  ['fable', [5, 1]],
+  ['mythos', [5, 1]],
+  ['opus', [5, 5]],
+  ['sonnet', [5, 5]],
+]);
+
 /**
- * Built in rule for Claude models that reject a `tool_choice` forcing tool
- * use (`any` or a named `tool`): Claude Fable 5.1 and later, Opus 5.5 and
- * later, and every Claude model of major version 6 or later. Matched as
- * version thresholds so later point releases are covered without a list
- * entry each.
+ * Built in rule for Claude models that reject a `tool_choice` forcing tool use (`any` or a named
+ * `tool`): the families above from their version on, and every major version from 6. Thresholds,
+ * so later point releases are covered without a list entry each.
  */
 function isDefaultForcedToolChoiceUnsupported(model: string): boolean {
   const version = parseClaudeVersion(model);
   if (!version) return false;
 
   const { family, major, minor } = version;
-
   if (major >= 6) return true;
-  if (family === 'fable') return versionAtLeast(major, minor, 5, 1);
-  if (family === 'opus') return versionAtLeast(major, minor, 5, 5);
-  return false;
+
+  const from = family ? FORCED_CHOICE_REJECTED_FROM.get(family) : undefined;
+  return from !== undefined && versionAtLeast(major, minor, ...from);
 }
 
 /**

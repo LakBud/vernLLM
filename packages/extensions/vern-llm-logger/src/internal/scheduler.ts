@@ -20,7 +20,6 @@ interface SchedulerDeps {
 export class Scheduler {
   private timer: TimerHandle | undefined;
   private disposed = false;
-  private reportedRejection = false;
   private readonly now: () => number;
   private lastSummaryAtMs: number;
 
@@ -61,23 +60,12 @@ export class Scheduler {
         if (entries.length === 0) return;
         entries.forEach((entry) => write(entry, 'info'));
         const { onSummary } = summary;
-        if (onSummary) guard('onSummary', () => this.watch(onSummary(entries)), undefined);
+        if (!onSummary) return;
+        const pending: unknown = guard.once('onSummary', () => onSummary(entries), undefined);
+        guard.watch('onSummary', pending);
       },
       undefined,
     );
-  }
-
-  /**
-   * An async `onSummary` cannot be waited for, and a rejection nobody handles ends the process.
-   * `Promise.resolve` also turns a thenable that throws into a rejection. Reported once, as for a
-   * sink.
-   */
-  private watch(pending: unknown): void {
-    void Promise.resolve(pending).catch((error: unknown) => {
-      if (this.reportedRejection) return;
-      this.reportedRejection = true;
-      this.deps.guard.report('onSummary', error);
-    });
   }
 
   /** Stops the timer for good and writes every pending error group. */

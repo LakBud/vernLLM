@@ -7,6 +7,7 @@ import {
 import { assertSupportedImageMimeType } from '../internal/imageFormat.js';
 import {
   budgetTokensToEffort,
+  clampGeminiThinkingBudget,
   effortToBudgetTokens,
   toGeminiThinkingLevel,
   usesGeminiThinkingLevel,
@@ -219,8 +220,8 @@ function mergeConsecutiveFunctionResponses(contents: GeminiContent[]): GeminiCon
  * asked for. Gemini 3 still accepts thinkingBudget, but Google warns it "may
  * result in unexpected performance", so thinkingLevel is sent there. 0 and
  * -1 have no level, and collapse to MINIMAL, the closest to off. Earlier
- * models get thinkingBudget, where 0 (off) and -1 (automatic) pass through
- * unchanged.
+ * models get thinkingBudget. An explicit budgetTokens passes through unchanged,
+ * one converted from reasoningEffort is capped to the model's maximum.
  */
 function resolveGeminiThinking(
   params: Parameters<LLMClient['chat']['completions']['create']>[0],
@@ -242,7 +243,10 @@ function resolveGeminiThinking(
   const thinkingBudget =
     params.budget_tokens ??
     (params.reasoning_effort
-      ? effortToBudgetTokens(params.reasoning_effort, effortTokenTable)
+      ? clampGeminiThinkingBudget(
+          params.model,
+          effortToBudgetTokens(params.reasoning_effort, effortTokenTable),
+        )
       : undefined);
 
   return thinkingBudget === undefined ? undefined : { thinkingBudget };
