@@ -18,6 +18,11 @@ Once `threshold` consecutive failures occur, further calls fail immediately with
 trial in the `half-open` state. A successful trial closes the circuit and resets the failure count.
 A failed trial reopens the circuit and restarts the cooldown.
 
+`threshold` and `cooldownMs` must be numbers or numeric strings of 0 or more, and so must
+`tripping.threshold`, `multiplier` and `maxMs` below. Anything else throws `LLMError('invalid_params')` at construction.
+A `threshold` of 0 opens on the first failure, like 1. `cooldownMs: Infinity` keeps the circuit open
+until `closeCircuit()`.
+
 <Callout type="info">
   `circuitBreaker` also accepts a full `CircuitBreakerAdapter` instead of `CircuitBreakerOptions`,
   for a breaker shared across processes rather than the in process default. See [Circuit Breaker →
@@ -92,8 +97,9 @@ A response that arrives successfully can still be turned into a circuit breaker 
 
 A call admitted while closed can finish after the circuit opens. Its outcome is ignored: a late
 success doesn't close the circuit, and a late failure doesn't restart the cooldown. Only a half open
-trial can close it. The same holds once the circuit has recovered, so an earlier call can't count
-against the new generation.
+trial can close it. A call admitted before the circuit opened is also ignored if it succeeds or
+fails after recovery, including its last retry, so a late success doesn't clear newer failures. With
+`isolateByModel`, this is remembered for the 1000 models that opened most recently.
 
 ## Half open behavior
 
@@ -157,6 +163,9 @@ don't reopen in lockstep but none waits less than `cooldownMs`. The first open, 
 yet, waits exactly `cooldownMs`. A `maxMs` below `cooldownMs` lowers that floor to `maxMs`. For anything beyond exponential growth, or an
 exact deterministic value, pass a `CooldownBackoff` function instead, never jittered automatically.
 See [Circuit Breaker → Customization](/docs/customization/circuit-breaker) for a worked example.
+
+A function may return `Infinity` to keep the circuit open until `closeCircuit()`. One that throws,
+or returns anything but a number or numeric string of 0 or more, is logged once and that open uses `cooldownMs`.
 
 The growth resets once the circuit recovers. A successful trial or a manual `closeCircuit()` sets
 the repeat count back to 0.

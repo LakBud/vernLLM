@@ -86,6 +86,17 @@ function classifyCircuitBreakerOption(option: CircuitBreakerOptions | CircuitBre
   };
 }
 
+/** Logs a handler that throws, or returns a promise that rejects. */
+function callStateChangeSafely(
+  handler: CircuitBreakerStateChangeHandler,
+  logger: Logger,
+  ...change: Parameters<CircuitBreakerStateChangeHandler>
+): void {
+  callHookSafely(logger, 'circuitBreaker.onStateChange', () =>
+    reportRejection(logger, '[VernLLM] circuitBreaker.onStateChange rejected', handler(...change)),
+  );
+}
+
 /**
  * Wraps a caller's `onStateChange` so every real change first reports a `circuit_state` event, then
  * calls the handler safely. Shared by the built in breaker and custom adapters.
@@ -152,9 +163,7 @@ function wrapOnStateChange(
     // can't break breaker bookkeeping or the call that triggered it.
     if (!userOnStateChange) return;
 
-    callHookSafely(logger, 'circuitBreaker.onStateChange', () =>
-      userOnStateChange(from, to, consecutiveFailures, model, context),
-    );
+    callStateChangeSafely(userOnStateChange, logger, from, to, consecutiveFailures, model, context);
   };
 }
 
@@ -187,15 +196,9 @@ function wireAdapterOnStateChange(
     const currentSubscribers = subscribers;
 
     adapter.onStateChange = (from, to, consecutiveFailures, model, context) => {
-      for (const sub of currentSubscribers) {
-        callHookSafely(logger, 'circuitBreaker.onStateChange', () =>
-          sub(from, to, consecutiveFailures, model, context),
-        );
+      for (const handler of [...currentSubscribers, originalOnStateChange]) {
+        callStateChangeSafely(handler, logger, from, to, consecutiveFailures, model, context);
       }
-
-      callHookSafely(logger, 'circuitBreaker.onStateChange', () =>
-        originalOnStateChange(from, to, consecutiveFailures, model, context),
-      );
     };
   } else if (!warnedAboutSharing.has(adapter)) {
     warnedAboutSharing.add(adapter);
@@ -290,8 +293,10 @@ export function buildCircuitBreaker(
   const breakerOptions =
     typeof circuitBreakerOption === 'object' ? circuitBreakerOption : undefined;
 
-  return new CircuitBreaker({
+  const breaker = new CircuitBreaker({
     ...breakerOptions,
     onStateChange: wrap(breakerOptions?.onStateChange),
   });
+  breaker.setLogger(logger);
+  return breaker;
 }

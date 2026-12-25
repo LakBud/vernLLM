@@ -12,9 +12,11 @@ so the same function works with the in memory classes here and the
 import type {
   CacheAdapter,
   CircuitBreakerAdapter,
+  CircuitBreakerCallContext,
   RateLimiterAdapter,
   RetryBudgetAdapter,
 } from 'vern-llm';
+import { createMiddlewareStateBag } from 'vern-llm';
 
 export interface Guards {
   breaker: CircuitBreakerAdapter;
@@ -37,19 +39,37 @@ export async function reliableCall(
   if (isRetry) budget.assertAvailable();
   budget.recordAttempt(isRetry);
 
-  await breaker.prepare?.(model);
-  breaker.assertClosed(model);
+  // One object per attempt, passed to every breaker method, so it knows which outcome is whose.
+  const context: CircuitBreakerCallContext = {
+    requestId: crypto.randomUUID(),
+    state: createMiddlewareStateBag(),
+  };
+  await breaker.prepare?.(model, context);
+  breaker.assertClosed(model, context);
 
   const request = { model, messages: [{ role: 'user' as const, content: prompt }] };
-  const slot = await limiter.acquire(limiter.estimate(request));
+  let slot;
+  try {
+    slot = await limiter.acquire(limiter.estimate(request));
+  } catch (error) {
+    // Nothing reached the provider, so give back a trial slot.
+    breaker.releaseTrial?.(model, context);
+    throw error;
+  }
+
   try {
     const answer = await callYourProvider(request);
-    breaker.recordSuccess(model);
+    breaker.recordSuccess(model, context);
     slot.release(answer.totalTokens, true);
     await cache.set(prompt, answer.text, 300);
     return answer.text;
   } catch (error) {
-    breaker.recordFailure(model);
+    // An abort says nothing about the provider, so it gives the trial slot back instead.
+    if (error instanceof Error && error.name === 'AbortError') {
+      breaker.releaseTrial?.(model, context);
+    } else {
+      breaker.recordFailure(model, context);
+    }
     slot.release(undefined, false);
     throw error;
   }
@@ -75,7 +95,8 @@ What VernLLM normally does for you, and you now own:
 - **Decide what counts as a failure.** Record only errors that mean the provider is unhealthy, such as
   timeouts, 429s and 5xx. A bad request from your own code should not trip the breaker.
 - **Give back a trial slot.** When a call ends with neither `recordSuccess` nor `recordFailure`, such
-  as an abort, call `breaker.releaseTrial?.(model)`.
+  as an abort, call `breaker.releaseTrial?.(model, context)`. Without the `context` you gave
+  `assertClosed` it does nothing, and a half open circuit can stay waiting on that trial.
 - **Retry yourself.** `RetryBudget` only says whether a retry may run. Pass `isRetry: true` on every
   attempt after the first.
 - **Cache TTLs are in seconds.**
