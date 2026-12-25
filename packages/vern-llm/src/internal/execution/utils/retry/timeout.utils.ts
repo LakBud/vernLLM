@@ -20,10 +20,11 @@ export function clampTimeoutMs(ms: number): number {
 }
 
 /**
- * Runs `fn` with a timeout, joined with any external signal. The call is raced against the timer,
- * so a client that ignores the signal still times out. After the timer fires any error becomes
- * `LLMError('timeout')`; an external abort stays `aborted`. `Infinity`, or any value past the timer
- * range, disables the timeout.
+ * Runs `fn` with a timeout, joined with any external signal. The call is raced against both, so a
+ * client that ignores the signal still times out or aborts, and whatever it settles with later is
+ * dropped. `fn` is not run when the signal is already aborted. After the timer fires any error
+ * becomes `LLMError('timeout')`; an external abort stays `aborted`. `Infinity`, or any value past
+ * the timer range, disables the timeout.
  */
 export async function withTimeout<T>(
   fn: (signal: AbortSignal) => Promise<T>,
@@ -53,8 +54,25 @@ export async function withTimeout<T>(
     }, clampTimeoutMs(activeTimeoutMs));
   });
 
+  const abortedError = () => new LLMError('LLM request aborted', 'aborted');
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  // Waits one turn, so a client that honors the signal, or had already answered, settles with its
+  // own outcome first. A status it reports is how the breaker learns the provider failed.
+  const abortPromise = new Promise<never>((_, reject) => {
+    if (!externalSignal) return;
+
+    onAbort = () => {
+      abortTimer = setTimeout(() => reject(abortedError()), 0);
+    };
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+  });
+
   try {
-    return await Promise.race([fn(signal), timeoutPromise]);
+    if (externalSignal?.aborted) throw abortedError();
+
+    return await Promise.race([fn(signal), timeoutPromise, abortPromise]);
   } catch (err) {
     // Any error raised after the internal timer fired counts as a timeout,
     // whatever abort error type the client threw. External aborts propagate.
@@ -65,6 +83,8 @@ export async function withTimeout<T>(
     throw err;
   } finally {
     clearTimeout(timer);
+    clearTimeout(abortTimer);
+    if (onAbort) externalSignal!.removeEventListener('abort', onAbort);
   }
 }
 

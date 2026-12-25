@@ -7,6 +7,17 @@ icon: TriangleAlert
 This page tracks breaking changes across `VernLLM` releases. Most releases are additive, this
 page only covers the ones that aren't.
 
+## 3.3.0: `deadlineMs` runs until a stream has content
+
+A stream's deadline used to stop once `call()` returned it, which a keep alive ping was enough
+for. Now it runs until the first text or tool call. All of this counts against it:
+
+- Keep alive pings, which Claude also sends while it thinks.
+- Thinking blocks from Claude and Bedrock.
+- A refusal that OpenAI is still streaming.
+
+Raise `deadlineMs` if a model takes longer than it to start answering.
+
 ## 3.3.0: Settings that could never work now throw
 
 These used to be accepted and now throw `LLMError('invalid_params')`:

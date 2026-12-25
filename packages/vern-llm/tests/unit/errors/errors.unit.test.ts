@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
-import { LLMError } from '../../../src/types/errors.js';
+import { isLLMError, LLMError } from '../../../src/types/errors.js';
+import { VernLLM } from '../../../src/vernLLM.js';
 
 describe('LLMError.toJSON', () => {
   it('does not throw when `cause` is circular, since cause is never included', () => {
@@ -236,5 +237,42 @@ describe('LLMError.toSnapshot', () => {
     expect(err.toSnapshot().attempts?.[0]?.error.issues).toBe(
       '[Unserializable: issues contained a circular reference]',
     );
+  });
+});
+
+describe('LLMError from another copy of the package', () => {
+  it('is recognized, so it is not retried and keeps its type', async () => {
+    vi.resetModules();
+    const other = await import('../../../src/types/errors.js');
+    expect(other.LLMError).not.toBe(LLMError);
+
+    const foreign = new other.LLMError('blocked', 'invalid_params', { code: 'content_blocked' });
+    const create = vi.fn(async () => {
+      throw foreign;
+    });
+    const llm = new VernLLM({
+      client: { chat: { completions: { create } } },
+      model: 'm',
+      logger: 'silent',
+      circuitBreaker: { threshold: 1 },
+    });
+
+    await expect(llm.call({ userContent: 'x' })).rejects.toBe(foreign);
+    expect(foreign instanceof LLMError).toBe(true);
+    expect(isLLMError(foreign)).toBe(true);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(llm.getCircuitState()).toBe('closed');
+  });
+
+  it('leaves other values and subclasses to the ordinary check', () => {
+    class Narrower extends LLMError {}
+    const plain = new LLMError('x', 'api');
+
+    expect([null, undefined, 1, 'x', {}, new Error('x')].some((v) => v instanceof LLMError)).toBe(
+      false,
+    );
+    expect(plain instanceof Narrower).toBe(false);
+    expect(new Narrower('y', 'api') instanceof Narrower).toBe(true);
+    expect(new Narrower('y', 'api') instanceof LLMError).toBe(true);
   });
 });

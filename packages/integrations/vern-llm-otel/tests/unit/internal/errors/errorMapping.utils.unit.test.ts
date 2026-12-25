@@ -78,16 +78,28 @@ describe('error mapping', () => {
   });
 
   describe('errors built by the other module format of vern-llm', () => {
-    // A real second class, not a stand in: the CJS build of vern-llm has its own LLMError, so an
-    // error it throws is not an instance of the one imported through ESM here.
+    // A real second class, not a stand in: the CJS build of vern-llm has its own LLMError.
     const cjs = createRequire(import.meta.url)('vern-llm') as typeof import('vern-llm');
 
-    it('really is a different class, which is why the shape check exists', () => {
+    it('is a different class that instanceof still recognizes', () => {
       const error = new cjs.LLMError('boom', 'api', { code: 'server_error', status: 500 });
 
       expect(cjs.LLMError).not.toBe(LLMError);
-      expect(error instanceof LLMError).toBe(false);
+      expect(error instanceof LLMError).toBe(true);
       expect(isLLMErrorLike(error)).toBe(true);
+    });
+
+    it('reads an error from an older copy that instanceof does not recognize', () => {
+      const error = Object.assign(new Error('boom'), {
+        name: 'LLMError',
+        type: 'api',
+        code: 'server_error',
+        status: 500,
+      });
+
+      expect(error instanceof LLMError).toBe(false);
+      expect(errorTypeOf(error)).toBe('server_error');
+      expect(httpStatusOf(error)).toBe(500);
     });
 
     it('classifies its errors exactly like the ones from this copy', () => {

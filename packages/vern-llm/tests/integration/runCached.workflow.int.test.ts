@@ -3,12 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   InMemoryCacheAdapter,
   type CacheAdapter,
+  type LLMClient,
   type VernLLMEvent,
+  type VernLLMMiddleware,
 } from '../../src/types/index.js';
 import { VernLLM } from '../../src/vernLLM.js';
 import {
   createMockClient,
   createMockStreamingClient,
+  drain,
   jsonResponse,
   textResponse,
 } from '../helpers.js';
@@ -1961,5 +1964,323 @@ describe.each([
 
     expect(resolveKey).toHaveBeenCalledTimes(4);
     expect(new Set(seen)).toEqual(new Set(['k!']));
+  });
+});
+
+describe('cachedCall streaming deadlines', () => {
+  const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function llmStreaming(
+    beforeContentMs: number,
+    afterContentMs: number,
+    ...middleware: VernLLMMiddleware[]
+  ) {
+    const client = {
+      chat: {
+        completions: {
+          create: vi.fn(),
+          async *createStream(_request: unknown, { signal }: { signal: AbortSignal }) {
+            yield { type: 'ping' };
+            await later(beforeContentMs);
+            if (signal.aborted) throw new Error('aborted');
+            yield { type: 'text-delta', delta: 'a' };
+            await later(afterContentMs);
+            yield { type: 'text-delta', delta: 'b' };
+          },
+        },
+      },
+    } as unknown as LLMClient;
+
+    return new VernLLM({
+      client,
+      model: 'm',
+      logger: 'silent',
+      cache: new InMemoryCacheAdapter(),
+      middleware,
+    });
+  }
+
+  const start = (llm: VernLLM, deadlineMs?: number) =>
+    llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 100,
+      call: { userContent: 'hi', jsonMode: false, stream: true, deadlineMs },
+    });
+
+  for (const impatient of ['leader', 'follower'] as const) {
+    it(`ends only the ${impatient} whose deadline passes while the shared stream pings`, async () => {
+      const llm = llmStreaming(80, 0);
+      const leader = await start(llm, impatient === 'leader' ? 20 : undefined);
+      const follower = await start(llm, impatient === 'follower' ? 20 : undefined);
+      const [ended, kept] =
+        impatient === 'leader' ? [leader, follower] : ([follower, leader] as const);
+
+      await expect(ended.finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+      await expect(drain(ended.chunks)).rejects.toMatchObject({ code: 'deadline_exceeded' });
+      await expect(kept.finalResult).resolves.toBe('ab');
+      expect(await drain(kept.chunks)).not.toHaveLength(0);
+    });
+  }
+
+  it('bounds a follower that joined before the shared stream opened', async () => {
+    const llm = llmStreaming(80, 0);
+    const [leader, follower] = await Promise.all([start(llm), start(llm, 20)]);
+
+    await expect(follower.finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    await expect(leader.finalResult).resolves.toBe('ab');
+  });
+
+  it('bounds a leader whose wrap copies the meta', async () => {
+    const llm = llmStreaming(80, 0, {
+      name: 'tag',
+      wrap: async (_request, next) => {
+        const result = await next();
+        return { ...result, meta: { ...result.meta! } };
+      },
+    });
+
+    await expect((await start(llm, 20)).finalResult).rejects.toMatchObject({
+      code: 'deadline_exceeded',
+    });
+  });
+
+  it('bounds a follower that joined early behind a wrap that keeps only the value', async () => {
+    const llm = llmStreaming(80, 0, {
+      name: 'value-only',
+      wrap: async (_request, next) => ({ value: (await next()).value }),
+    });
+    const [leader, follower] = await Promise.all([start(llm), start(llm, 20)]);
+
+    await expect(follower.finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    await expect(leader.finalResult).resolves.toBe('ab');
+  });
+
+  it('keeps what a stream has besides chunks and finalResult', async () => {
+    const llm = llmStreaming(1, 0, {
+      name: 'sources',
+      wrap: async (_request, next) => {
+        const result = await next();
+        Object.assign(result.value as object, { sources: ['s'] });
+        return result;
+      },
+    });
+
+    const results = await Promise.all([start(llm, 5_000), start(llm, 5_000)]);
+    results.push(await start(llm, 5_000));
+
+    for (const result of results) {
+      expect(result).toHaveProperty('sources', ['s']);
+    }
+
+    // The joiner and the hit read a generator, which can be iterated and thrown into itself.
+    for (const { chunks } of results.slice(1)) {
+      const iterator = chunks[Symbol.asyncIterator]() as AsyncGenerator;
+      expect(iterator[Symbol.asyncIterator]()).toBe(iterator);
+
+      await iterator.next();
+      await expect(iterator.throw(new Error('stop'))).rejects.toThrow('stop');
+    }
+  });
+
+  it('reads chunks a wrap supplies, with no return and a plain next, whole or left early', async () => {
+    const llm = llmStreaming(1, 0, {
+      name: 'own-chunks',
+      wrap: async (_request, next) => {
+        const result = await next();
+        const chunks = {
+          [Symbol.asyncIterator]() {
+            let read = 0;
+            return {
+              next: () =>
+                read++ < 2
+                  ? { done: false, value: { type: 'text-delta', delta: 'own' } }
+                  : { done: true, value: undefined },
+            };
+          },
+        };
+        return { ...result, value: { ...(result.value as object), chunks } };
+      },
+    });
+
+    const { chunks } = await start(llm, 5_000);
+    expect(await drain(chunks)).toHaveLength(2);
+
+    let early = 0;
+    for await (const _chunk of chunks) {
+      early++;
+      break;
+    }
+    expect(early).toBe(1);
+  });
+
+  it('stops every caller deadline once the shared stream has content', async () => {
+    const llm = llmStreaming(0, 60);
+    const leader = await start(llm, 30);
+    const follower = await start(llm, 30);
+
+    await expect(leader.finalResult).resolves.toBe('ab');
+    await expect(follower.finalResult).resolves.toBe('ab');
+  });
+
+  it('replays a hit for a caller with a deadline', async () => {
+    const llm = llmStreaming(0, 0);
+    await (
+      await start(llm)
+    ).finalResult;
+
+    await expect((await start(llm, 500)).finalResult).resolves.toBe('ab');
+  });
+
+  it('leaves a reader that stops early free to leave a stream still waiting for content', async () => {
+    const llm = llmStreaming(40, 0);
+    const { chunks, finalResult } = await start(llm, 500);
+    const iterator = chunks[Symbol.asyncIterator]();
+    await iterator.return!();
+
+    await expect(finalResult).rejects.toMatchObject({ type: 'aborted' });
+  });
+});
+
+describe('cachedCall deadlines end at the first content', () => {
+  const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const slowAfter: VernLLMMiddleware = {
+    name: 'slow-after',
+    dispatch: async (_request, next) => {
+      await next();
+      await later(60);
+    },
+  };
+  function llmWith(middleware: VernLLMMiddleware[], beforeContentMs: number) {
+    const client = {
+      chat: {
+        completions: {
+          create: vi.fn(),
+          async *createStream() {
+            yield { type: 'ping' };
+            await later(beforeContentMs);
+            yield { type: 'text-delta', delta: 'a' };
+            await later(60);
+            yield { type: 'text-delta', delta: 'b' };
+          },
+        },
+      },
+    } as unknown as LLMClient;
+
+    return new VernLLM({
+      client,
+      model: 'm',
+      logger: 'silent',
+      middleware,
+      cache: new InMemoryCacheAdapter(),
+    });
+  }
+
+  const start = (llm: VernLLM, deadlineMs?: number) =>
+    llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 100,
+      call: { userContent: 'hi', jsonMode: false, stream: true, deadlineMs },
+    });
+
+  for (const who of ['leader', 'follower'] as const) {
+    it(`lets a ${who} read on while a slow dispatch hook is still working`, async () => {
+      const llm = llmWith([slowAfter], 0);
+      const results = await Promise.all([
+        start(llm, who === 'leader' ? 30 : undefined),
+        start(llm, who === 'follower' ? 30 : undefined),
+      ]);
+
+      for (const { chunks, finalResult } of results) {
+        await expect(finalResult).resolves.toBe('ab');
+        expect(await drain(chunks)).not.toHaveLength(0);
+      }
+    });
+  }
+
+  it('lets a joiner wait for the shared stream only, not for other chains of the leader', async () => {
+    let opened = 0;
+    const client = {
+      chat: {
+        completions: {
+          create: vi.fn(),
+          async *createStream() {
+            if (++opened === 1) {
+              yield { type: 'ping' };
+              await later(10);
+              yield { type: 'text-delta', delta: 'a' };
+              await later(80);
+              yield { type: 'text-delta', delta: 'b' };
+              return;
+            }
+            for (let i = 0; i < 12; i++) {
+              yield { type: 'ping' };
+              await later(10);
+            }
+            yield { type: 'text-delta', delta: 'z' };
+          },
+        },
+      },
+    } as unknown as LLMClient;
+    const llm = new VernLLM({
+      client,
+      model: 'm',
+      logger: 'silent',
+      cache: new InMemoryCacheAdapter(),
+      middleware: [
+        {
+          name: 'second-chain',
+          reruns: true,
+          wrap: async (_request, next, ctx) => {
+            const first = await next();
+            if (ctx.context?.lead) {
+              next.again!().catch(() => {});
+              await later(100);
+            }
+            return first;
+          },
+        },
+      ],
+    });
+    const go = (context: Record<string, boolean>, deadlineMs: number) =>
+      llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 100,
+        call: { userContent: 'hi', jsonMode: false, stream: true, deadlineMs, context },
+      });
+
+    const leading = go({ lead: true }, 1_000);
+    await later(2);
+    const joined = await go({}, 40);
+
+    await expect(joined.finalResult).resolves.toBe('ab');
+    await (
+      await leading
+    ).finalResult;
+  });
+
+  it('drops the timer of a joined caller that leaves before any content', async () => {
+    vi.useFakeTimers();
+    try {
+      const llm = llmWith([], 1_000);
+      const controller = new AbortController();
+      const leader = await start(llm);
+      const follower = await llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 100,
+        signal: controller.signal,
+        call: { userContent: 'hi', jsonMode: false, stream: true, deadlineMs: 60_000 },
+      });
+      const whileWaiting = vi.getTimerCount();
+      controller.abort();
+      await expect(follower.finalResult).rejects.toMatchObject({ type: 'aborted' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The shared stream's own wait is still pending, the follower's deadline is not.
+      expect(vi.getTimerCount()).toBe(whileWaiting - 1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(leader.finalResult).resolves.toBe('ab');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

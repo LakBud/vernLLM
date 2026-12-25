@@ -128,7 +128,7 @@ export interface LLMRequestShape<
 
   /**
    * Total ms budget for the whole call, across retries and fallback targets, unlike the per attempt
-   * `timeoutMs`. Covers getting to a result and opening a stream, not reading one; use
+   * `timeoutMs`. Covers getting to a result, or to a stream's first content, not reading one; use
    * `chunkIdleTimeoutMs` for that. Omit or pass Infinity for none.
    */
   deadlineMs?: number;

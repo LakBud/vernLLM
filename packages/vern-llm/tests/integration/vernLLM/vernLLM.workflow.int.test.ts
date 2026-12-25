@@ -2,9 +2,24 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import { FallbackExhaustedError } from '../../../src/types/fallback.js';
-import { defaultFallbackOn, type CallMeta, type FallbackOn } from '../../../src/types/index.js';
+import {
+  defaultFallbackOn,
+  type CallMeta,
+  type FallbackOn,
+  type LLMClient,
+  type CallResult,
+  type VernLLMMiddleware,
+  type VernLLMOptions,
+  type WireStreamChunk,
+} from '../../../src/types/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
-import { createMockClient, FakeApiError, jsonResponse, textResponse } from '../../helpers.js';
+import {
+  createMockClient,
+  drain,
+  FakeApiError,
+  jsonResponse,
+  textResponse,
+} from '../../helpers.js';
 import { CALL, targetChain } from '../middleware/middleware.int.helpers.js';
 
 describe('VernLLM workflow integration', () => {
@@ -502,5 +517,614 @@ describe('VernLLM target order workflow', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('deadline, abort and empty streams', () => {
+  const usage = { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 };
+  const text = (delta: string): WireStreamChunk => ({ type: 'text-delta', delta });
+  const ping: WireStreamChunk = { type: 'ping' };
+  const later = <V>(ms: number, value: V) =>
+    new Promise<V>((resolve) => setTimeout(() => resolve(value), ms));
+
+  /** A client that ignores the signal it is given, and counts streams that were closed. */
+  function deafClient(respond: () => Promise<unknown>) {
+    const closed = vi.fn();
+    const client = {
+      chat: {
+        completions: {
+          create: vi.fn(respond),
+          createStream: vi.fn(async function* () {
+            try {
+              await respond();
+              yield text('late');
+              yield text('never read');
+            } finally {
+              closed();
+            }
+          }),
+        },
+      },
+    } as unknown as LLMClient;
+
+    return { client, closed };
+  }
+
+  const limiter = () => {
+    const release = vi.fn();
+    return {
+      release,
+      estimate: () => 1,
+      acquire: async () => ({ waitedMs: 0, release }),
+      signalRateLimit: () => {},
+      reactToRateLimitHint: () => {},
+    };
+  };
+
+  for (const stream of [false, true]) {
+    for (const ending of ['deadline', 'signal'] as const) {
+      for (const late of ['answer', 'failure'] as const) {
+        it(`ends on ${ending} and drops a late ${late} from a deaf client, stream=${stream}`, async () => {
+          let answered = false;
+          const { client, closed } = deafClient(async () => {
+            await later(60, undefined);
+            answered = true;
+            if (late === 'failure') throw new FakeApiError('late', 500);
+            return { ...textResponse('late'), usage };
+          });
+          const rateLimit = limiter();
+          const onUsage = vi.fn();
+          const refundUsage = vi.fn();
+          const llm = new VernLLM({ client, model: 'm', logger: 'silent', rateLimit, onUsage });
+          const controller = new AbortController();
+          if (ending === 'signal') setTimeout(() => controller.abort(), 10);
+
+          await expect(
+            llm.call({
+              userContent: 'hi',
+              jsonMode: false,
+              // The same test body covers both, so the overload is picked as plain.
+              stream: stream as false,
+              signal: controller.signal,
+              ...(ending === 'deadline' ? { deadlineMs: 10 } : {}),
+              reserveUsage: async () => {},
+              refundUsage,
+            }),
+          ).rejects.toMatchObject({
+            type: 'aborted',
+            code: ending === 'deadline' ? 'deadline_exceeded' : undefined,
+          });
+          expect(answered).toBe(false);
+          expect(closed).not.toHaveBeenCalled();
+
+          await later(90, undefined);
+          expect(rateLimit.release).toHaveBeenCalledTimes(1);
+          expect(refundUsage).toHaveBeenCalledTimes(1);
+          expect(onUsage).not.toHaveBeenCalled();
+          expect(closed).toHaveBeenCalledTimes(stream ? 1 : 0);
+        });
+      }
+    }
+  }
+
+  it('sends nothing when the call was aborted before the request went out', async () => {
+    const controller = new AbortController();
+    const { client, create } = createMockClient([textResponse('never')]);
+    const llm = new VernLLM({
+      client,
+      model: 'm',
+      logger: 'silent',
+      middleware: [
+        {
+          name: 'aborts',
+          transform: () => {
+            controller.abort();
+            return {};
+          },
+        },
+      ],
+    });
+
+    await expect(
+      llm.call({ userContent: 'hi', jsonMode: false, signal: controller.signal }),
+    ).rejects.toMatchObject({ type: 'aborted' });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('keeps deadlineMs running through pings while retries run', async () => {
+    let attempts = 0;
+    const client = {
+      chat: {
+        completions: {
+          create: vi.fn(),
+          async *createStream() {
+            attempts += 1;
+            yield ping;
+            await later(5, undefined);
+            throw new FakeApiError('busy', 429, { 'retry-after': '5' });
+          },
+        },
+      },
+    } as unknown as LLMClient;
+    const llm = new VernLLM({ client, model: 'm', logger: 'silent' });
+
+    const { chunks, finalResult } = await llm.call({
+      userContent: 'hi',
+      jsonMode: false,
+      stream: true,
+      deadlineMs: 40,
+    });
+
+    await expect(finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    await expect(drain(chunks)).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    expect(attempts).toBe(1);
+  });
+
+  it('stops deadlineMs at the first content after a ping', async () => {
+    const client = {
+      chat: {
+        completions: {
+          create: vi.fn(),
+          async *createStream() {
+            yield ping;
+            yield text('a');
+            await later(60, undefined);
+            yield text('b');
+          },
+        },
+      },
+    } as unknown as LLMClient;
+    const llm = new VernLLM({ client, model: 'm', logger: 'silent' });
+
+    const { finalResult } = await llm.call({
+      userContent: 'hi',
+      jsonMode: false,
+      stream: true,
+      deadlineMs: 20,
+    });
+
+    await expect(finalResult).resolves.toBe('ab');
+  });
+
+  for (const stream of [false, true]) {
+    it(`reports the usage of an empty response as empty_response, stream=${stream}`, async () => {
+      const client = {
+        chat: {
+          completions: {
+            create: async () => ({ choices: [{ message: { content: '' } }], usage }),
+            async *createStream() {
+              yield { type: 'usage', usage };
+              yield { type: 'finish', reason: 'stop' };
+            },
+          },
+        },
+      } as unknown as LLMClient;
+      const onUsageFailure = vi.fn();
+      const rateLimit = limiter();
+      const llm = new VernLLM({
+        client,
+        model: 'm',
+        logger: 'silent',
+        maxRetries: 0,
+        rateLimit,
+        onUsageFailure,
+      });
+
+      const params = { userContent: 'hi', jsonMode: false as const };
+      // A usage chunk opens the stream, so a streamed failure is on `finalResult`.
+      const outcome = stream
+        ? llm.call({ ...params, stream: true }).then((result) => result.finalResult)
+        : llm.call(params);
+
+      await expect(outcome).rejects.toMatchObject({ type: 'api', code: 'empty_response' });
+      expect(onUsageFailure).toHaveBeenCalledTimes(1);
+      expect(onUsageFailure.mock.calls[0]?.[0]).toMatchObject({ totalTokens: 7 });
+      expect(rateLimit.release).toHaveBeenCalledTimes(1);
+      expect(rateLimit.release).toHaveBeenCalledWith(7);
+    });
+  }
+});
+
+describe('deadline against content, hooks and late streams', () => {
+  const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const text = (delta: string): WireStreamChunk => ({ type: 'text-delta', delta });
+  const ping: WireStreamChunk = { type: 'ping' };
+
+  function streaming(
+    createStream: () => AsyncIterable<WireStreamChunk>,
+    options: Partial<VernLLMOptions> = {},
+  ) {
+    const client = {
+      chat: { completions: { create: vi.fn(), createStream: vi.fn(createStream) } },
+    } as unknown as LLMClient;
+
+    return new VernLLM({ client, model: 'm', logger: 'silent', ...options });
+  }
+
+  const call = (llm: VernLLM) =>
+    llm.call({ userContent: 'hi', jsonMode: false, stream: true, deadlineMs: 30 });
+
+  const hooks: VernLLMMiddleware[] = [
+    {
+      name: 'a slow dispatch hook',
+      dispatch: async (_request, next) => {
+        await next();
+        await later(60);
+      },
+    },
+    { name: 'a slow onEvent', onEvent: () => later(60) },
+  ];
+
+  for (const hook of hooks) {
+    for (const before of [[], [ping]]) {
+      it(`keeps a stream that has content despite ${hook.name}, pinged=${before.length > 0}`, async () => {
+        const llm = streaming(
+          async function* () {
+            yield* before;
+            yield text('a');
+            await later(50);
+            yield text('b');
+          },
+          { middleware: [hook] },
+        );
+
+        const { chunks, finalResult } = await call(llm);
+
+        await expect(finalResult).resolves.toBe('ab');
+        await expect(drain(chunks)).resolves.toHaveLength(2);
+      });
+    }
+  }
+
+  it('runs the deadline until the call returns, so a slow wrap can outlast it', async () => {
+    const llm = streaming(
+      async function* () {
+        yield text('a');
+        await later(100);
+        yield text('b');
+      },
+      {
+        middleware: [
+          {
+            name: 'slow-wrap',
+            wrap: async (_request, next) => {
+              const result = await next();
+              await later(60);
+              return result;
+            },
+          },
+        ],
+      },
+    );
+
+    const { chunks, finalResult } = await call(llm);
+
+    await expect(finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    await expect(drain(chunks)).rejects.toMatchObject({ code: 'deadline_exceeded' });
+  });
+
+  // The returned stream is the second chain's, so content on the first one does not count for it.
+  it('keeps the deadline on a second chain still waiting when the first has content', async () => {
+    let opened = 0;
+    const llm = streaming(
+      async function* () {
+        if (++opened === 1) {
+          yield text('first');
+          return;
+        }
+        for (let i = 0; i < 20; i++) {
+          yield ping;
+          await later(10);
+        }
+        yield text('second');
+      },
+      {
+        middleware: [
+          {
+            name: 'race',
+            reruns: true,
+            wrap: async (_request, next) => {
+              const [, second] = await Promise.all([next(), next.again!()]);
+              return second;
+            },
+          },
+        ],
+      },
+    );
+
+    const { finalResult } = await call(llm);
+
+    await expect(finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+  });
+
+  // The call has not returned yet, so the deadline still bounds the second chain.
+  it('bounds a chain started after an earlier one already had content', async () => {
+    let opened = 0;
+    const llm = streaming(
+      async function* () {
+        if (++opened === 1) {
+          yield text('first');
+          return;
+        }
+        for (let i = 0; i < 20; i++) {
+          yield ping;
+          await later(10);
+        }
+        yield text('second');
+      },
+      {
+        middleware: [
+          {
+            name: 'again',
+            reruns: true,
+            wrap: async (_request, next) => {
+              await next();
+              await later(5);
+              return next.again!();
+            },
+          },
+        ],
+      },
+    );
+
+    const { finalResult } = await call(llm);
+
+    await expect(finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+  });
+
+  // Before the call returns one signal serves every chain, so the earlier stream ends too. It says why.
+  it('names the deadline when a chain started after it ends a stream with content', async () => {
+    const llm = streaming(
+      async function* () {
+        yield text('first');
+        await later(100);
+        yield text('second');
+      },
+      {
+        middleware: [
+          {
+            name: 'again-late',
+            reruns: true,
+            wrap: async (_request, next) => {
+              const first = await next();
+              await later(50);
+              await next.again!().catch(() => {});
+              return first;
+            },
+          },
+        ],
+      },
+    );
+
+    const { chunks, finalResult } = await call(llm);
+
+    await expect(finalResult).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    await expect(drain(chunks)).rejects.toMatchObject({ code: 'deadline_exceeded' });
+  });
+
+  it('pulls no further and tells the limiter nothing from a stream that hints too late', async () => {
+    const reactToRateLimitHint = vi.fn();
+    const llm = streaming(
+      async function* () {
+        await later(60);
+        yield { type: 'rate_limit_hint', hint: { remainingRequests: 0 } } as WireStreamChunk;
+        yield text('late');
+      },
+      {
+        rateLimit: {
+          estimate: () => 1,
+          acquire: async () => ({ waitedMs: 0, release: () => {} }),
+          signalRateLimit: () => {},
+          reactToRateLimitHint,
+        },
+      },
+    );
+
+    await expect(call(llm)).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    await later(60);
+
+    expect(reactToRateLimitHint).not.toHaveBeenCalled();
+  });
+
+  /** A stream whose `return` only closes a connection that is already open. */
+  function handMade(open: Promise<unknown>) {
+    let opened = false;
+    const close = vi.fn();
+    const iterator: AsyncIterator<WireStreamChunk> = {
+      next: async () => {
+        await open;
+        opened = true;
+        return { done: false, value: text('late') };
+      },
+      return: async () => {
+        if (opened) close();
+        return { done: true, value: undefined };
+      },
+    };
+
+    return { llm: streaming(() => ({ [Symbol.asyncIterator]: () => iterator })), close };
+  }
+
+  it('closes a stream that opens only after the deadline', async () => {
+    const { llm, close } = handMade(later(60));
+
+    await expect(call(llm)).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    expect(close).not.toHaveBeenCalled();
+    await later(60);
+
+    expect(close).toHaveBeenCalled();
+  });
+
+  it('closes a stream whose read never settles, through its return', async () => {
+    const close = vi.fn();
+    const llm = streaming(() => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () => new Promise<IteratorResult<WireStreamChunk>>(() => {}),
+        return: async () => {
+          close();
+          return { done: true as const, value: undefined };
+        },
+      }),
+    }));
+
+    await expect(call(llm)).rejects.toMatchObject({ code: 'deadline_exceeded' });
+    await later(0);
+
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('which chain a returned stream waits for', () => {
+  const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const text = (delta: string): WireStreamChunk => ({ type: 'text-delta', delta });
+
+  function llmWith(
+    createStream: () => AsyncIterable<WireStreamChunk>,
+    middleware: VernLLMMiddleware[],
+  ) {
+    const client = {
+      chat: { completions: { create: vi.fn(), createStream: vi.fn(createStream) } },
+    } as unknown as LLMClient;
+
+    return new VernLLM({ client, model: 'm', logger: 'silent', middleware });
+  }
+
+  const call = (llm: VernLLM) =>
+    llm.call({ userContent: 'hi', jsonMode: false, stream: true, deadlineMs: 30 });
+
+  /** Content at once, then more after the deadline. */
+  const healthy = async function* () {
+    yield text('a');
+    await later(60);
+    yield text('b');
+  };
+
+  const pingsThen = (delta: string) =>
+    async function* (): AsyncGenerator<WireStreamChunk> {
+      for (let i = 0; i < 8; i++) {
+        yield { type: 'ping' };
+        await later(10);
+      }
+      yield text(delta);
+    };
+
+  it('leaves the winner alone while a cancelled chain is still in its hook', async () => {
+    let sent = 0;
+    const llm = llmWith(healthy, [
+      {
+        name: 'keep-first',
+        reruns: true,
+        wrap: async (_request, next) => {
+          const first = next();
+          next.again!().catch(() => {});
+          return first;
+        },
+      },
+      {
+        name: 'stuck',
+        dispatch: async (_request, next) => {
+          if (++sent === 2) await later(120);
+          await next();
+        },
+      },
+    ]);
+
+    await expect((await call(llm)).finalResult).resolves.toBe('ab');
+    await later(100);
+  });
+
+  it('does not bring the deadline back for a chain started after the call returned', async () => {
+    let again!: () => Promise<unknown>;
+    let opened = 0;
+    const llm = llmWith(
+      () => (++opened === 1 ? healthy() : pingsThen('z')()),
+      [
+        {
+          name: 'keeps-again',
+          reruns: true,
+          wrap: async (_request, next) => {
+            const first = await next();
+            again = () => next.again!();
+            return first;
+          },
+        },
+      ],
+    );
+
+    const { finalResult } = await call(llm);
+    await later(40);
+    void again().catch(() => {});
+
+    await expect(finalResult).resolves.toBe('ab');
+  });
+
+  it('waits for the earlier chain whose result a wrap returns, not the latest one', async () => {
+    let opened = 0;
+    const llm = llmWith(
+      () => (++opened === 1 ? pingsThen('slow')() : healthy()),
+      [
+        {
+          name: 'keep-first',
+          reruns: true,
+          wrap: async (_request, next) => {
+            const first = await next();
+            await next.again!();
+            return first;
+          },
+        },
+      ],
+    );
+
+    await expect((await call(llm)).finalResult).rejects.toMatchObject({
+      code: 'deadline_exceeded',
+    });
+  });
+
+  // A spread copy, as a guard makes, keeps the `meta` that says which chain answered.
+  it('still bounds pings behind a wrap that copies the result', async () => {
+    const llm = llmWith(pingsThen('late'), [
+      {
+        name: 'copies',
+        wrap: async (_request, next) => {
+          const result = await next();
+          const value = result.value as { finalResult: Promise<unknown> };
+          return {
+            ...result,
+            value: { ...value, finalResult: value.finalResult.then((v) => v) },
+          };
+        },
+      },
+    ]);
+
+    await expect((await call(llm)).finalResult).rejects.toMatchObject({
+      code: 'deadline_exceeded',
+    });
+  });
+
+  it.each([
+    ['copies the meta', (r: CallResult) => ({ ...r, meta: { ...r.meta! } })],
+    ['keeps only the value', (r: CallResult) => ({ value: r.value })],
+  ])('still bounds pings behind a wrap that %s', async (_name, rebuild) => {
+    const llm = llmWith(pingsThen('late'), [
+      { name: 'rebuild', wrap: async (_request, next) => rebuild(await next()) },
+    ]);
+
+    await expect((await call(llm)).finalResult).rejects.toMatchObject({
+      code: 'deadline_exceeded',
+    });
+  });
+
+  it('ends the deadline on return when a wrap hides which chain answered', async () => {
+    const llm = llmWith(pingsThen('late'), [
+      {
+        name: 'hides',
+        wrap: async (_request, next) => {
+          const value = (await next()).value as object;
+          return { value: { ...value } };
+        },
+      },
+    ]);
+
+    await expect((await call(llm)).finalResult).resolves.toBe('late');
   });
 });

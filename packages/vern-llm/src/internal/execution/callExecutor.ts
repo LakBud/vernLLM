@@ -365,7 +365,8 @@ export class CallExecutor {
 
   /**
    * Streaming counterpart to `run`. `onOpened` fires when any attempt's stream
-   * opens, a ping included. See `executeLogicalStreamCall`.
+   * opens, a ping included, and `onContent` when one has content. See
+   * `executeLogicalStreamCall`.
    */
   async runStream<T>(
     params: CallParams<T>,
@@ -374,6 +375,7 @@ export class CallExecutor {
     state?: MiddlewareStateBag,
     onOpened?: () => void,
     onFinish?: AttemptArgs<T>['onFinish'],
+    onContent?: () => void,
   ): Promise<{
     chunks: AsyncIterable<StreamChunk>;
     finalResult: Promise<T | CallWithToolsResult<T>>;
@@ -399,6 +401,7 @@ export class CallExecutor {
               onFinish,
             },
             onOpened,
+            onContent,
           ),
       ),
     );
