@@ -63,10 +63,11 @@ export function createReleaseFactory(deps: {
       stopHeartbeat?.();
 
       if (concurrency) {
-        snapshots.adjust(concurrency, 1);
-        ops
-          .giveLease(concurrency, leaseId)
-          .catch((error: unknown) => log.failure('concurrency release', error));
+        const settle = snapshots.adjust(concurrency, 1);
+        ops.giveLease(concurrency, leaseId).then(settle, (error: unknown) => {
+          settle();
+          log.failure('concurrency release', error);
+        });
       }
 
       if (
@@ -78,8 +79,11 @@ export function createReleaseFactory(deps: {
         // Positive refunds, negative charges what the estimate missed.
         const diff = estimatedTokens - actualTokens;
         if (diff !== 0) {
-          snapshots.adjust(tokens, diff);
-          ops.give(tokens, diff).catch((error: unknown) => log.failure('token refund', error));
+          const settle = snapshots.adjust(tokens, diff);
+          ops.give(tokens, diff).then(settle, (error: unknown) => {
+            settle();
+            log.failure('token refund', error);
+          });
         }
       }
 

@@ -1,6 +1,8 @@
-import { describe, expect } from 'vitest';
+import { createHash } from 'node:crypto';
+import { describe, expect, vi } from 'vitest';
 
 import { fromIoredisSubscriber } from '../../../src/clients/ioredis.js';
+import { GIVE_LEASE_SCRIPT, GIVE_SCRIPT } from '../../../src/internal/rate-limit/scripts.js';
 import { it } from '../../fixtures.js';
 import { uniquePrefix, waitForRedisValue, waitUntil } from '../../helpers.js';
 
@@ -492,5 +494,96 @@ describe.concurrent('redisRateLimit, real Redis, concurrency wake via subscriber
 
     await waiter;
     expect(Date.now() - releasedAt).toBeLessThan(fallbackPollIntervalMs);
+  });
+});
+
+describe.concurrent('redisRateLimit observation order, real Redis', () => {
+  const options = () => ({
+    keyPrefix: uniquePrefix('rl-order'),
+    fairQueue: false,
+    maxConcurrent: 2,
+  });
+
+  it('counts a grant sent by SHA1 behind a first read that Redis ran before it', async ({
+    makeLimiter,
+  }) => {
+    const limiter = makeLimiter(options());
+    await limiter.acquire(1);
+
+    await Promise.all([limiter.acquire(1), limiter.readState()]);
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(2);
+  });
+
+  it('counts a grant resent after NOSCRIPT behind a read that Redis ran before it', async ({
+    redis,
+    makeLimiter,
+  }) => {
+    const limiter = makeLimiter(options());
+    await limiter.acquire(1);
+    await limiter.readState();
+    // As after a restart or failover: the take misses, and its source goes out behind a read
+    // issued while the miss was on its way back.
+    let reading: Promise<unknown> | undefined;
+    vi.spyOn(redis, 'evalsha').mockImplementationOnce((() => {
+      reading = limiter.readState();
+      return Promise.reject(new Error('NOSCRIPT No matching script. Please use EVAL.'));
+    }) as never);
+
+    await limiter.acquire(1);
+    await reading;
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(2);
+  });
+
+  /**
+   * Makes `script` miss Redis's cache once, as after a restart or failover, with a read issued
+   * while the miss is on its way back, so Redis runs the read before the resent source.
+   */
+  function missOnceBehindRead(redis: Redis, script: string, limiter: RedisRateLimiterAdapter) {
+    const dropped = createHash('sha1').update(script).digest('hex');
+    const evalsha = redis.evalsha.bind(redis) as (...args: unknown[]) => Promise<unknown>;
+    let reading: Promise<unknown> | undefined;
+    vi.spyOn(redis, 'evalsha').mockImplementation(((sha: string, ...args: unknown[]) => {
+      if (sha !== dropped || reading) return evalsha(sha, ...args);
+      reading = limiter.readState();
+      return Promise.reject(new Error('NOSCRIPT No matching script. Please use EVAL.'));
+    }) as never);
+    return { read: () => vi.waitFor(() => expect(reading).toBeDefined()).then(() => reading) };
+  }
+
+  it('keeps a release over a read Redis runs before the resent release', async ({
+    redis,
+    makeLimiter,
+  }) => {
+    const limiter = makeLimiter(options());
+    (await limiter.acquire(1)).release(); // the release is sent by SHA1 from here on
+    const held = await limiter.acquire(1);
+    const miss = missOnceBehindRead(redis, GIVE_LEASE_SCRIPT, limiter);
+
+    held.release();
+    await miss.read();
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(0);
+  });
+
+  it('keeps a token refund over a read Redis runs before the resent refund', async ({
+    redis,
+    makeLimiter,
+  }) => {
+    const limiter = makeLimiter({
+      keyPrefix: uniquePrefix('rl-order'),
+      fairQueue: false,
+      tokensPerMinute: 1000,
+    });
+    (await limiter.acquire(500)).release(0);
+    const held = await limiter.acquire(500);
+    const miss = missOnceBehindRead(redis, GIVE_SCRIPT, limiter);
+
+    held.release(100);
+    await miss.read();
+
+    // 400 back on the 500 left, plus what refilled since.
+    expect(limiter.getState?.().tokensRemaining).toBeGreaterThanOrEqual(900);
   });
 });

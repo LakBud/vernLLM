@@ -6,6 +6,12 @@ local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 `;
 
 /**
+ * When Redis ran the script, in microseconds. Every script that reports or returns capacity replies
+ * with it, since commands need not run in the order they were issued.
+ */
+const RAN_AT = 'tonumber(t[1]) * 1000000 + tonumber(t[2])';
+
+/**
  * A per minute bucket's ceiling: KEYS[2] with AIMD, else `initCap`. A stored ceiling is held inside
  * this process's `minCapacity` and `maxCapacity`, the last two ARGV, since the key never expires and
  * another config may have written it.
@@ -38,7 +44,7 @@ local takeId = ARGV[3]
 ${READ_CAP}
 
 if redis.call('HEXISTS', key, 't:' .. takeId) == 1 then
-  return { 1, redis.call('HGET', key, 'avail'), tostring(cap), '-1' }
+  return { 1, redis.call('HGET', key, 'avail'), tostring(cap), '-1', ${RAN_AT} }
 end
 
 local ratePerMs = cap / 60000
@@ -83,14 +89,14 @@ redis.call('HSET', key,
   'avail', avail, 'last', last, 'seq', seq, 'repaid', repaid, 'oldest', oldest)
 redis.call('PEXPIRE', key, 120000)
 
-return { ok, tostring(avail), tostring(cap), tostring(waitMs) }
+return { ok, tostring(avail), tostring(cap), tostring(waitMs), ${RAN_AT} }
 `;
 
 /**
  * Gives `amount` back, capped at the ceiling. KEYS as TAKE_SCRIPT. ARGV: initialCapacity, amount,
- * then any bounds.
+ * then any bounds. Returns when it ran.
  */
-export const GIVE_SCRIPT = `
+export const GIVE_SCRIPT = `${SERVER_NOW}
 local key = KEYS[1]
 local initCap = tonumber(ARGV[1])
 local amount = tonumber(ARGV[2])
@@ -100,32 +106,33 @@ local avail = math.min(cap, (tonumber(redis.call('HGET', key, 'avail')) or cap) 
 redis.call('HSET', key, 'avail', avail)
 redis.call('PEXPIRE', key, 120000)
 
-return tostring(avail)
+return ${RAN_AT}
 `;
 
 /**
- * Undoes one take, whether or not its reply ever arrived. Returns 1, or 0 when this bucket has no
- * record of it: never applied, already undone, or the bucket has expired or refilled since. KEYS as
+ * Undoes one take, whether or not its reply ever arrived. Changes nothing when this bucket has no
+ * record of it: never applied, already undone, or the bucket has expired or refilled since. Returns
+ * when it ran. KEYS as
  * TAKE_SCRIPT. ARGV: initialCapacity, takeId, then any bounds.
  */
-export const UNDO_TAKE_SCRIPT = `
+export const UNDO_TAKE_SCRIPT = `${SERVER_NOW}
 local key = KEYS[1]
 local initCap = tonumber(ARGV[1])
 local field = 't:' .. ARGV[2]
 
 local record = redis.call('HGET', key, field)
-if not record then return 0 end
+if not record then return ${RAN_AT} end
 redis.call('HDEL', key, field)
 
 local seq, amount = string.match(record, '^(%d+):%d+:(.+)$')
-if tonumber(seq) <= tonumber(redis.call('HGET', key, 'repaid')) then return 0 end
+if tonumber(seq) <= tonumber(redis.call('HGET', key, 'repaid')) then return ${RAN_AT} end
 ${READ_CAP}
 
 local avail = tonumber(redis.call('HGET', key, 'avail'))
 redis.call('HSET', key, 'avail', math.min(cap, avail + tonumber(amount)))
 redis.call('PEXPIRE', key, 120000)
 
-return 1
+return ${RAN_AT}
 `;
 
 /**
@@ -143,17 +150,17 @@ redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
 local used = redis.call('ZCARD', key)
 
 if redis.call('ZSCORE', key, leaseId) then
-  return { 1, tostring(cap - used), tostring(cap), '-1' }
+  return { 1, tostring(cap - used), tostring(cap), '-1', ${RAN_AT} }
 end
 
 if used >= cap then
-  return { 0, tostring(cap - used), tostring(cap), '-1' }
+  return { 0, tostring(cap - used), tostring(cap), '-1', ${RAN_AT} }
 end
 
 redis.call('ZADD', key, now + leaseMs, leaseId)
 redis.call('PEXPIRE', key, leaseMs)
 
-return { 1, tostring(cap - used - 1), tostring(cap), '-1' }
+return { 1, tostring(cap - used - 1), tostring(cap), '-1', ${RAN_AT} }
 `;
 
 /** Renews a live lease. Returns 1, or 0 if it was gone. ARGV: leaseId, leaseMs. */
@@ -169,8 +176,8 @@ redis.call('PEXPIRE', key, leaseMs)
 return 1
 `;
 
-/** Ends a lease and wakes waiters. ARGV: leaseId, channel. */
-export const GIVE_LEASE_SCRIPT = `
+/** Ends a lease and wakes waiters. ARGV: leaseId, channel. Returns when it ran. */
+export const GIVE_LEASE_SCRIPT = `${SERVER_NOW}
 local key = KEYS[1]
 local leaseId = ARGV[1]
 local channel = ARGV[2]
@@ -178,7 +185,7 @@ local channel = ARGV[2]
 redis.call('ZREM', key, leaseId)
 redis.call('PUBLISH', channel, key)
 
-return redis.call('ZCARD', key)
+return ${RAN_AT}
 `;
 
 /**
@@ -309,7 +316,7 @@ redis.call('PEXPIRE', key, 120000)
 return tostring(cap)
 `;
 
-/** Reads one bucket without writing. ARGV: mode, initialCapacity, any bounds. Returns { avail, cap }. */
+/** Reads one bucket without writing. ARGV: mode, initialCapacity, any bounds. Returns { avail, cap, ranAt }. */
 export const STATE_SCRIPT = `${SERVER_NOW}
 local key = KEYS[1]
 local mode = ARGV[1]
@@ -317,7 +324,7 @@ local initCap = tonumber(ARGV[2])
 
 if mode == 'lease' then
   local live = redis.call('ZCOUNT', key, '(' .. now, '+inf')
-  return { tostring(math.max(0, initCap - live)), tostring(initCap) }
+  return { tostring(math.max(0, initCap - live)), tostring(initCap), ${RAN_AT} }
 end
 
 ${READ_CAP}
@@ -325,7 +332,7 @@ local last = tonumber(redis.call('HGET', key, 'last')) or now
 local avail = tonumber(redis.call('HGET', key, 'avail')) or cap
 avail = math.min(cap, avail + math.max(0, now - last) * (cap / 60000))
 
-return { tostring(avail), tostring(cap) }
+return { tostring(avail), tostring(cap), ${RAN_AT} }
 `;
 
 export interface TakeResult {
@@ -334,16 +341,23 @@ export interface TakeResult {
   cap: number;
   /** Ms until the amount is available, or -1 for a concurrency bucket. */
   waitMs: number;
+  ranAt: number;
 }
 
 /** Parses a TAKE_SCRIPT or TAKE_LEASE_SCRIPT reply. */
 export function parseTakeResult(raw: unknown): TakeResult {
-  const [ok, avail, cap, waitMs] = raw as [number, string, string, string];
-  return { ok: ok === 1, avail: Number(avail), cap: Number(cap), waitMs: Number(waitMs) };
+  const [ok, avail, cap, waitMs, ranAt] = raw as [number, string, string, string, number];
+  return {
+    ok: ok === 1,
+    avail: Number(avail),
+    cap: Number(cap),
+    waitMs: Number(waitMs),
+    ranAt: Number(ranAt),
+  };
 }
 
-/** Parses STATE_SCRIPT's `{ avail, cap }` reply. */
-export function parseStateResult(raw: unknown): { avail: number; cap: number } {
-  const [avail, cap] = raw as [string, string];
-  return { avail: Number(avail), cap: Number(cap) };
+/** Parses STATE_SCRIPT's `{ avail, cap, ranAt }` reply. */
+export function parseStateResult(raw: unknown): { avail: number; cap: number; ranAt: number } {
+  const [avail, cap, ranAt] = raw as [string, string, number];
+  return { avail: Number(avail), cap: Number(cap), ranAt: Number(ranAt) };
 }

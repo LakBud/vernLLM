@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { GIVE_LEASE_SCRIPT, STATE_SCRIPT } from '../../../src/internal/rate-limit/scripts.js';
 import { redisRateLimit } from '../../../src/rateLimit.js';
 import { fakeRedisClient } from '../../helpers.js';
 
-const take = (avail: number, cap: number) => [1, String(avail), String(cap), '-1'];
+const take = (avail: number, cap: number, ranAt = 0) => [
+  1,
+  String(avail),
+  String(cap),
+  '-1',
+  ranAt,
+];
 
 describe('redisRateLimit getState (synchronous)', () => {
   afterEach(() => vi.restoreAllMocks());
@@ -86,7 +93,7 @@ describe('redisRateLimit getState (synchronous)', () => {
     const limiter = redisRateLimit(redis, { fairQueue: false, tokensPerMinute: 1000 });
     const held = await limiter.acquire(500);
 
-    redis.eval.mockResolvedValue('0');
+    redis.eval.mockResolvedValue(10);
     held.release(100); // used 100 of the 500 reserved, 400 back
 
     expect(limiter.getState?.().tokensRemaining).toBe(900);
@@ -140,11 +147,11 @@ describe('redisRateLimit getState (synchronous)', () => {
     const limiter = redisRateLimit(redis, oneSlot);
     const held = await limiter.acquire(1);
     const read = later();
-    redis.eval.mockReturnValueOnce(read.reply).mockResolvedValue(0);
+    redis.eval.mockReturnValueOnce(read.reply).mockResolvedValue(10);
 
     const reading = limiter.readState();
     held.release();
-    read.send(['1', '2']); // read while the call still held its slot
+    read.send(['1', '2', 5]); // read while the call still held its slot
     await reading;
 
     expect(limiter.getState?.().concurrentInFlight).toBe(0);
@@ -156,28 +163,39 @@ describe('redisRateLimit getState (synchronous)', () => {
     const limiter = redisRateLimit(redis, oneSlot);
     const first = await limiter.acquire(1);
     const second = later();
-    redis.eval.mockReturnValueOnce(second.reply).mockResolvedValue(0);
+    redis.eval.mockReturnValueOnce(second.reply).mockResolvedValue(10);
 
     const pending = limiter.acquire(1);
     first.release();
-    second.send(take(0, 2)); // taken while the first call still held its slot
+    second.send(take(0, 2, 5)); // taken while the first call still held its slot
     await pending;
 
     expect(limiter.getState?.().concurrentInFlight).toBe(1);
   });
 
-  it('a reply that arrives after a newer one is dropped', async () => {
+  it('a reply Redis ran before the one already applied is dropped', async () => {
     const redis = fakeRedisClient();
     const older = later();
-    redis.eval.mockReturnValueOnce(older.reply).mockResolvedValueOnce(['2', '2']);
+    redis.eval.mockReturnValueOnce(older.reply).mockResolvedValueOnce(['2', '2', 2]);
     const limiter = redisRateLimit(redis, oneSlot);
 
     const first = limiter.readState();
     await limiter.readState();
-    older.send(['0', '2']);
+    older.send(['0', '2', 1]);
     await first;
 
     expect(limiter.getState?.().concurrentInFlight).toBe(0);
+  });
+
+  it('a later call is applied even after the server clock is set back', async () => {
+    const redis = fakeRedisClient();
+    redis.eval.mockResolvedValueOnce(['2', '2', 2000]).mockResolvedValueOnce(['0', '2', 1000]);
+    const limiter = redisRateLimit(redis, oneSlot);
+
+    await limiter.readState();
+    await limiter.readState(); // issued after the first reply, so it ran later
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(2);
   });
 
   it.each([
@@ -282,7 +300,7 @@ describe('redisRateLimit getState (synchronous)', () => {
       .mockReturnValueOnce(grant.reply)
       .mockResolvedValueOnce(0) // the rollback, ahead of the take it undoes
       .mockResolvedValueOnce(['2', '2'])
-      .mockResolvedValueOnce(['1', '2']) // readState counts the take, applied since
+      .mockResolvedValueOnce(['1', '2', 2]) // readState counts the take, applied since
       .mockResolvedValueOnce(0) // the second rollback
       .mockResolvedValue(['2', '2']);
     const limiter = redisRateLimit(redis, oneSlot);
@@ -292,7 +310,7 @@ describe('redisRateLimit getState (synchronous)', () => {
     controller.abort();
     await pending;
     await limiter.readState();
-    grant.send(take(1, 2)); // older than that read, so dropped
+    grant.send(take(1, 2, 1)); // ran before that read, so dropped
     await new Promise((resolve) => setImmediate(resolve));
 
     expect(limiter.getState?.().concurrentInFlight).toBe(0);
@@ -327,5 +345,68 @@ describe('redisRateLimit getState (synchronous)', () => {
     expect(limiter.getState?.().concurrentInFlight).toBe(0);
     limiter.dispose();
     vi.useRealTimers();
+  });
+
+  it('keeps a rollback over a read issued after it that Redis ran first', async () => {
+    const redis = fakeRedisClient();
+    const rollback = later();
+    redis.eval
+      .mockResolvedValueOnce(take(1, 2, 1)) // this attempt's slot
+      .mockReturnValueOnce(new Promise(() => {})) // the request take never answers
+      .mockImplementation(async (script: string, _keys: number, ...args: unknown[]) => {
+        if (script === GIVE_LEASE_SCRIPT) return rollback.reply;
+        // The slot's bucket, still counting it.
+        return script === STATE_SCRIPT && args.includes('lease') ? ['1', '2', 2] : ['1', '1', 2];
+      });
+    const limiter = redisRateLimit(redis, { ...oneSlot, requestsPerMinute: 1 });
+    const controller = new AbortController();
+
+    const pending = limiter.acquire(1, controller.signal).catch((error: unknown) => error);
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await pending;
+    await limiter.readState();
+    expect(limiter.getState?.().concurrentInFlight).toBe(0);
+
+    rollback.send(3);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(0);
+    limiter.dispose();
+  });
+
+  it('does not count a release twice when its reply is handled after a later read', async () => {
+    const redis = fakeRedisClient();
+    const release = later();
+    redis.eval
+      .mockResolvedValueOnce(take(0, 2, 1)) // this slot and another process's
+      .mockReturnValueOnce(release.reply)
+      .mockResolvedValueOnce(['1', '2', 3]); // already without this slot
+    const limiter = redisRateLimit(redis, oneSlot);
+    const held = await limiter.acquire(1);
+
+    held.release();
+    await limiter.readState();
+    release.send(2);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(1);
+  });
+
+  it('a release that fails is not counted over replies to later calls', async () => {
+    const redis = fakeRedisClient();
+    redis.eval
+      .mockResolvedValueOnce(take(1, 2, 1))
+      .mockRejectedValueOnce(new Error('down'))
+      .mockResolvedValueOnce(['1', '2', 2]); // Redis still holds the slot
+    const limiter = redisRateLimit(redis, oneSlot);
+    const held = await limiter.acquire(1);
+
+    held.release();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(limiter.getState?.().concurrentInFlight).toBe(0);
+    await limiter.readState();
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(1);
   });
 });
