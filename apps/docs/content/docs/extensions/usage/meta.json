@@ -1,5 +1,13 @@
 {
   "title": "Usage",
   "icon": "UsageLogo",
-  "pages": ["index", "features", "API-reference", "troubleshooting", "contributing", "changelog"]
+  "pages": [
+    "index",
+    "features",
+    "API-reference",
+    "troubleshooting",
+    "migration-notes",
+    "contributing",
+    "changelog"
+  ]
 }

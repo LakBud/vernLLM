@@ -97,3 +97,112 @@ describe('windowFor', () => {
     });
   });
 });
+
+describe('windowFor around clock changes', () => {
+  /** Every 1,801 seconds across `from` to `to`, a step that lands on no boundary by habit. */
+  function walk(per: 'hour' | 'day' | 'month', zone: string, from: string, to: string) {
+    const left = new Set<string>();
+    let current = windowFor(per, at(from), zone);
+    // Never past the end of the window, so one shorter than the step is still seen.
+    for (let now = at(from); now < at(to); now = Math.min(now + 1_801_000, current.resetsAtMs)) {
+      const window = windowFor(per, now, zone);
+      expect(window.resetsAtMs).toBeGreaterThan(now);
+      if (window.id === current.id) {
+        expect(window.resetsAtMs).toBe(current.resetsAtMs);
+        continue;
+      }
+      // The last window ended exactly where this one starts, and never comes back.
+      const end = current.resetsAtMs;
+      expect(windowFor(per, end - 1000, zone).id).toBe(current.id);
+      expect(windowFor(per, end, zone).id).toBe(window.id);
+      left.add(current.id);
+      expect(left.has(window.id)).toBe(false);
+      current = window;
+    }
+  }
+
+  it.each([
+    ['America/Havana', '2026-03-05T00:00:00Z', '2026-03-11T00:00:00Z'],
+    ['America/Havana', '2026-10-29T00:00:00Z', '2026-11-04T00:00:00Z'],
+    ['America/Santiago', '2026-04-02T00:00:00Z', '2026-04-08T00:00:00Z'],
+    ['America/Santiago', '2026-09-03T00:00:00Z', '2026-09-09T00:00:00Z'],
+    ['Asia/Beirut', '2026-03-26T00:00:00Z', '2026-04-01T00:00:00Z'],
+    ['America/New_York', '2026-10-29T00:00:00Z', '2026-11-04T00:00:00Z'],
+    ['Australia/Lord_Howe', '2026-04-02T00:00:00Z', '2026-04-08T00:00:00Z'],
+    ['Australia/Lord_Howe', '2026-10-01T00:00:00Z', '2026-10-07T00:00:00Z'],
+    ['America/Goose_Bay', '2010-11-04T00:00:00Z', '2010-11-10T00:00:00Z'],
+    ['Pacific/Apia', '2011-12-27T00:00:00Z', '2012-01-03T00:00:00Z'],
+  ])('splits time in %s from %s into windows without gaps or overlaps', (zone, from, to) => {
+    for (const per of ['hour', 'day', 'month'] as const) walk(per, zone, from, to);
+  });
+
+  it('starts a day with no midnight where the clock jumps to', () => {
+    // Havana goes from 23:59 to 01:00.
+    expect(windowFor('day', at('2026-03-07T20:00:00Z'), 'America/Havana')).toEqual({
+      id: 'day:2026-03-07',
+      resetsAtMs: at('2026-03-08T05:00:00Z'),
+    });
+  });
+
+  it('starts a day with two midnights at the first', () => {
+    // Havana goes from 00:59 back to 00:00.
+    expect(windowFor('day', at('2026-10-31T20:00:00Z'), 'America/Havana').resetsAtMs).toBe(
+      at('2026-11-01T04:00:00Z'),
+    );
+  });
+
+  it('skips a day the zone never had', () => {
+    // Samoa went from 29 to 31 December 2011.
+    const last = windowFor('day', at('2011-12-30T09:00:00Z'), 'Pacific/Apia');
+    expect(last).toEqual({ id: 'day:2011-12-29', resetsAtMs: at('2011-12-30T10:00:00Z') });
+    expect(windowFor('day', last.resetsAtMs, 'Pacific/Apia').id).toBe('day:2011-12-31');
+  });
+
+  it('ends an hour at a half hour clock change', () => {
+    // Lord Howe goes back 30 minutes at 02:00, so the 01:00 hour at +11 ends there.
+    expect(windowFor('hour', at('2026-04-04T14:10:00Z'), 'Australia/Lord_Howe')).toEqual({
+      id: 'hour:2026-04-05T01@660',
+      resetsAtMs: at('2026-04-04T15:00:00Z'),
+    });
+    // Goose Bay changed at 00:01, so one window there lasted a minute.
+    expect(windowFor('hour', at('2010-11-07T03:00:00Z'), 'America/Goose_Bay').resetsAtMs).toBe(
+      at('2010-11-07T03:01:00Z'),
+    );
+  });
+
+  it.each([
+    'Etc/UTC',
+    'utc',
+    'UCT',
+    'Etc/UCT',
+    'GMT',
+    'Etc/GMT',
+    'Etc/GMT0',
+    'Etc/GMT+0',
+    'Etc/GMT-0',
+    'GMT0',
+    'Universal',
+    'Etc/Universal',
+    'Zulu',
+    'Etc/Zulu',
+    'Greenwich',
+    'Etc/Greenwich',
+    '+00:00',
+  ])('gives %s the same windows as UTC', (zone) => {
+    const now = at('2026-10-20T13:45:10Z');
+    for (const per of ['hour', 'day', 'month'] as const) {
+      expect(windowFor(per, now, zone)).toEqual(windowFor(per, now));
+    }
+  });
+
+  it.each([
+    ['Europe/Kiev', 'Europe/Kyiv'],
+    ['Asia/Calcutta', 'Asia/Kolkata'],
+    ['asia/kolkata', 'Asia/Kolkata'],
+  ])('gives %s the same windows as %s', (old, current) => {
+    const now = at('2026-10-25T00:30:00Z');
+    for (const per of ['hour', 'day', 'month'] as const) {
+      expect(windowFor(per, now, old)).toEqual(windowFor(per, now, current));
+    }
+  });
+});

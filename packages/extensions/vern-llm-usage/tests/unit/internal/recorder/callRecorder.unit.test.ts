@@ -172,3 +172,22 @@ describe('CallRecorder', () => {
     void sourceOf;
   });
 });
+
+describe('CallRecorder.track', () => {
+  it.each([
+    ['a request that answered', () => Promise.resolve(), false],
+    ['a request that was aborted', () => Promise.reject({ type: 'aborted' }), true],
+    [
+      'a provider that answered with a timeout',
+      () => Promise.reject({ type: 'timeout', status: 408 }),
+      false,
+    ],
+    ['a failure with nothing on it', () => Promise.reject(null), false],
+  ])('knows whether %s left its cost unknown', async (_label, send, unknown) => {
+    const recorder = new CallRecorder();
+
+    await recorder.track(send, false).catch(() => {});
+
+    expect(recorder.costUnknown).toBe(unknown);
+  });
+});

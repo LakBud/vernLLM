@@ -659,8 +659,8 @@ you were given.
 </Callout>
 
 <Callout type="warn">
-  Some models reject a forced choice. On Claude Fable 5.1 and later, Opus 5.5 and later, and every
-  Claude major 6 and later, `'required'` and `{ name }` throw `LLMError('invalid_params')`, code
+  Some models reject a forced choice. On Claude Fable and Mythos 5.1 and later, Opus and Sonnet 5.5
+  and later, and every Claude major 6 and later, `'required'` and `{ name }` throw `LLMError('invalid_params')`, code
   `unsupported_capability`, before dispatch, so fallback can still try another target. Adjust the
   list with `forcedToolChoiceUnsupportedModels` on [`fromAnthropic`](/docs/adapters/anthropic) or
   [`fromBedrock`](/docs/integrations/bedrock).

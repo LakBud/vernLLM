@@ -204,7 +204,13 @@ unique across the primary and every fallback, or the constructor throws.
 `name`, `maxRetries`, `timeoutMs`,
 `chunkIdleTimeoutMs`, `readerStallTimeoutMs`, `baseDelayMs`, `maxRetryAfterMs`, `defaultMaxTokens`, `defaultTemperature`,
 `nonRetryableStatus`, and `detectSoftFailure` inherit the parent instance's resolved value when
-omitted.
+omitted. `defaultReasoningEffort` and `defaultBudgetTokens` are inherited too, unless the target sets
+either one, see [Reasoning budget](/docs/API-reference/call-params#reasoning-budget).
+
+The constructor throws `LLMError('invalid_params')` for a `client` with neither `create` nor
+`createStream`, a `NaN` or non numeric string in `timeoutMs`, `chunkIdleTimeoutMs`,
+`readerStallTimeoutMs`, `baseDelayMs`, `defaultMaxTokens`, `defaultTemperature` or
+`defaultBudgetTokens`, and a negative `defaultMaxTokens`. This covers every fallback too.
 
 `circuitBreaker`, `rateLimit`, and `retryBudget` are never inherited. Each target has its own
 independent breaker, rate limiter, and retry budget when configured.

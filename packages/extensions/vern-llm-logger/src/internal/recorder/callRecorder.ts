@@ -133,8 +133,11 @@ export class CallRecorder {
     this.usages.set(chain, { usage, failed });
   }
 
-  noteBreaker(change: BreakerChange): void {
-    if (!this.ended) this.breaker.push(change);
+  /** `false` once the record is built, so the change needs an entry of its own. */
+  noteBreaker(change: BreakerChange): boolean {
+    if (this.ended) return false;
+    this.breaker.push(change);
+    return true;
   }
 
   noteMiddleware(note: MiddlewareNote): void {

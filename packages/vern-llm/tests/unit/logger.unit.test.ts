@@ -297,7 +297,14 @@ describe("VernLLM: logger: 'silent' shorthand", () => {
   it('does not require stubbing all three Logger methods, unlike a plain custom logger', () => {
     // The whole point of the shorthand: this must type-check and construct
     // without the caller providing { debug() {}, warn() {}, error() {} }.
-    expect(() => new VernLLM({ client: {} as never, model: 'm', logger: 'silent' })).not.toThrow();
+    expect(
+      () =>
+        new VernLLM({
+          client: { chat: { completions: { create: vi.fn() } } },
+          model: 'm',
+          logger: 'silent',
+        }),
+    ).not.toThrow();
   });
 });
 

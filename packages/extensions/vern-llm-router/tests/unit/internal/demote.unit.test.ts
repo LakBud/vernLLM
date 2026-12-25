@@ -149,3 +149,14 @@ describe('demote', () => {
     expect(result.order).toEqual(['a', 'b']);
   });
 });
+
+describe('demote and a weight of 0', () => {
+  const warming = new Map([['a', { limited: false, warmingFactor: 0.1, inFlight: 0 }]]);
+  const run = (order: string[]) =>
+    demote({ order, signals: warming, health: true, rng: () => 0, unweighted: new Set(['b']) });
+
+  it('never hands a warming turn to it', () => {
+    expect(run(['a', 'b']).order).toEqual(['a', 'b']);
+    expect(run(['a', 'b', 'c']).order).toEqual(['c', 'a', 'b']);
+  });
+});

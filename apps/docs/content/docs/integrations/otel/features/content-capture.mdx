@@ -49,8 +49,10 @@ span, not the call span.
 3. System messages become system instructions. User, assistant, and tool messages become input
    messages made of `text`, `tool_call`, and `tool_call_response` parts.
 4. Images are recorded as a `[image]` text part. Image bytes are never recorded.
-5. The conventions require a finish reason on every output message and VernLLM does not expose the
-   provider's, so it is inferred: `tool_call` for a tool call result, `stop` otherwise.
+5. Each output message carries the call's finish reason, read after a stream ends. `tool_calls` is
+   written as `tool_call` for a tool call result, and as `stop` for a plain structured answer.
+   `guardrail` is written as `content_filter`. When the provider reports none, it is `tool_call`
+   for a tool call result and `stop` otherwise.
 6. A cache hit has no attempt, so nothing is captured whatever you configure.
 
 ## Length limits
@@ -84,6 +86,26 @@ piece, so the original text is never recorded.
 
 To capture what other middleware has already redacted, order this entry after it, see
 [Ordering](#ordering).
+
+### With `vern-llm-guard`
+
+The guard puts its redacted values back into the answer before this entry reads it, in any
+middleware order. Captured input shows the guard's tokens, but captured output shows the real
+values. Pass the guard's `redactText` to mask them:
+
+```ts title="otel-capture-guard.ts"
+import { guardMiddleware, patterns } from 'vern-llm-guard';
+
+const guard = guardMiddleware({
+  version: '1',
+  checks: [{ id: 'pii', detect: patterns(['email']), action: 'redact' }],
+});
+
+otelMiddleware({ captureContent: { redact: (text) => guard.redactText(text) } });
+```
+
+`redactText` runs only synchronous checks, so what an async detector finds stays in the output. Set
+`output: false` when that is not enough.
 
 ## Per call gating
 

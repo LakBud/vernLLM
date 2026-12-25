@@ -37,7 +37,11 @@ function target(kind: Kind, { down = false, stream = false } = {}) {
   return { client, calls: mock.calls };
 }
 
-function pair(first: Kind, second: Kind, options: { firstDown: boolean; stream?: boolean }) {
+function pair(
+  first: Kind,
+  second: Kind,
+  options: { firstDown: boolean; stream?: boolean; cache?: InMemoryCacheAdapter },
+) {
   const primary = target(first, { down: options.firstDown, stream: options.stream });
   const fallback = target(second, { stream: options.stream });
   const llm = new VernLLM({
@@ -46,6 +50,7 @@ function pair(first: Kind, second: Kind, options: { firstDown: boolean; stream?:
     model: 'a',
     maxRetries: 0,
     fallback: { name: 'fallback', client: fallback.client, model: 'b' },
+    cache: options.cache,
   });
 
   return { llm, primary, fallback };
@@ -323,5 +328,124 @@ describe('tools', () => {
     await expect(llm.call({ userContent: 'Who?', tools, schema })).rejects.toMatchObject({
       type: 'invalid_params',
     });
+  });
+});
+
+describe('a Zod schema with an `id`', () => {
+  const identified = z.object({ name: z.string() }).meta({ id: 'IdentifiedPerson' });
+
+  it('reaches a target with no JSON mode as an object schema', async () => {
+    const { llm, primary, fallback } = pair('json', 'noJson', { firstDown: true });
+
+    await expect(llm.call({ userContent: 'Who?', schema: identified })).resolves.toEqual(PARSED);
+
+    expect(primary.calls[0]!.response_format).toEqual({ type: 'json_object' });
+    expect(fallback.calls[0]!.response_format).toMatchObject({
+      type: 'json_schema',
+      json_schema: { schema: { type: 'object', required: ['name'] } },
+    });
+    expect(JSON.stringify(fallback.calls[0]!.response_format)).not.toContain('$ref');
+  });
+});
+
+describe('a schema with no `safeParse`', () => {
+  // ArkType schemas are functions, TypeBox ones plain objects.
+  const raw: Array<[string, unknown]> = [
+    ['function', Object.assign(() => undefined, { '~standard': {} })],
+    ['object', { type: 'object' }],
+    ['`true`', true],
+  ];
+  const tool = (argumentsSchema: unknown) => ({
+    name: 'find',
+    description: 'd',
+    parameters: { type: 'object' },
+    argumentsSchema,
+  });
+
+  const run = async (params: object, cached: boolean) => {
+    const cache = new InMemoryCacheAdapter();
+    const get = vi.spyOn(cache, 'get');
+    const { llm, primary, fallback } = pair('json', 'json', {
+      firstDown: true,
+      stream: (params as CallParams).stream,
+      cache,
+    });
+    const reserveUsage = vi.fn();
+    const refundUsage = vi.fn();
+    const call = { userContent: 'Who?', ...params } as CallParams;
+    const made = cached
+      ? llm.cachedCall({ cacheKey: 'k', ttl: 60, call, reserveUsage, refundUsage })
+      : llm.call({ ...call, reserveUsage, refundUsage });
+
+    await expect(made).rejects.toMatchObject({
+      type: 'invalid_params',
+      message: expect.stringContaining('no `safeParse` method'),
+    });
+    expect(primary.calls).toHaveLength(0);
+    expect(fallback.calls).toHaveLength(0);
+    expect(reserveUsage).not.toHaveBeenCalled();
+    expect(refundUsage).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+  };
+
+  describe.each([
+    ['call', false, false],
+    ['streaming call', false, true],
+    ['cachedCall', true, false],
+    ['streaming cachedCall', true, true],
+  ])('%s', (_label, cached, stream) => {
+    it.each(raw)('refuses a %s as `schema` before anything happens', async (_kind, value) => {
+      await run({ schema: value, stream }, cached);
+    });
+
+    it.each(raw)('refuses a %s as `argumentsSchema`', async (_kind, value) => {
+      await run({ tools: [tool(value)], stream }, cached);
+    });
+  });
+
+  it('leaves the breaker closed', async () => {
+    const { client, calls } = target('json');
+    const llm = new VernLLM({ client, model: 'a', circuitBreaker: { threshold: 1 } });
+
+    await expect(
+      llm.call({ userContent: 'Who?', schema: { type: 'object' } as never }),
+    ).rejects.toThrow('`schema` has no `safeParse`');
+    expect(llm.getCircuitState()).toBe('closed');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('accepts a function with only `safeParse`', async () => {
+    const { client } = target('json');
+    const llm = new VernLLM({ client, model: 'a' });
+    const validator = Object.assign(() => undefined, {
+      safeParse: (data: unknown) => ({ success: true as const, data }),
+    });
+
+    await expect(llm.call({ userContent: 'Who?', schema: validator })).resolves.toEqual(PARSED);
+  });
+});
+
+describe('a schema that throws as it is read', () => {
+  const broken = {
+    get safeParse(): never {
+      throw new Error('boom');
+    },
+  };
+
+  it.each([
+    ['call', false],
+    ['cachedCall', true],
+  ])('rejects %s with an `LLMError`', async (_label, cached) => {
+    const { client, calls } = target('json');
+    const llm = new VernLLM({ client, model: 'a' });
+    const call = { userContent: 'Who?', schema: broken };
+    const made = cached ? llm.cachedCall({ cacheKey: 'k', ttl: 60, call }) : llm.call(call);
+
+    await expect(made).rejects.toMatchObject({
+      name: 'LLMError',
+      type: 'invalid_params',
+      message: expect.stringContaining('boom'),
+    });
+    expect(calls).toHaveLength(0);
   });
 });

@@ -85,6 +85,32 @@ entry is lost. A name that did not change keeps its own. This holds for any answ
 document, with or without `jsonMode`, and for JSON held in its strings. Text of a streamed JSON answer that was already sent can't be renamed that way, so
 only the value from `finalResult` is sure to keep both.
 
+### What a schema sees
+
+A `schema` and a tool's `argumentsSchema` run before the guard restores the answer, streamed or
+not. They see tokens, so a rule on the real format, such as a phone regex or an email domain,
+rejects a correct answer with a `validation` error. Let the schema accept a token too. It then
+also passes a token the model invented or changed, which stays in the answer and in a `cachedCall`
+cache, so check the value after the call:
+
+```ts title="guard-schema.ts"
+const phone = /^\+[\d ]+$/;
+const Contact = z.object({
+  phone: z.string().regex(/^(\+[\d ]+|\[PHONE_[0-9a-f]{4,}\])$/i),
+});
+
+const contact = await llm.call({ userContent, schema: Contact });
+if (!phone.test(contact.phone)) throw new Error('No real phone number in the answer');
+```
+
+- A token is `x<hex>@redacted.invalid` for the label `email`, with 6 or more hex characters, and
+  `[LABEL_hex]` with 4 or more for any other. Match without case, since a model may change it
+- `LABEL` is the finding's label, or else the check's `label` or `id`, in capitals with `_` for
+  anything but `A` to `Z` and `0` to `9`: `patterns(['card'])` gives `CARD`, `keywords` gives `KEYWORD`
+- A transform must keep the token whole. Text added around it is fine, but one that cuts, splits or
+  converts it, such as `Number`, works on the token and the value is not restored
+- With `restore: false` you get the mask, such as `[PHONE]`, so the check must accept that instead
+
 ### Objects from a schema
 
 A `schema` may return class instances, `Map`s and `Set`s. Their own properties and entries are

@@ -7,6 +7,46 @@ icon: TriangleAlert
 This page tracks breaking changes across `VernLLM` releases. Most releases are additive, this
 page only covers the ones that aren't.
 
+## 3.3.0: Settings that could never work now throw
+
+These used to be accepted and now throw `LLMError('invalid_params')`:
+
+| Setting                                                                                                                                                                                      | When it throws                       |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| A `client` with neither `create` nor `createStream`                                                                                                                                          | At construction                      |
+| `NaN` or a non numeric string such as `'30s'` in `timeoutMs`, `chunkIdleTimeoutMs`, `readerStallTimeoutMs`, `baseDelayMs`, `defaultMaxTokens`, `defaultTemperature` or `defaultBudgetTokens` | At construction                      |
+| A negative `defaultMaxTokens`                                                                                                                                                                | At construction                      |
+| A `schema` or `argumentsSchema` without `safeParse`                                                                                                                                          | At the call, before anything is sent |
+
+The client must be complete when it is passed in. One whose `chat` is assigned later now throws.
+
+Check settings read from the environment: `Number(process.env.X)` is `NaN` when `X` is unset. A
+`NaN` timeout used to mean no timeout, so remove it or pass `0`. A tool with such an
+`argumentsSchema` is rejected even if the model never calls it. See
+[Using other validators](/docs/customization/schema#using-other-validators).
+
+## 3.3.0: The closest reasoning setting wins
+
+`reasoningEffort` and `budgetTokens` now count as one setting across the call, the fallback target
+and the instance. Before, they resolved apart, so an inherited setting could beat a closer one.
+Claude with a manual budget and Gemini 2.5 preferred an inherited budget over a closer effort.
+OpenAI, Gemini 3 and Claude with adaptive thinking preferred an inherited effort over a closer
+budget.
+
+```ts
+const llm = new VernLLM({ client, model, defaultBudgetTokens: 30_000 });
+
+// Before: Claude with a manual budget and Gemini 2.5 got 30000 tokens. Now all get effort 'low'.
+await llm.call({ userContent, reasoningEffort: 'low' });
+```
+
+The same holds for `budgetTokens` over an inherited effort, and for a fallback's own defaults over
+the primary's. To send both, set both at the same level.
+
+With a budget default, a call's `reasoningEffort: 'high'` now asks for that effort's own budget, so
+on Claude models with manual thinking it can throw `thinking_budget` when `maxTokens` is not above
+it, as it already did without the default.
+
 ## 3.3.0: Calls return text by default
 
 `jsonMode` used to be on by default, but only on providers with a JSON mode. The same call returned
@@ -38,6 +78,13 @@ What to update:
 
 See [Structured Output](/docs/core/structured-output#what-is-checked-up-front).
 
+## 3.3.0: AIMD starts inside its bounds
+
+With `aimd` set, the in memory limiter now starts at `requestsPerMinute` moved inside
+`[minCapacity, maxCapacity]`. Before, it started at `requestsPerMinute` as given. If yours was below
+`minCapacity`, it now allows more requests from the start, so lower `minCapacity` to keep the old
+rate. See [AIMD](/docs/core/rate-limiting#aimd).
+
 ## 3.3.0: Cut streams fail
 
 A stream that ends before the provider says its answer is complete now fails with
@@ -48,6 +95,21 @@ Stored entries don't say which version wrote them, so a hit on an old one still 
 answer. If you cache streamed calls in a store that outlives a deploy, such as Redis, change their
 `cacheKey` as you upgrade. Clearing the store works too, but only once no older version still writes
 to it. Otherwise old entries go away when their `ttl` ends.
+
+## 3.3.0: Claude structured output failures
+
+- **Exhaustive `switch`.** `LLMErrorCode` gains `'schema_enforcement_failed'`, so a `switch` over
+  it that must cover every code needs the new case.
+- **More models reject a forced `tool_choice`.** On Claude Sonnet 5.5 and later and Mythos 5.1 and
+  later, `toolChoice: 'required'` or `{ name }` now throws `unsupported_capability` locally, where
+  the provider used to answer 400. `jsonSchema` uses native structured output and works.
+- **Cut off forced tools.** Where the schema is sent as a forced tool, a call without streaming that
+  stopped at its limit could resolve with a partial object. A partial one now fails, with
+  `response_truncated` for `max_tokens` and a `parse` error for `model_context_window_exceeded`. A
+  cut off answer where the tool never started fails as `response_truncated` with type `api`, which is
+  retried and falls back, where it used to fail as a missing tool error.
+
+See [Error Handling](/docs/core/error-handling#error-codes).
 
 ## 3.1.0: Provider refusals no longer retry or fall back
 

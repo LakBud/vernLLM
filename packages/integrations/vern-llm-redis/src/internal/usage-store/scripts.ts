@@ -21,10 +21,12 @@ local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 /**
  * Defines `whole(n)`: a whole number of at least 0 that Redis and a JavaScript caller both read
  * exactly. Redis keeps the writes of a script that fails partway, so amounts are checked first.
+ *
+ * Also defines `plain(v)`, kept noted here since a comment inside the string ships in the bundle:
+ * a stored counter in exactly the form `HINCRBY` accepts, as `tonumber` also reads 1.0, 01 and 1e3.
  */
 const WHOLE = `
 local function whole(n) return n ~= nil and n >= 0 and n <= 9007199254740991 and n == math.floor(n) end
--- A stored counter in exactly the form HINCRBY accepts: tonumber also reads 1.0, 01 and 1e3.
 local function plain(v)
   return v == false or ((v == '0' or string.match(v, '^[1-9]%d*$') ~= nil) and whole(tonumber(v)))
 end
@@ -77,6 +79,8 @@ end
  * scope unit ('u'|'t'), limit, resetsAtMs.
  * Returns `{1, used1, used2, ...}`, each scope's spend plus holds after this hold, or
  * `{0, scopeIndex, remaining}` for the first scope without room.
+ *
+ * In the Lua, `held()` reads each scope's spend plus holds as they are now.
  */
 export const RESERVE_SCRIPT = `${SERVER_NOW}
 local rkey = KEYS[2]
@@ -90,7 +94,6 @@ end
 ${SWEEP}
 sweep()
 
--- Each scope's spend plus holds, as they are now.
 local function held()
   local reply = { 1 }
   for i = 1, count do
@@ -144,7 +147,8 @@ return held()
  * KEYS: exp, hold. ARGV: id, record ('1' to add spend), nanoUsd, tokens.
  * Returns 1 when it applied, 2 when this same settle already applied, 3 for a commit that found a
  * scope missing before its window ended, so a budget lost the spend, and 0 when it could not
- * apply: a hold the store no longer has, or a commit for a hold that was released.
+ * apply: a hold the store no longer has, or a commit for a hold that was released. A release of an
+ * id with no hold marks it released, since its reserve may still be on its way.
  *
  * Redis keeps the writes of a script that fails partway, so the checks come before any write:
  * the amounts and every scope it will write, each counter in the exact form `HINCRBY` accepts.
@@ -155,6 +159,16 @@ return held()
  * scope is marked done in `p` right after its writes, and the sweep skips done scopes. Each scope
  * then frees the hold once, and a retry finishes the rest, keeping any loss found in `l`. Only when every scope is done is the hold replaced by the settled mark `d`,
  * which a repeat answers from.
+ *
+ * Notes on the Lua, by branch:
+ * - No hold, on a release: the reserve may still be on its way, and must find the mark `d` and hold
+ *   nothing.
+ * - `acl_check_cmd`: `DEL` is the only command a reserve never needs, and Redis 7 and later can
+ *   check it here, before any write.
+ * - Finding scopes: one whose key is gone before it was due to expire was lost, so its budget misses
+ *   the spend. `l` keeps a loss an earlier run found, since its scope is already marked done.
+ * - Checking scopes: `pcall`, so a key of the wrong type is refused there without needing `TYPE`.
+ * - `if lost`: written after the checks, so a refused settle leaves the hold as it was.
  */
 export const SETTLE_SCRIPT = `${SERVER_NOW}
 local rkey = KEYS[2]
@@ -174,8 +188,13 @@ if held[5] then
   if held[5] == '1' then return 2 end
   return held[5] == 'm' and 3 or 0
 end
-if not held[3] then return 0 end
--- The only command a reserve never needs. Redis 7 and later can check it here, before any write.
+if not held[3] then
+  if not record then
+    redis.call('HSET', rkey, 'd', 0)
+    redis.call('PEXPIRE', rkey, ${LATE_MS})
+  end
+  return 0
+end
 if redis.acl_check_cmd and not redis.acl_check_cmd('DEL', rkey) then
   return redis.error_reply('usage store: settling needs the DEL command')
 end
@@ -183,8 +202,6 @@ local n, done = tonumber(held[3]), tonumber(held[6]) or 0
 local u, tk = tonumber(held[1]), tonumber(held[2])
 local unholding = not held[4]
 
--- A scope whose key is gone before it was due to expire was lost, so its budget misses the spend.
--- The l field keeps a loss an earlier run found, since its scope is already marked done.
 local skeys, lost = {}, held[7] == '1'
 for i = done + 1, n do
   local skey = redis.call('HGET', rkey, 's' .. i)
@@ -199,7 +216,6 @@ end
 for i = done + 1, n do
   local skey = skeys[i]
   if skey then
-    -- pcall, so a key of the wrong type is refused here, without needing TYPE.
     local v = redis.pcall('HMGET', skey, 'su', 'st', 'ru', 'rt')
     if v.err then
       return redis.error_reply('usage store: a scope of this hold is not a usage scope')
@@ -213,7 +229,6 @@ for i = done + 1, n do
   end
 end
 
--- After the checks, so a refused settle leaves the hold as it was.
 if lost then redis.call('HSET', rkey, 'l', 1) end
 
 for i = done + 1, n do

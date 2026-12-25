@@ -188,8 +188,8 @@ loggerMiddleware({
 });
 ```
 
-`onSummary` is never awaited. It may be async: a rejection is logged once, as `[VernLLM] logger:
-onSummary failed`.
+`onSummary` is never awaited. It may be async. A throw or a rejection is logged once, as `[VernLLM]
+logger: onSummary failed`.
 
 Each `summary` entry is one series. The `durationMs` series also carries an `exemplar`: the slowest
 call in the window, with its `requestId`, so a bad percentile points straight at a record you can

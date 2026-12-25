@@ -175,6 +175,14 @@ export function toClaudeAdaptiveEffort(
   return effort === 'minimal' ? 'low' : effort;
 }
 
+/**
+ * Gemini 2.5 Flash and Flash-Lite reject a `thinkingBudget` above 24576. Only
+ * for a budget converted from `reasoningEffort`, never one the caller wrote.
+ */
+export function clampGeminiThinkingBudget(model: string, budget: number): number {
+  return model.includes('gemini-2.5-flash') ? Math.min(budget, 24576) : budget;
+}
+
 /** Gemini 3's `thinkingLevel`, one level per `reasoningEffort` tier. */
 export type GeminiThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
 

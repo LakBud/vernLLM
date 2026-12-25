@@ -225,3 +225,100 @@ describe('buildExecutors, limiter only built when configured', () => {
     expect(rateLimiterCtorSpy).toHaveBeenCalledOnce();
   });
 });
+
+describe('buildExecutors, config that could never work', () => {
+  const build = (overrides: object) => () =>
+    buildExecutors(target(overrides as Partial<FallbackTarget>), [], shared());
+
+  it.each([
+    ['timeoutMs', NaN],
+    ['timeoutMs', '30s'],
+    ['timeoutMs', 5n],
+    ['chunkIdleTimeoutMs', NaN],
+    ['readerStallTimeoutMs', {}],
+    ['baseDelayMs', NaN],
+    ['defaultMaxTokens', NaN],
+    ['defaultMaxTokens', -1],
+    ['defaultMaxTokens', () => 1],
+    ['defaultTemperature', NaN],
+    ['defaultBudgetTokens', 'many'],
+  ])('refuses %s: %s', (key, value) => {
+    expect(build({ [key]: value })).toThrow(
+      expect.objectContaining({
+        type: 'invalid_params',
+        message: expect.stringContaining(`\`${key}\` must be a`),
+      }),
+    );
+  });
+
+  it.each([[0], [Infinity], ['5000'], [''], [null], [undefined], [false]])(
+    'keeps accepting %s',
+    (value) => {
+      for (const key of [
+        'timeoutMs',
+        'chunkIdleTimeoutMs',
+        'readerStallTimeoutMs',
+        'baseDelayMs',
+        'defaultMaxTokens',
+        'defaultTemperature',
+        'defaultBudgetTokens',
+      ]) {
+        expect(build({ [key]: value })).not.toThrow();
+      }
+    },
+  );
+
+  it('keeps accepting negatives that mean off or automatic', () => {
+    expect(
+      build({ timeoutMs: -1, chunkIdleTimeoutMs: -1, baseDelayMs: -1, defaultBudgetTokens: -1 }),
+    ).not.toThrow();
+  });
+
+  const create = vi.fn();
+
+  it.each([
+    ['no client', undefined],
+    ['an empty client', {}],
+    ['a client with no function', { chat: { completions: {} } }],
+    ['a bare string', 'openai'],
+    ['a function', () => undefined],
+  ])('refuses %s', (_label, client) => {
+    expect(build({ client })).toThrow(
+      expect.objectContaining({
+        type: 'invalid_params',
+        message: expect.stringContaining('`client` must have'),
+      }),
+    );
+  });
+
+  class Completions {
+    create = create;
+  }
+
+  it.each([
+    ['only `createStream`', { chat: { completions: { createStream: create } } }],
+    ['a class instance', { chat: { completions: new Completions() } }],
+    [
+      'a proxy',
+      new Proxy(
+        {},
+        { get: (_, key) => (key === 'chat' ? { completions: { create } } : undefined) },
+      ),
+    ],
+  ])('accepts a client with %s', (_label, client) => {
+    expect(build({ client })).not.toThrow();
+  });
+
+  it('names the fallback that is wrong, before any target is built', () => {
+    const setLogger = vi.fn();
+    const primary = target({ client: { ...createMockClient([]).client, setLogger } });
+
+    expect(() =>
+      buildExecutors(primary, [target(), target({ defaultMaxTokens: NaN })], shared()),
+    ).toThrow('`fallback[1].defaultMaxTokens` must be a number, got NaN');
+    expect(() => buildExecutors(primary, [undefined as never], shared())).toThrow(
+      '`fallback[0].client` must have',
+    );
+    expect(setLogger).not.toHaveBeenCalled();
+  });
+});

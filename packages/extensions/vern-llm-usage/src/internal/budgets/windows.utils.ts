@@ -39,6 +39,12 @@ export function isValidTimeZone(timeZone: string): boolean {
   }
 }
 
+/** Every spelling of UTC, so all of them share one set of windows on any Node or ICU version. */
+const UTC_SPELLING = /^((etc\/)?(utc|uct|gmt([+-]?0)?|greenwich|universal|zulu)|[+-]00(:?00)?)$/i;
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
 /** The wall clock in `timeZone` at `ms`, as the UTC milliseconds that read the same. */
 function wallClockMs(ms: number, timeZone: string): number {
   const parts: Record<string, number> = {};
@@ -60,14 +66,30 @@ function offsetMs(ms: number, timeZone: string): number {
   return wallClockMs(ms, timeZone) - Math.floor(ms / 1000) * 1000;
 }
 
-/** The instant a wall clock reads `wallMs` in `timeZone`. A skipped hour resolves after the gap. */
-function instantOf(wallMs: number, timeZone: string): number {
-  const first = wallMs - offsetMs(wallMs, timeZone);
-  const second = wallMs - offsetMs(first, timeZone);
-  return second;
+/** The first instant in `(low, high]` that `passed` accepts, to the second. `high` must pass. */
+function firstInstant(low: number, high: number, passed: (ms: number) => boolean): number {
+  let before = Math.floor(low / 1000);
+  let after = Math.floor(high / 1000);
+  while (after - before > 1) {
+    const middle = Math.floor((before + after) / 2);
+    if (passed(middle * 1000)) after = middle;
+    else before = middle;
+  }
+  return after * 1000;
 }
 
-const pad = (value: number, width = 2) => String(value).padStart(width, '0');
+/**
+ * The first instant the wall clock of `timeZone` reads `wallMs` or later. A time that happens twice
+ * starts at the first, and a skipped one where the clock jumps past it.
+ */
+function startOf(wallMs: number, timeZone: string): number {
+  // The offsets on both sides of a change near `wallMs`. No zone is a day or more from UTC.
+  const a = offsetMs(wallMs - 2 * DAY_MS, timeZone);
+  const b = offsetMs(wallMs + 2 * DAY_MS, timeZone);
+  const early = wallMs - Math.max(a, b);
+  if (wallClockMs(early, timeZone) === wallMs) return early;
+  return firstInstant(early, wallMs - Math.min(a, b), (ms) => wallClockMs(ms, timeZone) >= wallMs);
+}
 
 /** The calendar window `nowMs` falls in, in `timeZone` (UTC by default). */
 export function windowFor(
@@ -75,36 +97,38 @@ export function windowFor(
   nowMs: number,
   timeZone: string = DEFAULT_TIME_ZONE,
 ): WindowInfo {
-  if (timeZone === DEFAULT_TIME_ZONE) return utcWindowFor(per, nowMs);
+  if (UTC_SPELLING.test(timeZone)) return utcWindowFor(per, nowMs);
 
-  const wall = new Date(wallClockMs(nowMs, timeZone));
-  const year = wall.getUTCFullYear();
-  const month = wall.getUTCMonth();
-  const day = wall.getUTCDate();
-  const hour = wall.getUTCHours();
-  const date = `${pad(year, 4)}-${pad(month + 1)}-${pad(day)}`;
+  const wallMs = wallClockMs(nowMs, timeZone);
 
-  switch (per) {
-    case 'hour': {
-      // A repeated autumn hour is two windows, told apart by the offset.
-      const offset = offsetMs(nowMs, timeZone) / 60_000;
-      const msIntoHour = (wall.getTime() % 3_600_000) + (nowMs % 1000);
-      return {
-        id: `hour:${date}T${pad(hour)}@${offset}`,
-        resetsAtMs: nowMs - msIntoHour + 3_600_000,
-      };
+  if (per === 'hour') {
+    // A repeated autumn hour is two windows, told apart by the offset.
+    const offset = offsetMs(nowMs, timeZone);
+    const msIntoHour = (((wallMs % HOUR_MS) + HOUR_MS) % HOUR_MS) + (nowMs % 1000);
+    let resetsAtMs = nowMs - msIntoHour + HOUR_MS;
+    // A clock change inside the hour ends the window there.
+    if (offsetMs(resetsAtMs - 1000, timeZone) !== offset) {
+      resetsAtMs = firstInstant(nowMs, resetsAtMs, (ms) => offsetMs(ms, timeZone) !== offset);
     }
-    case 'day':
-      return {
-        id: `day:${date}`,
-        resetsAtMs: instantOf(Date.UTC(year, month, day + 1), timeZone),
-      };
-    case 'month':
-      return {
-        id: `month:${pad(year, 4)}-${pad(month + 1)}`,
-        resetsAtMs: instantOf(Date.UTC(year, month + 1, 1), timeZone),
-      };
+    return {
+      id: `hour:${new Date(wallMs).toISOString().slice(0, 13)}@${offset / 60_000}`,
+      resetsAtMs,
+    };
   }
+
+  // A clock set back across midnight reads the old date again after the next one has started.
+  let date = Math.floor(wallMs / DAY_MS) * DAY_MS;
+  if (nowMs >= startOf(date + DAY_MS, timeZone)) date += DAY_MS;
+
+  const day = new Date(date);
+  const iso = day.toISOString();
+  if (per === 'day') {
+    return { id: `day:${iso.slice(0, 10)}`, resetsAtMs: startOf(date + DAY_MS, timeZone) };
+  }
+  return {
+    id: `month:${iso.slice(0, 7)}`,
+    resetsAtMs: startOf(Date.UTC(day.getUTCFullYear(), day.getUTCMonth() + 1, 1), timeZone),
+  };
 }
 
 function utcWindowFor(per: BudgetWindow, nowMs: number): WindowInfo {

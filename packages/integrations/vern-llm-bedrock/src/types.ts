@@ -35,7 +35,7 @@ export interface BedrockAdapterOptions {
   adaptiveOnlyModels?: ModelCapabilityOverride;
   /**
    * Replaces the built in list of models that reject a forced `tool_choice`
-   * (Claude Fable 5.1 and later, Opus 5.5 and later, every Claude major 6 and
+   * (Claude Fable and Mythos 5.1, Opus and Sonnet 5.5, and later, every Claude major 6 and
    * later). On these, `toolChoice: 'required'` or `{ name }` throws
    * `unsupported_capability` before dispatch, and `jsonSchema` always uses
    * native structured output.
