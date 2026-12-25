@@ -206,10 +206,14 @@ export async function* toWireStreamChunks(
         }
         if (event.delta?.stop_reason) {
           state.finish = claudeFinishReason(event.delta.stop_reason)!;
-          yield { type: 'finish', reason: state.finish };
           state.cutOff =
             state.finish === 'length' ||
             event.delta.stop_reason === 'model_context_window_exceeded';
+          yield {
+            type: 'finish',
+            reason: state.finish,
+            ...(toolName && state.cutOff ? { incomplete: true } : {}),
+          };
         }
         yield usageChunk(state, event);
         break;

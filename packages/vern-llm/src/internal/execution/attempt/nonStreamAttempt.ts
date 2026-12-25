@@ -80,6 +80,7 @@ export async function executeCall<T>(
         thinking,
         refusal,
         isSchemaFailure(choice?.finish_reason),
+        choice?.incomplete,
       );
     } catch (error) {
       // Reconcile usage and free the slot, but never grow AIMD for a

@@ -113,6 +113,19 @@ export function schemaEnforcementError(): LLMError {
   });
 }
 
+/**
+ * Structured output the adapter knows was cut off. With content it is a `parse` error, whatever a
+ * lenient `parseJson` would make of it. With none it is `api`, so it retries and falls back like an
+ * empty response, but its code keeps it off the breaker: the provider answered fine.
+ */
+export function incompleteError(content: string | null | undefined): LLMError {
+  return content?.trim()
+    ? new LLMError('The structured output is incomplete', 'parse')
+    : new LLMError('Response was cut off before any output', 'api', {
+        code: 'response_truncated',
+      });
+}
+
 /** Everything `shapeResponse` needs beyond the raw response itself. */
 export interface ShapeResponseParams<T> {
   rawContent: string | null | undefined;

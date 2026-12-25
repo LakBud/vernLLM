@@ -382,9 +382,10 @@ With `jsonSchema`, two more stop reasons can fail the call:
 - `model_context_window_exceeded`: a partial answer fails with a `parse` error that is not retried,
   since the same request would fill the window again.
 
-A cut off answer where the forced tool never started is an empty response, which is retried and
-falls back. Where the schema is sent as a forced tool, a call without streaming treats JSON that
-happens to be complete as partial, since the response can't show that it is.
+A cut off answer where the forced tool never started also fails as `response_truncated`, but with
+type `api`. It is retried and falls back, and never counts toward the breaker. Where the schema is
+sent as a forced tool, a call without streaming treats JSON that happens to be complete as partial,
+since the response can't show that it is.
 
 ## Multimodal input
 

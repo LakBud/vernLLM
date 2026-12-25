@@ -69,6 +69,7 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
   const thinking = toThinkingBlocks(blocks);
   let text: string;
   let wireToolCalls: WireToolCall[] | undefined;
+  let incomplete = false;
 
   if (toolName) {
     // The forced tool's parsed input is the structured output; serialize it
@@ -81,6 +82,7 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
       // Core fails it with its own code, whatever came back.
       text = '';
     } else if (stop === 'length' || response.stopReason === 'model_context_window_exceeded') {
+      incomplete = true;
       text = cutOffJson(toolUse?.input);
     } else if (toolUse) {
       const { input } = toolUse;
@@ -125,6 +127,7 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
           ...(isRefusalStop(response.stopReason) ? { refusal: response.stopReason } : {}),
         },
         ...(response.stopReason ? { finish_reason: bedrockFinishReason(response.stopReason) } : {}),
+        ...(incomplete ? { incomplete } : {}),
       },
     ],
     usage: toWireUsage(response.usage),

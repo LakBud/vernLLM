@@ -124,6 +124,19 @@ describe('schema_enforcement_failed', () => {
   });
 });
 
+describe('schema_enforcement_failed on any type', () => {
+  it.each(['api', 'validation'] as const)(
+    'is not retryable and never counts toward the breaker as %s',
+    (type) => {
+      const err = new LLMError('no match', type, { code: 'schema_enforcement_failed' });
+
+      expect(err.retryable).toBe(false);
+      expect(err.toSnapshot().retryable).toBe(false);
+      expect(err.countsTowardBreaker).toBe(false);
+    },
+  );
+});
+
 describe('provider_quota_exhausted', () => {
   const quotaError = () =>
     new LLMError('no credit', 'api', { status: 429, code: 'provider_quota_exhausted' });

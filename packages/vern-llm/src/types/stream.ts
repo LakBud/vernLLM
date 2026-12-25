@@ -166,6 +166,11 @@ export type WireStreamChunk =
       /** Why generation stopped, as the provider spells it. Never reaches callers; core maps it onto `FinishReason`, or fails the call on `'schema_enforcement_failed'`. */
       type: 'finish';
       reason: string;
+      /**
+       * Set when structured output was cut off. With no content, the call fails as the retryable
+       * `response_truncated`, not as an empty response. Ignored once content has arrived.
+       */
+      incomplete?: boolean;
     }
   | {
       /**

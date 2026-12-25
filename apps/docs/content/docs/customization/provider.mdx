@@ -115,6 +115,10 @@ then fails to parse becomes a retryable `response_truncated` error. Set
 `'schema_enforcement_failed'` when the provider could not match the schema, and the call fails with
 [that code](/docs/core/error-handling#error-codes).
 
+Set `incomplete: true` on the choice, or on a stream's `finish` chunk, when you know structured
+output was cut off. A choice then fails without reaching `parseJson`. A stream only fails on it when
+no content arrived.
+
 This is what `fromFetch`, `fromAnthropic`, `fromGemini`, and `fromBedrock` each compile down to
 internally. Implementing it directly is more work than `fromFetch`, but avoids the intermediate
 `mapRequest`/`mapResponse` translation if your SDK already speaks something close to this shape.

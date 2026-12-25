@@ -143,6 +143,12 @@ export interface LLMClient {
            * whatever came back. Optional.
            */
           finish_reason?: string | null;
+          /**
+           * Set when structured output was cut off, which the content alone can't show. The call
+           * fails before anything is parsed: as a `parse` error with content, or as the retryable
+           * `response_truncated` with none.
+           */
+          incomplete?: boolean;
         }>;
         usage?: {
           prompt_tokens?: number;

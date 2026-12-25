@@ -1,7 +1,11 @@
 import { LLMError } from '../../types/errors.js';
 import { isToolCallResult } from '../../types/tools.js';
 import { normalizeError } from './utils/errors.utils.js';
-import { schemaEnforcementError, shapeResponse } from './utils/response/responseShape.utils.js';
+import {
+  incompleteError,
+  schemaEnforcementError,
+  shapeResponse,
+} from './utils/response/responseShape.utils.js';
 
 import type { Logger } from '../../logger.js';
 import type {
@@ -38,8 +42,8 @@ export interface FinalizeResponseDeps {
  * failure otherwise. Breaker failures are decided a layer up, once retries run out.
  * `detectSoftFailure` runs inside the same `try`, so a soft failure takes the normal failure path.
  * With `truncated` set, a parse failure becomes the retryable `response_truncated`. With
- * `schemaFailed` set, nothing in the response is used. `thinking` is kept only on a tool call
- * result, the one place it must go back.
+ * `schemaFailed` or `incomplete` set, nothing in the response is used. `thinking` is kept only on a
+ * tool call result, the one place it must go back.
  */
 export function finalizeResponse<T>(
   rawContent: string | null | undefined,
@@ -55,11 +59,13 @@ export function finalizeResponse<T>(
   thinking?: ThinkingBlock[],
   refusal?: string | null,
   schemaFailed = false,
+  incomplete = false,
 ): T | CallWithToolsResult<T> {
   const { gateway, usageReporter, logger, redactText, parseJson, detectSoftFailure } = deps;
 
   try {
     if (schemaFailed) throw schemaEnforcementError();
+    if (incomplete) throw incompleteError(rawContent);
 
     const result = withThinking(
       shapeResponse<T>({

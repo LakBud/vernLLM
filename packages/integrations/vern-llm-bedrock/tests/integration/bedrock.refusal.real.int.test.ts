@@ -363,6 +363,45 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
     });
   });
 
+  describe('with a parseJson that repairs broken JSON', () => {
+    /** Closes what was left open, as a lenient parser does. */
+    const parseJson = (text: string) => JSON.parse(text.endsWith('}') ? text : `${text}}`);
+
+    it.each([
+      ['max_tokens', { headline: 'Half a' }, 'response_truncated'],
+      ['max_tokens', {}, 'response_truncated'],
+      ['model_context_window_exceeded', { headline: 'Half a' }, undefined],
+      ['model_context_window_exceeded', {}, undefined],
+    ])('still fails a forced tool cut off at %s with input %j', async (stopReason, input, code) => {
+      const { llm, answered, failures } = await structured(
+        [{ body: reply(stopReason, [toolUse(input)]) }],
+        { model: 'anthropic.claude-test', maxRetries: 0, parseJson },
+      );
+
+      const error = await llm
+        .call({ userContent: 'hi', jsonSchema: summarySchema })
+        .catch((thrown: unknown) => thrown);
+
+      expect(error).toMatchObject({ type: 'parse', code });
+      expect(answered).not.toHaveBeenCalled();
+      expect(llm.getCircuitState()).toBe('closed');
+      expect(failures).toMatchObject([{ usage: { promptTokens: 12 }, error: { code } }]);
+    });
+
+    it('is still used for an answer that was not cut off', async () => {
+      const lenient = vi.fn(parseJson);
+      const { llm } = await structured(
+        [{ body: reply('tool_use', [toolUse({ headline: 'Whole answer' })]) }],
+        { model: 'anthropic.claude-test', maxRetries: 0, parseJson: lenient },
+      );
+
+      await expect(llm.call({ userContent: 'hi', jsonSchema: summarySchema })).resolves.toEqual({
+        headline: 'Whole answer',
+      });
+      expect(lenient).toHaveBeenCalledOnce();
+    });
+  });
+
   it('counts an empty input cut off at max_tokens as truncated, leaving the circuit closed', async () => {
     const input = {};
     const stopReason = 'max_tokens';
@@ -380,7 +419,7 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
   });
 
   it.each([100, 'text', null, true])(
-    'treats a cut off input of %j as an empty response',
+    'treats a cut off input of %j as cut off before any output',
     async (input) => {
       const { llm, failures } = await structured(
         [{ body: reply('max_tokens', [toolUse(input)]) }],
@@ -393,7 +432,8 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
       await expect(llm.call({ userContent: 'hi', jsonSchema: summarySchema })).resolves.toEqual({
         headline: 'from fallback',
       });
-      expect(failures).toMatchObject([{ error: { code: 'empty_response' } }]);
+      expect(failures).toMatchObject([{ error: { type: 'api', code: 'response_truncated' } }]);
+      expect(llm.getCircuitState()).toBe('closed');
     },
   );
 
@@ -439,7 +479,7 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
       ])(
         'retries, then goes to the fallback with %s on %s (stream %s)',
         async (_, model, stream, response) => {
-          const { llm, answered, streamed } = await structured(
+          const { llm, answered, streamed, failures } = await structured(
             [
               Array.isArray(response)
                 ? { raw: await bedrockEventStreamRaw(response) }
@@ -462,6 +502,14 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
           expect(value).toEqual({ headline: 'from fallback' });
           expect(server?.requests).toHaveLength(2);
           expect(stream ? streamed : answered).toHaveBeenCalledOnce();
+
+          if (model !== forced) return;
+          // The provider answered fine, so one failed call must not open the circuit.
+          expect(llm.getCircuitState()).toBe('closed');
+          expect(failures).toMatchObject([
+            { usage: { promptTokens: 12 }, error: { type: 'api', code: 'response_truncated' } },
+            { usage: { promptTokens: 12 }, error: { type: 'api', code: 'response_truncated' } },
+          ]);
         },
       );
     });

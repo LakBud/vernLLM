@@ -4,7 +4,11 @@ import { finalizeResponse } from '../responseFinalizer.js';
 import { buildStreamResult, closeIterator } from '../streamAccumulator.js';
 import { normalizeError } from '../utils/errors.utils.js';
 import { isSchemaFailure } from '../utils/response/finishReason.utils.js';
-import { refusalError, schemaEnforcementError } from '../utils/response/responseShape.utils.js';
+import {
+  incompleteError,
+  refusalError,
+  schemaEnforcementError,
+} from '../utils/response/responseShape.utils.js';
 import { toTokenUsage } from '../utils/response/usage.utils.js';
 import { withChunkIdleTimeout, withTimeout } from '../utils/retry/retry.utils.js';
 import {
@@ -272,6 +276,7 @@ async function readUntilContent(
   let current = first;
   let refused = false;
   let schemaFailed = false;
+  let incomplete = false;
 
   try {
     while (!current.done && !isContentChunk(current.value)) {
@@ -282,7 +287,10 @@ async function readUntilContent(
       } else if (chunk.type !== 'ping') {
         // A refusal is held too, so one that comes before text is still seen by the accumulator.
         if (chunk.type === 'refusal') refused = true;
-        if (chunk.type === 'finish') schemaFailed = isSchemaFailure(chunk.reason);
+        if (chunk.type === 'finish') {
+          schemaFailed = isSchemaFailure(chunk.reason);
+          incomplete = chunk.incomplete === true;
+        }
         held.push(chunk);
       }
 
@@ -297,6 +305,7 @@ async function readUntilContent(
     // Read to the end first so the usage chunk after a refusal is reported. Content wins.
     if (current.done && refused) throw refusalError();
     if (current.done && schemaFailed) throw schemaEnforcementError();
+    if (current.done && incomplete) throw incompleteError(undefined);
   } catch (error) {
     closeIterator(iterator, streamController);
 

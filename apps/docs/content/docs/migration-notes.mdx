@@ -66,8 +66,8 @@ to it. Otherwise old entries go away when their `ttl` ends.
 - **Cut off forced tools.** Where the schema is sent as a forced tool, a call without streaming that
   stopped at its limit could resolve with a partial object. A partial one now fails, with
   `response_truncated` for `max_tokens` and a `parse` error for `model_context_window_exceeded`. A
-  cut off answer where the tool never started is an empty response, which is retried and falls back,
-  where it used to fail as a missing tool error.
+  cut off answer where the tool never started fails as `response_truncated` with type `api`, which is
+  retried and falls back, where it used to fail as a missing tool error.
 
 See [Error Handling](/docs/core/error-handling#error-codes).
 

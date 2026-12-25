@@ -236,9 +236,9 @@ The currently defined connectivity codes are:
 
 The currently defined parsing code is:
 
-| Code                 | Error type | Meaning                                                                                                                                                            |
-| -------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `response_truncated` | `parse`    | The provider stopped at its token limit and the output couldn't be parsed. Retryable, and never counts toward the breaker. The original parse error is on `cause`. |
+| Code                 | Error type | Meaning                                                                                                                                                                                                                                                                                       |
+| -------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `response_truncated` | `parse`    | The provider stopped at its token limit and the output couldn't be parsed. Retryable, and never counts toward the breaker. The original parse error is on `cause`. The type is `api`, with no `cause`, when a forced schema tool was cut off before any output, and that one also falls back. |
 
 The currently defined stream reader code is:
 

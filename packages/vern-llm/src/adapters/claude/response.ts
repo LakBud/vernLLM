@@ -87,6 +87,7 @@ function toThinkingBlocks(content: AnthropicResponse['content']): ThinkingBlock[
 export function toWireResponse(response: AnthropicResponse, toolName: string | undefined) {
   let text: string;
   let wireToolCalls: WireToolCall[] | undefined;
+  let incomplete = false;
   const thinking = toThinkingBlocks(response.content);
   const refusal = refusalReason(response.stop_reason, REFUSAL_STOP_REASONS);
 
@@ -101,6 +102,7 @@ export function toWireResponse(response: AnthropicResponse, toolName: string | u
       // Core fails it with its own code, whatever came back.
       text = '';
     } else if (stop === 'length' || response.stop_reason === 'model_context_window_exceeded') {
+      incomplete = true;
       text = cutOffJson(toolUse?.input);
     } else if (toolUse) {
       assertForcedJsonSchemaToolInputIsObject('Anthropic', toolName, toolUse.input);
@@ -139,6 +141,7 @@ export function toWireResponse(response: AnthropicResponse, toolName: string | u
           ...refusal,
         },
         ...finishReason(response.stop_reason, FINISH_REASONS),
+        ...(incomplete ? { incomplete } : {}),
       },
     ],
     usage: {

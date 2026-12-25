@@ -215,8 +215,14 @@ export async function* toWireStreamChunks(
       }
 
       state.finish = bedrockFinishReason(stopReason);
-      if (state.finish) yield { type: 'finish', reason: state.finish };
       state.cutOff = state.finish === 'length' || stopReason === 'model_context_window_exceeded';
+      if (state.finish) {
+        yield {
+          type: 'finish',
+          reason: state.finish,
+          ...(toolName && state.cutOff ? { incomplete: true } : {}),
+        };
+      }
     } else if (event.metadata?.usage) yield usageChunk(event.metadata.usage);
   }
 
