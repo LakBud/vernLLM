@@ -244,9 +244,11 @@ An L1 entry's ttl is capped at the L2 expiry this process tracked when it wrote 
 promoted from L2 that another process wrote keeps `l1Ttl` (60s by default), since L2 doesn't report
 how long it has left. An L1 hit never checks L2, so deleting or evicting a key in L2 from outside
 this adapter doesn't remove it from L1 until its L1 ttl runs out. A value read from L2 while this
-adapter writes or deletes the same key is returned but not copied into L1. A copy already on its way
-into L1 is deleted once L1 replies, so a slow L1 can serve it until then. It stays for its L1 ttl if
-L1 never replies, applies it after replying with an error, fails that delete, or has no `delete`.
+adapter writes or deletes the same key is returned but not copied into L1. "Same key" follows
+`resolveKey`, so `' k '` and `'k'` count as one with `NormalizedCacheAdapter`. A copy is also skipped
+if `resolveKey` hasn't yet shown that an overlapping write was for another key. A copy already on its
+way into L1 is deleted once L1 replies, so a slow L1 can serve it until then. It stays for its L1 ttl
+if L1 never replies, applies it after replying with an error, fails that delete, or has no `delete`.
 
 <Callout>
   If both L1 and L2 implement `resolveKey`, L1's is used, since it's checked first in `get()` and

@@ -172,26 +172,38 @@ export class NormalizedCacheAdapter<T = unknown> implements CacheAdapter<T> {
 /** Upper bound on tracked L2 expiries, so a long running process can't grow the map forever. */
 const MAX_TRACKED_EXPIRIES = 10_000;
 
-/** What `TieredCacheAdapter` knows about a key while something is under way for it. */
-interface TieredKeyActivity {
-  /** `set` and `delete` calls not yet settled. */
-  writes: number;
-  /** L2 reads not yet settled, each marked once the key is written or deleted meanwhile. */
-  reads: Set<{ outdated: boolean }>;
+/** A call's key. `resolved` stays undefined until a tier's `resolveKey` has answered. */
+interface TieredKey {
+  raw: string;
+  asked?: boolean;
+  resolved?: string;
+}
+
+/** An L2 read under way, with the writes that overlapped it. */
+interface TieredRead {
+  key: TieredKey;
+  /** Writes not yet known to be for this key or another one. */
+  overlapping: Set<TieredKey>;
+  /** Set once an overlapping write turns out to be for this key. */
+  outdated: boolean;
 }
 
 /**
  * Two tier cache: fast local L1, shared L2, with L2 hits promoted to L1. An L1 entry never outlives
  * an L2 entry this adapter wrote. A promoted entry another process wrote keeps `l1Ttl`, since L2
- * doesn't report remaining ttl. An L2 hit is not promoted when this adapter wrote or deleted the key
- * while it was being read.
+ * doesn't report remaining ttl. An L2 hit is not promoted when this adapter wrote or deleted the key,
+ * as `resolveKey` sees it, while it was being read. Nor is it while `resolveKey` has yet to say
+ * whether an overlapping write was for that key.
  */
 export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
   /** L2 expiry (epoch ms) per key this adapter wrote, oldest write first. */
   private readonly l2ExpiresAt = new Map<string, number>();
 
-  /** Only keys with something under way, so it is bounded by the operations running. */
-  private readonly activity = new Map<string, TieredKeyActivity>();
+  /** L2 reads not yet settled. */
+  private readonly reads = new Set<TieredRead>();
+
+  /** `set` and `delete` calls not yet settled. */
+  private readonly writes = new Set<TieredKey>();
 
   /**
    * Expiries as a min heap, so a write only visits expired records. Stale heap entries are skipped
@@ -220,17 +232,22 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
     const l1Result = await this.l1.get(key);
     if (l1Result.hit) return l1Result;
 
-    const activity = this.activityFor(key);
-    const read = { outdated: activity.writes > 0 };
-    activity.reads.add(read);
+    const read: TieredRead = {
+      key: { raw: key },
+      overlapping: new Set(this.writes),
+      outdated: false,
+    };
+    this.reads.add(read);
+    // Asked before L2 is, so the answers are usually in by the time it replies.
+    this.checkOverlaps(read);
 
     try {
       const l2Result = await this.l2.get(key);
 
-      if (l2Result.hit && !read.outdated) {
+      if (l2Result.hit && !this.checkOverlaps(read)) {
         // A slow L1 can apply this after what replaced it. L2 still has the newer value.
         const dropOutdated = async () => {
-          if (read.outdated) await this.l1.delete?.(key);
+          if (this.checkOverlaps(read)) await this.l1.delete?.(key);
         };
 
         try {
@@ -245,8 +262,7 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
 
       return l2Result;
     } finally {
-      activity.reads.delete(read);
-      this.forgetIfIdle(key, activity);
+      this.reads.delete(read);
     }
   }
 
@@ -274,14 +290,17 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
 
   /** Writes both tiers, keeping every read that overlaps from promoting what it found. */
   private async write(key: string, ...tiers: Array<() => Promise<void>>): Promise<void> {
-    const activity = this.activityFor(key);
-    activity.writes++;
-    for (const read of activity.reads) read.outdated = true;
+    const write: TieredKey = { raw: key };
+    this.writes.add(write);
+    for (const read of this.reads) {
+      read.overlapping.add(write);
+      this.checkOverlaps(read);
+    }
 
     const done = () => {
-      activity.writes--;
-      this.forgetIfIdle(key, activity);
+      this.writes.delete(write);
     };
+    // Started without waiting on `resolveKey`, so writes reach the tiers in the order they were made.
     const running = tiers.map((tier) => tier());
 
     try {
@@ -294,17 +313,45 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
     done();
   }
 
-  private activityFor(key: string): TieredKeyActivity {
-    let activity = this.activity.get(key);
-    if (!activity) {
-      activity = { writes: 0, reads: new Set() };
-      this.activity.set(key, activity);
+  /**
+   * True once a write for the read's key has overlapped it, or while one that might be for that key
+   * is unresolved. Writes known to be for another key are dropped, so the set doesn't grow.
+   */
+  private checkOverlaps(read: TieredRead): boolean {
+    for (const write of read.overlapping) {
+      if (write.raw !== read.key.raw) {
+        this.askResolved(write);
+        this.askResolved(read.key);
+        if (write.resolved === undefined || read.key.resolved === undefined) continue;
+      }
+
+      read.outdated ||= write.raw === read.key.raw || write.resolved === read.key.resolved;
+      read.overlapping.delete(write);
     }
-    return activity;
+
+    return read.outdated || read.overlapping.size > 0;
   }
 
-  private forgetIfIdle(key: string, activity: TieredKeyActivity): void {
-    if (activity.writes === 0 && activity.reads.size === 0) this.activity.delete(key);
+  /**
+   * Fills in `key.resolved`, once per key and only when a read and a write have to be compared,
+   * since `resolveKey` can be costly. Never awaited: a slow or failing one must not hold up a call.
+   */
+  private askResolved(key: TieredKey): void {
+    if (key.asked) return;
+    key.asked = true;
+
+    if (!this.l1.resolveKey && !this.l2.resolveKey) {
+      key.resolved = key.raw;
+      return;
+    }
+
+    void this.resolveKey(key.raw).then(
+      (resolved) => {
+        key.resolved = resolved;
+      },
+      // It stays unresolved, so the read it overlapped is not promoted.
+      () => {},
+    );
   }
 
   /** L1 ttl for a promoted entry, capped at the seconds L2 has left when that is known. */

@@ -590,8 +590,11 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
   }
 
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
-  const activity = (cache: TieredCacheAdapter<string>) =>
-    (cache as unknown as { activity: Map<string, unknown> }).activity;
+  /** Reads and writes the cache still tracks. */
+  const tracked = (cache: TieredCacheAdapter<string>) => {
+    const { reads, writes } = cache as unknown as { reads: Set<unknown>; writes: Set<unknown> };
+    return reads.size + writes.size;
+  };
 
   it.each(['delete', 'set'] as const)('does not promote a value read before a %s', async (op) => {
     const l1 = new InMemoryCacheAdapter<string>();
@@ -608,7 +611,7 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
     await expect(l1.get('k')).resolves.toMatchObject(
       op === 'delete' ? { hit: false } : { value: 'new' },
     );
-    expect(activity(cache).size).toBe(0);
+    expect(tracked(cache)).toBe(0);
   });
 
   it.each(['delete', 'set'] as const)('does not promote during a slow %s', async (op) => {
@@ -624,7 +627,7 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
     await writing;
 
     await expect(l1.get('k')).resolves.toMatchObject({ hit: false });
-    expect(activity(cache).size).toBe(0);
+    expect(tracked(cache)).toBe(0);
   });
 
   it('keeps blocking promotion until the other tier settles after one fails', async () => {
@@ -641,7 +644,7 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
 
     l2.waiting[0]!.release();
     await tick();
-    expect(activity(cache).size).toBe(0);
+    expect(tracked(cache)).toBe(0);
     const promoting = cache.get('k');
     await tick();
     l1.waiting[1]!.release();
@@ -701,7 +704,7 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
       await expect(reading).rejects.toThrow('reply lost');
       expect(deletes).toBe(2);
       await expect(inner.get('k')).resolves.toMatchObject({ hit: deleteFails });
-      expect(activity(cache).size).toBe(0);
+      expect(tracked(cache)).toBe(0);
     },
   );
 
@@ -729,7 +732,7 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
 
     await expect(cache.get('k')).resolves.toMatchObject({ hit: false });
     // Held for the hung read only.
-    expect(activity(cache).size).toBe(1);
+    expect(tracked(cache)).toBe(1);
   });
 
   it('does not promote over a delete into an L1 that cannot delete', async () => {
@@ -759,6 +762,107 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
     });
 
     await expect(cache.get('k')).rejects.toThrow('L2 down');
-    expect(activity(cache).size).toBe(0);
+    expect(tracked(cache)).toBe(0);
+  });
+
+  describe('keys a tier treats as the same', () => {
+    const normalized = () => {
+      const l2 = gated('get');
+      const l1 = new NormalizedCacheAdapter<string>();
+      return { l1, l2, cache: new TieredCacheAdapter(l1, new NormalizedCacheAdapter(l2.adapter)) };
+    };
+
+    it.each(['delete', 'set'] as const)(
+      'does not promote over a %s made with a differently formatted key',
+      async (op) => {
+        const { l1, l2, cache } = normalized();
+        await l2.inner.set('k', 'old', 60);
+
+        const reading = cache.get(' k ');
+        await tick();
+        await (op === 'delete' ? cache.delete('k') : cache.set('k', 'new', 60));
+        l2.waiting[0]!.release();
+
+        await expect(reading).resolves.toEqual({ hit: true, value: 'old' });
+        await expect(l1.get('k')).resolves.toMatchObject(
+          op === 'delete' ? { hit: false } : { value: 'new' },
+        );
+        expect(tracked(cache)).toBe(0);
+      },
+    );
+
+    it('does not promote a value read during a delete made with another format', async () => {
+      const l1 = new NormalizedCacheAdapter<string>();
+      const l2 = gated('delete');
+      await l2.inner.set('k', 'old', 60);
+      const cache = new TieredCacheAdapter(l1, new NormalizedCacheAdapter(l2.adapter));
+
+      const deleting = cache.delete('k');
+      await expect(cache.get(' k ')).resolves.toMatchObject({ value: 'old' });
+      await expect(l1.get('k')).resolves.toMatchObject({ hit: false });
+
+      l2.waiting[0]!.release();
+      await deleting;
+      expect(tracked(cache)).toBe(0);
+    });
+
+    it.each(['normalizing', 'exact'])(
+      'still promotes over a write for a different key with %s tiers',
+      async (tiers) => {
+        const l1 =
+          tiers === 'exact'
+            ? new InMemoryCacheAdapter<string>()
+            : new NormalizedCacheAdapter<string>();
+        const l2 = gated('get');
+        await l2.inner.set('k', 'old', 60);
+        const cache = new TieredCacheAdapter(l1, l2.adapter);
+
+        const reading = cache.get('k');
+        await tick();
+        await cache.delete('other');
+        l2.waiting[0]!.release();
+        await reading;
+
+        await expect(l1.get('k')).resolves.toMatchObject({ value: 'old' });
+      },
+    );
+
+    it.each([
+      ['rejects', () => Promise.reject(new Error('resolver down'))],
+      ['never settles', () => new Promise<string>(() => {})],
+    ])('deletes, and skips the promotion, when resolveKey %s', async (_, resolveKey) => {
+      const l1 = new InMemoryCacheAdapter<string>();
+      const l2 = gated('get');
+      await l2.inner.set('k', 'old', 60);
+      const cache = new TieredCacheAdapter<string>(
+        {
+          resolveKey,
+          get: (key) => l1.get(key),
+          set: (key, value, ttl) => l1.set(key, value, ttl),
+        },
+        l2.adapter,
+      );
+
+      const reading = cache.get('k');
+      await tick();
+      await cache.delete(' k ');
+      l2.waiting[0]!.release();
+
+      await expect(reading).resolves.toMatchObject({ value: 'old' });
+      await expect(l1.get('k')).resolves.toMatchObject({ hit: false });
+      expect(tracked(cache)).toBe(0);
+    });
+
+    it('does not call resolveKey when nothing overlaps', async () => {
+      const inner = new NormalizedCacheAdapter<string>();
+      const resolveKey = vi.spyOn(inner, 'resolveKey');
+      const cache = new TieredCacheAdapter(inner, new InMemoryCacheAdapter<string>());
+
+      await cache.set('k', 'v', 60);
+      await cache.get('missing');
+      await cache.delete('k');
+
+      expect(resolveKey).not.toHaveBeenCalled();
+    });
   });
 });
