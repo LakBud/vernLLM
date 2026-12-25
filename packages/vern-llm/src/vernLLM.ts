@@ -10,7 +10,16 @@ import {
   assertTargetsCanServe,
 } from './internal/execution/targetOrder.js';
 import { combineSignals, setupCallSignal } from './internal/execution/utils/callSignal.utils.js';
-import { setupDeadline, stampDeadlineCode } from './internal/execution/utils/deadline.utils.js';
+import {
+  contentGate,
+  contentOf,
+  noteContent,
+} from './internal/execution/utils/contentArrival.utils.js';
+import {
+  setupDeadline,
+  stampDeadlineCode,
+  stampStreamDeadline,
+} from './internal/execution/utils/deadline.utils.js';
 import {
   createCallScope,
   type CallScopeDependencies,
@@ -320,6 +329,9 @@ export class VernLLM {
       createCallScope(this.callScopeDependencies, callContext, createCallFacts(params)),
     );
 
+    // Set for a returned stream that may still be waiting for content.
+    let content: Promise<void> | undefined;
+
     try {
       // `wrap` also spans the sole target breaker check, so a circuit open
       // rejection is visible to it.
@@ -343,6 +355,8 @@ export class VernLLM {
         isCachedCallInner,
       );
 
+      if (params.stream) content = contentOf(wrapped.meta, wrapped.value);
+
       return wrapped.value as
         | T
         | CallWithToolsResult<T>
@@ -350,7 +364,10 @@ export class VernLLM {
     } catch (error) {
       throw stampDeadlineCode(error, effectiveSignal);
     } finally {
-      dispose();
+      // Until the call returns the deadline runs as is. A returned stream keeps it until the chain
+      // it came from has content, and no other chain has a say.
+      if (content) void content.then(dispose);
+      else dispose();
     }
   }
 
@@ -474,10 +491,13 @@ export class VernLLM {
 
     // These end only this caller's wait. The shared request has its own signal
     // from the orchestrator, aborted once every participant has left.
-    const { signal: participantSignal, timer: deadlineTimer } = setupDeadline(
+    const deadline = setupDeadline(
       restCallParams.deadlineMs,
       combineSignals([cacheParams.signal, restCallParams.signal]),
     );
+    const participantSignal = deadline.signal;
+    // Cleared here once handed to a stream that may still be waiting for content.
+    let deadlineTimer = deadline.timer;
     // Resolved once, for every read, join and write of this call. Ending early falls back to the raw
     // key, so the aborted call still reaches middleware.
     const resolvedCacheKey = await this.cacheOrchestrator
@@ -541,7 +561,19 @@ export class VernLLM {
       sharedSignal: AbortSignal,
       chosen: readonly ResolvedTarget[],
       meta: MetaHolder,
-    ) => callInner(sharedSignal, chosen, meta).finally(syncCallerMeta);
+    ) => {
+      const result = callInner(sharedSignal, chosen, meta).finally(syncCallerMeta);
+      // For the streaming callers joined to this one, whose deadlines wait for its content.
+      const { resolve } = contentGate(meta);
+      void result
+        .then(() => contentOf(meta.current))
+        .then(
+          () => resolve(),
+          () => resolve(),
+        );
+
+      return result;
+    };
 
     let cacheOutcome: 'hit' | 'join' | undefined;
     const onOutcome = (outcome: 'hit' | 'join') => {
@@ -619,6 +651,11 @@ export class VernLLM {
                 fn: (sharedSignal, meta) => callShared(sharedSignal, chosen, meta),
               });
 
+          // The shared chain may not have a `meta` yet, so the joined stream is noted here.
+          if (cacheOutcome === 'join' && restCallParams.stream) {
+            noteContent(value as object, contentGate(metaHolder).promise);
+          }
+
           return cacheOutcome
             ? { value, meta: metaHolder.current, cache: cacheOutcome }
             : { value, meta: metaHolder.current };
@@ -632,7 +669,25 @@ export class VernLLM {
         const streamResult = wrapped.value as StreamCallResult<T | CallWithToolsResult<T>>;
         void streamResult.finalResult.then(syncCallerMeta, syncCallerMeta);
 
-        return streamResult;
+        if (deadlineTimer === undefined) return streamResult;
+
+        // As in `call()`. A joined stream has no chain of its own, so it waits on the shared one.
+        // A `wrap` may return a rerun's stream instead, which carries no `cache`.
+        const content =
+          wrapped.cache === 'join'
+            ? contentGate(metaHolder).promise
+            : contentOf(wrapped.meta, wrapped.value);
+
+        if (content) {
+          const timer = deadlineTimer;
+          deadlineTimer = undefined;
+          const ended = streamResult.finalResult.catch(() => {});
+          void Promise.race([content, ended]).then(() => clearTimeout(timer));
+        }
+
+        return stampStreamDeadline(streamResult, participantSignal) as StreamCallResult<
+          T | CallWithToolsResult<T>
+        >;
       }
 
       syncCallerMeta();

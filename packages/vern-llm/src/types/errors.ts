@@ -405,7 +405,22 @@ export interface LLMErrorOptions {
   attempts?: RetryAttempt[];
 }
 
+/** Shared by every copy of this class, so the CommonJS and ES module builds recognize each other's. */
+const LLM_ERROR_BRAND = Symbol.for('vern-llm.LLMError');
+
 export class LLMError extends Error {
+  static {
+    Object.defineProperty(this.prototype, LLM_ERROR_BRAND, { value: true });
+  }
+
+  /** Makes `instanceof LLMError` accept an error from another copy of this class. */
+  static [Symbol.hasInstance](value: unknown): boolean {
+    // A subclass keeps the ordinary prototype check.
+    if (this !== LLMError) return Function.prototype[Symbol.hasInstance].call(this, value);
+
+    return typeof value === 'object' && value !== null && LLM_ERROR_BRAND in value;
+  }
+
   public status?: number;
   public issues?: unknown;
   public cause?: unknown;

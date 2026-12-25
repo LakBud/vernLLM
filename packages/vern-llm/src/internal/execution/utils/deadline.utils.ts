@@ -1,5 +1,7 @@
 import { LLMError } from '../../../types/errors.js';
 
+import type { StreamChunk } from '../../../types/stream.js';
+
 /**
  * Identity, not a message: never read for its text, only compared by
  * reference in `stampDeadlineCode`, so it can't collide with a reason a
@@ -70,4 +72,48 @@ export function stampDeadlineCode(error: unknown, signal: AbortSignal | undefine
   }
 
   return error;
+}
+
+/**
+ * `stream` with the deadline code on whatever `signal`'s deadline ends it with. Its other fields
+ * stay, and its iterator can do what the source's can.
+ */
+export function stampStreamDeadline<
+  T,
+  S extends { chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> },
+>(stream: S, signal: AbortSignal | undefined): S {
+  const rethrow = (error: unknown): never => {
+    throw stampDeadlineCode(error, signal);
+  };
+
+  const finalResult = stream.finalResult.catch(rethrow);
+  // Observed for a caller that only reads `chunks`.
+  finalResult.catch(() => {});
+
+  const chunks: AsyncIterable<StreamChunk> = {
+    [Symbol.asyncIterator]() {
+      const source = stream.chunks[Symbol.asyncIterator]() as AsyncIterator<StreamChunk> &
+        Partial<AsyncIterable<StreamChunk>>;
+      const iterator: AsyncIterator<StreamChunk> & Partial<AsyncIterable<StreamChunk>> = {
+        // Awaited, since a `wrap` may supply chunks whose `next` answers without a promise.
+        next: async () => {
+          try {
+            return await source.next();
+          } catch (error) {
+            return rethrow(error);
+          }
+        },
+      };
+
+      if (source.return) iterator.return = source.return.bind(source);
+      if (source.throw) iterator.throw = source.throw.bind(source);
+      if (source[Symbol.asyncIterator]) {
+        iterator[Symbol.asyncIterator] = () => iterator as AsyncIterator<StreamChunk>;
+      }
+
+      return iterator;
+    },
+  };
+
+  return { ...stream, chunks, finalResult };
 }

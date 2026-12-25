@@ -3,12 +3,10 @@ import { ATTR, ERROR_CODE_FALLBACK_EXHAUSTED, ERROR_TYPE_OTHER, VERNLLM_ATTR } f
 
 import type { Attributes } from '@opentelemetry/api';
 
-// Errors are recognised by shape, never with `instanceof` or `isLLMError`. vern-llm ships an ESM
-// and a CJS build with a separate `LLMError` class each, so a single install can still hold two
-// classes: an app that builds its VernLLM through ESM while this package is loaded through
-// `require` (or the reverse), or a bundler that resolves different conditions for each. A second
-// nested copy of vern-llm does the same. A class check would then fail for every real error and
-// report all of them as `_OTHER`, silently losing the error type and status.
+// Errors are recognised by shape, never with `instanceof` or `isLLMError`. One install can hold
+// several copies of vern-llm: its ESM and CJS builds, or a nested dependency. Newer copies recognize
+// each other's `LLMError`, but an older one does not. A class check would then fail for every real
+// error and report all of them as `_OTHER`, silently losing the error type and status.
 
 interface LLMErrorLike {
   name: 'LLMError';

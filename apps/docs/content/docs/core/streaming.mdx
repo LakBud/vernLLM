@@ -210,7 +210,8 @@ stream rather than the whole response:
     Treated like any other transient failure: retried per the configured backoff policy, then falls
     back to the next target. This holds even after a keep-alive ping has opened the stream, so
     `chunks` and `finalResult` quietly follow whichever attempt produces content. A stream that ends
-    with only pings is an empty response and is retried too.
+    with only pings is an empty response and is retried too. It fails as `empty_response`, and any
+    usage it reported reaches `onUsageFailure`.
   </Card>
   <Card title="Failure after content">
     Not retried. Once chunks have started arriving, the caller may already be rendering them, so
@@ -313,7 +314,7 @@ idle-timeout clock on them. They carry no content, so nothing is surfaced to `ch
 `finalResult`.
 
 A ping counts as the stream opening, so `call()` resolves on it and a long thinking phase stays
-outside `timeoutMs`. Until the first content chunk, a failure still retries and falls back, and
+outside `timeoutMs`, though not outside `deadlineMs`. Until the first content chunk, a failure still retries and falls back, and
 `meta.current` is updated in place if a different target ends up answering.
 
 ## Caching a streaming call

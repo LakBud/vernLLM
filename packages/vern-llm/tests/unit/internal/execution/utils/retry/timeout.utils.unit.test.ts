@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -187,5 +188,18 @@ describe('withChunkIdleTimeout', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('withTimeout listeners', () => {
+  it('leaves none behind on a signal that outlives many calls', async () => {
+    const { signal } = new AbortController();
+
+    await withTimeout(async () => 'ok', 1_000, signal);
+    await expect(
+      withTimeout(async () => Promise.reject(new Error('down')), 1_000, signal),
+    ).rejects.toThrow('down');
+
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
   });
 });

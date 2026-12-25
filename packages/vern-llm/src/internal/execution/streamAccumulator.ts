@@ -1,6 +1,7 @@
 import { LLMError } from '../../types/errors.js';
 import { raceAbort } from '../cache/utils/sharedAbort.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
+import { stampDeadlineCode } from './utils/deadline.utils.js';
 import { normalizeError } from './utils/errors.utils.js';
 import { withChunkIdleTimeout } from './utils/retry/retry.utils.js';
 import { createBackpressureChannel } from './utils/stream/chunkBuffer.utils.js';
@@ -189,6 +190,8 @@ export function buildStreamResult<T>(
       if (signal?.aborted && accumulation.finished) return complete();
 
       const normalized = normalizeError(error, signal, undefined, maxRetryAfterMs);
+      // A deadline can still end this stream, while a `wrap` is working before the call returns.
+      stampDeadlineCode(normalized, signal);
 
       try {
         options.onStreamFailure(normalized, accumulation.usage);
