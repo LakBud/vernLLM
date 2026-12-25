@@ -6,6 +6,8 @@ export interface Bucket {
   rateMode: 'permin' | 'lease';
   /** The AIMD ceiling key, rpm bucket only. Never expires, same cluster slot as the bucket. */
   capKey?: string;
+  /** `minCapacity` and `maxCapacity`, which the ceiling is held inside. Set with `capKey`. */
+  bounds?: [number, number];
 }
 
 export interface BuildBucketsOptions {
@@ -13,8 +15,8 @@ export interface BuildBucketsOptions {
   maxConcurrent?: number;
   requestsPerMinute?: number;
   tokensPerMinute?: number;
-  /** Set when AIMD resizes the rpm bucket. Its start is clamped to maxCapacity. */
-  aimd?: { maxCapacity: number };
+  /** Set when AIMD resizes the rpm bucket. Its start is moved inside these bounds. */
+  aimd?: { minCapacity: number; maxCapacity: number };
 }
 
 export interface BuiltBuckets {
@@ -38,15 +40,18 @@ export function buildBuckets(options: BuildBucketsOptions): BuiltBuckets {
   }
 
   if (options.requestsPerMinute) {
+    const { aimd, requestsPerMinute } = options;
     const key = `${options.keyPrefix}:rpm`;
     rpmBucket = {
       reason: 'rpm',
       key,
-      initialCapacity: options.aimd
-        ? Math.min(options.requestsPerMinute, options.aimd.maxCapacity)
-        : options.requestsPerMinute,
+      initialCapacity: aimd
+        ? Math.min(Math.max(requestsPerMinute, aimd.minCapacity), aimd.maxCapacity)
+        : requestsPerMinute,
       rateMode: 'permin',
-      ...(options.aimd ? { capKey: sameSlotKey(key, ':aimd') } : {}),
+      ...(aimd
+        ? { capKey: sameSlotKey(key, ':aimd'), bounds: [aimd.minCapacity, aimd.maxCapacity] }
+        : {}),
     };
     buckets.push(rpmBucket);
   }

@@ -163,7 +163,6 @@ export function redisRateLimit(
         const { avail, cap } = await ops.read(bucket).catch((error: unknown) => {
           throw toRedisError('readState', error);
         });
-        snapshots.observe(bucket, avail, cap);
         setStateField(state, bucket, avail, cap);
       }
 
