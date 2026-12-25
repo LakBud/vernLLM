@@ -13,6 +13,9 @@ release that reservation when a call fails after reservation succeeded.
 - `signal` is the caller-supplied `AbortSignal`, when one was provided.
 - A successful reservation is refunded if the request is aborted before the wrapped operation starts.
 - If `reserveUsage` fails, no refund is performed because no reservation was created.
+- In `cachedCall`, the caller that started a shared request is not refunded if it leaves while the
+  request still answers others. A caller that joined it is refunded as soon as it leaves. See
+  [Caching](/docs/core/caching#concurrent-misses-are-coalesced).
 
 ```ts title="budget-reservation-setup.ts"
 const llm = new VernLLM({

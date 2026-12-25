@@ -53,7 +53,8 @@ description: Symptoms and fixes for missing records, empty percentiles, absent t
 
 The logger caught a failure in one of its own steps, or in a callback you gave it, logged it, and
 carried on, so the call itself was unaffected. The line is `[VernLLM] logger: <operation> failed`
-with `message` and `stack`. The operation says where:
+with `message` and `stack`. A failing sink, `onSummary`, enricher or dimension is logged once each.
+The operation says where:
 
 | Operation                                                                     | Where                                                     |
 | ----------------------------------------------------------------------------- | --------------------------------------------------------- |

@@ -1,4 +1,4 @@
-import { isToolCallResult } from 'vern-llm';
+import { isToolCallResult, type FinishReason } from 'vern-llm';
 
 import { isNonEmpty, stringify, stringifyWithinRedacted, toArguments } from './json.utils.js';
 import { createTextPiece } from './textPiece.utils.js';
@@ -17,15 +17,31 @@ function unwrapContent(value: unknown): unknown {
   return value;
 }
 
+/** VernLLM's finish reasons that the GenAI conventions name differently. */
+const SPEC_FINISH_REASONS: Partial<Record<FinishReason, string>> = {
+  tool_calls: 'tool_call',
+  guardrail: 'content_filter',
+};
+
 /**
- * The result as `gen_ai.output.messages`. The spec requires a finish reason on every message
- * and VernLLM does not expose the provider's, so it is inferred: `tool_call` for a tool call
- * result and `stop` otherwise.
+ * The finish reason for the message. A provider that reports none leaves it to the answer's shape.
+ * A plain answer can end in `tool_calls` when a forced tool carried structured output, which to the
+ * caller is a normal stop.
+ */
+function finishReasonOf(reason: FinishReason | undefined, toolCall: boolean): string {
+  if (toolCall && (reason === undefined || reason === 'stop')) return 'tool_call';
+  if (reason === undefined || (!toolCall && reason === 'tool_calls')) return 'stop';
+  return SPEC_FINISH_REASONS[reason] ?? reason;
+}
+
+/**
+ * The result as `gen_ai.output.messages`. The spec requires a finish reason on every message.
  */
 export function serializeOutput(
   value: unknown,
   capture: ResolvedCapture,
   guard: Guard,
+  reason?: FinishReason,
 ): string | undefined {
   // Worked out once, since the builder below can run several times while fitting.
   const answer = unwrapContent(value);
@@ -36,7 +52,6 @@ export function serializeOutput(
   return stringifyWithinRedacted(capture.maxLength, (budget, redacted) => {
     const piece = createTextPiece(capture, guard, budget, redacted);
     const parts: Part[] = [];
-    let finishReason = 'stop';
 
     const addText = (text: string): void => {
       const cut = piece(text);
@@ -44,7 +59,6 @@ export function serializeOutput(
     };
 
     if (toolCall) {
-      finishReason = 'tool_call';
       if (typeof answer.content === 'string') addText(answer.content);
 
       for (const [index, call] of answer.toolCalls.entries()) {
@@ -62,6 +76,6 @@ export function serializeOutput(
       else addText(plainText);
     }
 
-    return [{ role: 'assistant', parts, finish_reason: finishReason }];
+    return [{ role: 'assistant', parts, finish_reason: finishReasonOf(reason, toolCall) }];
   });
 }

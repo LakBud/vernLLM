@@ -133,10 +133,7 @@ export function loggerMiddleware(options?: LoggerMiddlewareOptions): LoggerMiddl
         'handleEvent',
         () => {
           const recorder = ctx?.state.get(recorderKey);
-          if (recorder) {
-            applyEvent(recorder, event, config.keepCustomEvent);
-            return;
-          }
+          if (recorder && applyEvent(recorder, event, config.keepCustomEvent)) return;
 
           if (event.kind === 'circuit_state') {
             const { entry, level } = toBreakerEntry(event);

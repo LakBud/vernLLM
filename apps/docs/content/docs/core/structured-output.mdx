@@ -60,6 +60,9 @@ const result = await llm.call({
   error object, without burning a retry.
 </Callout>
 
+With redaction from `vern-llm-guard`, a `schema` sees
+[tokens instead of the real values](/docs/extensions/guard/features/redaction#what-a-schema-sees).
+
 <Callout type="info">
   `schema` turns JSON on by itself. With `tools` it does not, since forcing JSON next to tool calls
   is unreliable, so set `jsonMode: true` or `jsonSchema` as well. A `schema` that nothing would
