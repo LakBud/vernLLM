@@ -398,6 +398,60 @@ describe('Anthropic stop reasons that fail a call (real @anthropic-ai/sdk client
       expect(failures).toMatchObject([{ usage: { promptTokens: 12 }, error: { code } }]);
     });
 
+    it.each([
+      ['max_tokens', 'response_truncated'],
+      ['model_context_window_exceeded', undefined],
+    ])('fails a stream cut off at %s after part of its input', async (stopReason, code) => {
+      const lenient = vi.fn(parseJson);
+      const { llm, streamed, failures } = await structured(
+        [
+          {
+            raw: sseRaw([
+              {
+                event: 'message_start',
+                data: { type: 'message_start', message: { usage: { input_tokens: 12 } } },
+              },
+              {
+                event: 'content_block_start',
+                data: { type: 'content_block_start', index: 0, content_block: toolUse({}) },
+              },
+              {
+                event: 'content_block_delta',
+                data: {
+                  type: 'content_block_delta',
+                  index: 0,
+                  delta: { type: 'input_json_delta', partial_json: '{"headline":"Half a"' },
+                },
+              },
+              {
+                event: 'message_delta',
+                data: {
+                  type: 'message_delta',
+                  delta: { stop_reason: stopReason, stop_sequence: null },
+                  usage: { output_tokens: 6 },
+                },
+              },
+              { event: 'message_stop', data: { type: 'message_stop' } },
+            ]),
+          },
+        ],
+        { model: 'claude-test', maxRetries: 2, parseJson: lenient },
+      );
+
+      const { finalResult } = await llm.call({
+        userContent: 'hi',
+        jsonSchema: summarySchema,
+        stream: true,
+      });
+
+      await expect(finalResult).rejects.toMatchObject({ type: 'parse', code });
+      expect(lenient).not.toHaveBeenCalled();
+      expect(streamed).not.toHaveBeenCalled();
+      expect(server?.requests).toHaveLength(1);
+      expect(llm.getCircuitState()).toBe('closed');
+      expect(failures).toMatchObject([{ usage: { promptTokens: 12 }, error: { code } }]);
+    });
+
     it('is still used for an answer that was not cut off', async () => {
       const lenient = vi.fn(parseJson);
       const { llm } = await structured(

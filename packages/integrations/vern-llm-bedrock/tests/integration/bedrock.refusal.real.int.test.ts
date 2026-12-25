@@ -388,6 +388,52 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
       expect(failures).toMatchObject([{ usage: { promptTokens: 12 }, error: { code } }]);
     });
 
+    it.each([
+      ['max_tokens', 'response_truncated'],
+      ['model_context_window_exceeded', undefined],
+    ])('fails a stream cut off at %s after part of its input', async (stopReason, code) => {
+      const lenient = vi.fn(parseJson);
+      const { llm, streamed, failures } = await structured(
+        [
+          {
+            raw: await bedrockEventStreamRaw([
+              { eventType: 'messageStart', payload: { role: 'assistant' } },
+              {
+                eventType: 'contentBlockStart',
+                payload: {
+                  contentBlockIndex: 0,
+                  start: { toolUse: { toolUseId: 'tu_1', name: 'Summary' } },
+                },
+              },
+              {
+                eventType: 'contentBlockDelta',
+                payload: {
+                  contentBlockIndex: 0,
+                  delta: { toolUse: { input: '{"headline":"Half a"' } },
+                },
+              },
+              { eventType: 'messageStop', payload: { stopReason } },
+              { eventType: 'metadata', payload: { usage } },
+            ]),
+          },
+        ],
+        { model: 'anthropic.claude-test', maxRetries: 2, parseJson: lenient },
+      );
+
+      const { finalResult } = await llm.call({
+        userContent: 'hi',
+        jsonSchema: summarySchema,
+        stream: true,
+      });
+
+      await expect(finalResult).rejects.toMatchObject({ type: 'parse', code });
+      expect(lenient).not.toHaveBeenCalled();
+      expect(streamed).not.toHaveBeenCalled();
+      expect(server?.requests).toHaveLength(1);
+      expect(llm.getCircuitState()).toBe('closed');
+      expect(failures).toMatchObject([{ usage: { promptTokens: 12 }, error: { code } }]);
+    });
+
     it('is still used for an answer that was not cut off', async () => {
       const lenient = vi.fn(parseJson);
       const { llm } = await structured(

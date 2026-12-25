@@ -116,8 +116,8 @@ then fails to parse becomes a retryable `response_truncated` error. Set
 [that code](/docs/core/error-handling#error-codes).
 
 Set `incomplete: true` on the choice, or on a stream's `finish` chunk, when you know structured
-output was cut off. A choice then fails without reaching `parseJson`. A stream only fails on it when
-no content arrived.
+output was cut off. The call then fails without reaching `parseJson`. On a stream that already sent
+content, only `finalResult` rejects.
 
 This is what `fromFetch`, `fromAnthropic`, `fromGemini`, and `fromBedrock` each compile down to
 internally. Implementing it directly is more work than `fromFetch`, but avoids the intermediate

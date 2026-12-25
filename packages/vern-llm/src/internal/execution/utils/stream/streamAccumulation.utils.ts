@@ -26,6 +26,7 @@ export interface StreamAccumulation {
     thinking: ThinkingBlock[] | undefined;
     finishReason: FinishReason | undefined;
     schemaFailed: boolean;
+    incomplete: boolean;
   };
 }
 
@@ -45,6 +46,7 @@ export function createStreamAccumulation(
   let usage: TokenUsage | undefined;
   let finish: string | undefined;
   let refused = false;
+  let incomplete = false;
 
   return {
     apply(chunk) {
@@ -66,6 +68,7 @@ export function createStreamAccumulation(
           return push({ type: 'usage', usage });
         case 'finish':
           finish = chunk.reason;
+          incomplete = chunk.incomplete === true;
           return undefined;
         case 'refusal':
           refused = true;
@@ -88,6 +91,7 @@ export function createStreamAccumulation(
       thinking: thinking.length ? thinking : undefined,
       finishReason: toFinishReason(finish, refused),
       schemaFailed: isSchemaFailure(finish),
+      incomplete,
     }),
   };
 }

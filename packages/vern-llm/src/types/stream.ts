@@ -167,8 +167,9 @@ export type WireStreamChunk =
       type: 'finish';
       reason: string;
       /**
-       * Set when structured output was cut off. With no content, the call fails as the retryable
-       * `response_truncated`, not as an empty response. Ignored once content has arrived.
+       * Set when structured output was cut off. The call fails before anything is parsed. With no
+       * content it is the retryable `response_truncated`, not an empty response. With content only
+       * `finalResult` rejects, since the chunks have already been sent.
        */
       incomplete?: boolean;
     }

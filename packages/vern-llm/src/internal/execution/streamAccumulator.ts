@@ -58,6 +58,7 @@ export interface StreamAccumulatorOptions<T> {
     thinking: ThinkingBlock[] | undefined,
     finishReason: FinishReason | undefined,
     schemaFailed: boolean,
+    incomplete: boolean,
   ) => T | CallWithToolsResult<T>;
 }
 
@@ -217,7 +218,7 @@ export function buildStreamResult<T>(
     }
 
     try {
-      const { text, wireToolCalls, usage, thinking, finishReason, schemaFailed } =
+      const { text, wireToolCalls, usage, thinking, finishReason, schemaFailed, incomplete } =
         accumulation.result();
       const finalized = options.finalize(
         text,
@@ -226,6 +227,7 @@ export function buildStreamResult<T>(
         thinking,
         finishReason,
         schemaFailed,
+        incomplete,
       );
 
       resolveFinal(finalized);

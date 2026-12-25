@@ -201,7 +201,15 @@ export async function executeStreamCall<T>(
 
         releaseAtOpen?.(env.usageReporter.actualTokensFor(usage));
       },
-      finalize: (textAcc, wireToolCalls, usage, thinking, finishReason, schemaFailed) => {
+      finalize: (
+        textAcc,
+        wireToolCalls,
+        usage,
+        thinking,
+        finishReason,
+        schemaFailed,
+        incomplete,
+      ) => {
         const actualTokens = env.usageReporter.actualTokensFor(usage);
 
         try {
@@ -219,6 +227,7 @@ export async function executeStreamCall<T>(
             thinking,
             undefined,
             schemaFailed,
+            incomplete,
           );
 
           releaseAtOpen?.(actualTokens, true);
