@@ -37,7 +37,11 @@ function target(kind: Kind, { down = false, stream = false } = {}) {
   return { client, calls: mock.calls };
 }
 
-function pair(first: Kind, second: Kind, options: { firstDown: boolean; stream?: boolean }) {
+function pair(
+  first: Kind,
+  second: Kind,
+  options: { firstDown: boolean; stream?: boolean; cache?: InMemoryCacheAdapter },
+) {
   const primary = target(first, { down: options.firstDown, stream: options.stream });
   const fallback = target(second, { stream: options.stream });
   const llm = new VernLLM({
@@ -46,6 +50,7 @@ function pair(first: Kind, second: Kind, options: { firstDown: boolean; stream?:
     model: 'a',
     maxRetries: 0,
     fallback: { name: 'fallback', client: fallback.client, model: 'b' },
+    cache: options.cache,
   });
 
   return { llm, primary, fallback };
@@ -358,14 +363,15 @@ describe('a schema with no `safeParse`', () => {
   });
 
   const run = async (params: object, cached: boolean) => {
+    const cache = new InMemoryCacheAdapter();
+    const get = vi.spyOn(cache, 'get');
     const { llm, primary, fallback } = pair('json', 'json', {
       firstDown: true,
       stream: (params as CallParams).stream,
+      cache,
     });
     const reserveUsage = vi.fn();
     const refundUsage = vi.fn();
-    const cache = new InMemoryCacheAdapter();
-    const get = vi.spyOn(cache, 'get');
     const call = { userContent: 'Who?', ...params } as CallParams;
     const made = cached
       ? llm.cachedCall({ cacheKey: 'k', ttl: 60, call, reserveUsage, refundUsage })
