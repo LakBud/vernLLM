@@ -228,3 +228,121 @@ it('converts a schema once', () => {
   expect(deriveJsonSchema(schema)).toBe(deriveJsonSchema(schema));
   expect(input).toHaveBeenCalledExactlyOnceWith({ target: 'draft-2020-12' });
 });
+
+describe('deriveJsonSchema, a root that is a reference', () => {
+  const object = { type: 'object', properties: { a: { type: 'string' } }, required: ['a'] };
+  const closed = { ...object, additionalProperties: false };
+  const from = (root: object) => made(source(() => root as Record<string, unknown>));
+
+  it('takes the root from the schema a Zod `id` points at', () => {
+    expect(made(z.object({ a: z.string() }).meta({ id: 'Answer' }))).toEqual(closed);
+  });
+
+  it.each(['$defs', 'definitions'])('follows a chain of references in `%s`', (key) => {
+    const root = { $ref: `#/${key}/A`, [key]: { A: { $ref: `#/${key}/B` }, B: object } };
+
+    expect(from(root)).toEqual(closed);
+  });
+
+  it.each([
+    ['a slash', 'a/b', 'a~1b'],
+    ['a tilde', 'a~b', 'a~0b'],
+    ['a percent encoded space', 'a b', 'a%20b'],
+    ['a name that holds `%20` as written', 'a%20b', 'a%20b'],
+    ['a lone percent sign', '100%', '100%'],
+    ['`__proto__`', '__proto__', '__proto__'],
+    ['`constructor`', 'constructor', 'constructor'],
+  ])('reads %s in the name', (_label, name, token) => {
+    const $defs = Object.fromEntries([[name, object]]);
+
+    expect(from({ $ref: `#/$defs/${token}`, $defs })).toEqual(closed);
+  });
+
+  it('keeps the definitions something still refers to, `__proto__` among them', () => {
+    const inner = { type: 'string' };
+    const $defs = Object.fromEntries<object>([
+      ['Root', { type: 'object', properties: { a: { $ref: '#/definitions/__proto__' } } }],
+    ]);
+    const definitions = Object.fromEntries([['__proto__', inner]]);
+    const schema = from({ $ref: '#/$defs/Root', $defs, definitions })!;
+
+    expect(schema.properties).toEqual({ a: { $ref: '#/$defs/__proto__' } });
+    expect(Object.entries(schema.$defs as object)).toEqual([['__proto__', inner]]);
+  });
+
+  it('keeps what stands next to the reference', () => {
+    const root = {
+      $ref: '#/$defs/A',
+      type: 'object',
+      description: 'outer',
+      $defs: { A: { ...object, description: 'inner' } },
+    };
+
+    expect(from(root)).toEqual({ ...closed, description: 'outer' });
+  });
+
+  it.each([
+    ['a name it does not define', { $ref: '#/$defs/B', $defs: { A: object } }, 'not define'],
+    ['an inherited name', { $ref: '#/$defs/toString', $defs: {} }, 'not define'],
+    ['no definitions at all', { $ref: '#/$defs/A' }, 'not define'],
+    ['another document', { $ref: 'https://a.test/s.json' }, 'not define'],
+    ['the root itself', { $ref: '#' }, 'recursive'],
+    ['a chain that loops', { $ref: '#/$defs/A', $defs: { A: { $ref: '#/$defs/A' } } }, 'recursive'],
+    ['a definition that is no object', { $ref: '#/$defs/A', $defs: { A: true } }, 'not an object'],
+    [
+      'two sets of properties',
+      { $ref: '#/$defs/A', properties: { b: { type: 'string' } }, $defs: { A: object } },
+      'two different `properties`',
+    ],
+    [
+      'one name in both sets of definitions',
+      {
+        $ref: '#/$defs/A',
+        $defs: { A: { type: 'object', properties: { x: { $ref: '#/definitions/A' } } } },
+        definitions: { A: object },
+      },
+      'x has two `A`',
+    ],
+  ])('refuses %s', (_label, root, reason) => {
+    const result = deriveJsonSchema(source(() => root as Record<string, unknown>));
+
+    expect(result.jsonSchema).toBeUndefined();
+    expect(result.reason).toContain(reason);
+  });
+
+  it('refuses a recursive schema that leads back to the root', () => {
+    const node: z.ZodType = z
+      .object({
+        get next() {
+          return node.optional();
+        },
+      })
+      .meta({ id: 'RecursiveNode' });
+
+    expect(deriveJsonSchema(node).reason).toContain('next is recursive');
+  });
+});
+
+describe('deriveJsonSchema, a reference that reads two ways', () => {
+  const object = (name: string) => ({
+    type: 'object',
+    properties: { [name]: { type: 'string' } },
+    required: [name],
+  });
+  const from = (root: object) => deriveJsonSchema(source(() => root as Record<string, unknown>));
+
+  it('takes the name as written over the percent decoded one', () => {
+    const $defs = { 'a b': object('decoded'), 'a%20b': object('written') };
+
+    expect(from({ $ref: '#/$defs/a%20b', $defs }).jsonSchema?.schema.required).toEqual(['written']);
+  });
+
+  it.each([false, true, null, 'text', []])(
+    'refuses a root that points at %j, whatever stands next to it',
+    (target) => {
+      const root = { $ref: '#/$defs/A', ...object('a'), $defs: { A: target } };
+
+      expect(from(root).reason).toContain('not an object');
+    },
+  );
+});

@@ -3,6 +3,7 @@ import {
   assertSerializable,
   buildResponseFormat,
   buildWireToolChoice,
+  layerReasoning,
   turnToWireMessages,
   unbuildableRequest,
   validateHistory,
@@ -82,10 +83,10 @@ export class RequestBuilder {
 
     const temperature =
       params.temperature === undefined ? this.defaultTemperature : params.temperature;
-    const reasoningEffort =
-      params.reasoningEffort === undefined ? this.defaultReasoningEffort : params.reasoningEffort;
-    const budgetTokens =
-      params.budgetTokens === undefined ? this.defaultBudgetTokens : params.budgetTokens;
+    const { reasoningEffort, budgetTokens } = layerReasoning(params, {
+      reasoningEffort: this.defaultReasoningEffort,
+      budgetTokens: this.defaultBudgetTokens,
+    });
 
     validateTools(tools, toolChoice);
 

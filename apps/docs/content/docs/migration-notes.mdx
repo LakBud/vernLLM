@@ -7,6 +7,46 @@ icon: TriangleAlert
 This page tracks breaking changes across `VernLLM` releases. Most releases are additive, this
 page only covers the ones that aren't.
 
+## 3.3.0: Settings that could never work now throw
+
+These used to be accepted and now throw `LLMError('invalid_params')`:
+
+| Setting                                                                                                                                                                                      | When it throws                       |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| A `client` with neither `create` nor `createStream`                                                                                                                                          | At construction                      |
+| `NaN` or a non numeric string such as `'30s'` in `timeoutMs`, `chunkIdleTimeoutMs`, `readerStallTimeoutMs`, `baseDelayMs`, `defaultMaxTokens`, `defaultTemperature` or `defaultBudgetTokens` | At construction                      |
+| A negative `defaultMaxTokens`                                                                                                                                                                | At construction                      |
+| A `schema` or `argumentsSchema` without `safeParse`                                                                                                                                          | At the call, before anything is sent |
+
+The client must be complete when it is passed in. One whose `chat` is assigned later now throws.
+
+Check settings read from the environment: `Number(process.env.X)` is `NaN` when `X` is unset. A
+`NaN` timeout used to mean no timeout, so remove it or pass `0`. A tool with such an
+`argumentsSchema` is rejected even if the model never calls it. See
+[Using other validators](/docs/customization/schema#using-other-validators).
+
+## 3.3.0: The closest reasoning setting wins
+
+`reasoningEffort` and `budgetTokens` now count as one setting across the call, the fallback target
+and the instance. Before, they resolved apart, so an inherited setting could beat a closer one.
+Claude with a manual budget and Gemini 2.5 preferred an inherited budget over a closer effort.
+OpenAI, Gemini 3 and Claude with adaptive thinking preferred an inherited effort over a closer
+budget.
+
+```ts
+const llm = new VernLLM({ client, model, defaultBudgetTokens: 30_000 });
+
+// Before: Claude with a manual budget and Gemini 2.5 got 30000 tokens. Now all get effort 'low'.
+await llm.call({ userContent, reasoningEffort: 'low' });
+```
+
+The same holds for `budgetTokens` over an inherited effort, and for a fallback's own defaults over
+the primary's. To send both, set both at the same level.
+
+With a budget default, a call's `reasoningEffort: 'high'` now asks for that effort's own budget, so
+on Claude models with manual thinking it can throw `thinking_budget` when `maxTokens` is not above
+it, as it already did without the default.
+
 ## 3.3.0: Calls return text by default
 
 `jsonMode` used to be on by default, but only on providers with a JSON mode. The same call returned

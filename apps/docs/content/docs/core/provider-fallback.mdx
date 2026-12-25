@@ -59,6 +59,7 @@ interface FallbackTarget {
 
   // Every field below falls back to the parent instance's own option
   // when omitted. circuitBreaker and rateLimit are never inherited.
+  // Setting either reasoning default stops both from being inherited.
   maxRetries?: number;
   timeoutMs?: number;
   chunkIdleTimeoutMs?: number;

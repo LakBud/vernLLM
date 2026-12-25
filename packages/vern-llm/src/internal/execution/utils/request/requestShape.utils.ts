@@ -60,14 +60,50 @@ const CALL_FIELDS = Object.keys({
 
 /**
  * `params` with its own copy of `history`, so what the caller does to theirs can't reach a retry. A
- * class instance becomes a plain object, so the copies made later keep all of it.
+ * class instance becomes a plain object, so the copies made later keep all of it. Every call passes
+ * through here before anything is reserved, read from the cache or sent, so a schema that could
+ * never run is rejected here too.
  */
-export function withOwnHistory<P extends Pick<CallParams<unknown>, 'history'>>(params: P): P {
+export function withOwnHistory<P extends Pick<CallParams<unknown>, 'history' | 'schema' | 'tools'>>(
+  params: P,
+): P {
   const own = isPlain(params) ? params : readFields(params);
+  assertRunnableSchemas(own);
   // History may come from untyped code. A malformed one is left for the request to reject.
   if (!Array.isArray(own.history)) return own;
 
   return { ...own, history: own.history.map(copyTurn) };
+}
+
+/**
+ * Throws `invalid_params` for a `schema` or `argumentsSchema` without `safeParse`, such as a raw
+ * ArkType, Valibot or TypeBox schema. Left alone it fails only once the answer is paid for.
+ */
+function assertRunnableSchemas(params: Pick<CallParams<unknown>, 'schema' | 'tools'>) {
+  // Reading them runs the caller's getters, which may throw.
+  try {
+    const { schema, tools } = params;
+    assertSafeParse(schema, '`schema`');
+
+    if (!Array.isArray(tools)) return;
+    for (const tool of tools) {
+      assertSafeParse(tool?.argumentsSchema, `\`argumentsSchema\` of tool "${tool?.name}"`);
+    }
+  } catch (error) {
+    throw unbuildableRequest(error);
+  }
+}
+
+function assertSafeParse(schema: unknown, label: string): void {
+  // Falsy is skipped when the answer is checked too. An ArkType schema is a function.
+  if (!schema || typeof (schema as { safeParse?: unknown }).safeParse === 'function') return;
+
+  throw new LLMError(
+    `${label} has no \`safeParse\` method, so the answer could not be checked. Wrap the validator ` +
+      'in `{ safeParse(data) }` returning `{ success, data }` or `{ success, error }`, see ' +
+      'https://vernllm.dev/docs/customization/schema#using-other-validators',
+    'invalid_params',
+  );
 }
 
 /** Whether spreading `value` keeps all of it. A class instance would lose its getters. */
@@ -91,6 +127,29 @@ function readFields<P extends object>(params: P): P {
     fields[key] = typeof value === 'function' ? value.bind(params) : value;
   }
   return fields as P;
+}
+
+/** The two ways to ask for reasoning. `null` asks for none through that field. */
+export interface ReasoningSetting {
+  reasoningEffort?: CallParams['reasoningEffort'];
+  budgetTokens?: CallParams['budgetTokens'];
+}
+
+/**
+ * `own` over `inherited`. Setting either field replaces both inherited ones, since adapters prefer
+ * their native field and an inherited one would win. `null` clears its own field only.
+ */
+export function layerReasoning<O extends ReasoningSetting, I extends ReasoningSetting>(
+  own: O,
+  inherited: I,
+) {
+  const replaces = Boolean(own.reasoningEffort) || (own.budgetTokens ?? null) !== null;
+  const rest: ReasoningSetting = replaces ? {} : inherited;
+
+  return {
+    reasoningEffort: own.reasoningEffort === undefined ? rest.reasoningEffort : own.reasoningEffort,
+    budgetTokens: own.budgetTokens === undefined ? rest.budgetTokens : own.budgetTokens,
+  };
 }
 
 /**
