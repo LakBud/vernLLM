@@ -88,6 +88,14 @@ A coalesced caller can fail with `LLMError('quota_exceeded')` if its own reserva
 while the original trigger caller continues with the shared `fn` operation. Successful callers
 still receive the same resolved value or error from the shared operation.
 
+The trigger reserves first, and the others reserve once the shared request has started. If the
+trigger's reservation fails, or it leaves before the request starts, only that caller fails. The next
+one waiting reserves with `coalesced: false` and runs its own `call`. So one caller over budget
+never fails the rest, and each request is reserved in full exactly once.
+
+If the trigger leaves after the request started, its reservation is kept while other callers still
+get the answer. It is refunded if the request fails, or if they all leave too.
+
 </Callout>
 
 <Callout type="warn">
@@ -96,6 +104,12 @@ still receive the same resolved value or error from the shared operation.
   treated as a miss. `{ hit: true, value: null }` means "we have a cached result, and it's
   `null`." `{ hit: false, value: null }` means "nothing is cached for this key."
 </Callout>
+
+## Answers that are not cached
+
+An answer cut off at the token limit (`finishReason: 'length'`) is returned to every caller that
+waited for it, and is not cached, so the next call asks again. This needs an adapter that reports a
+finish reason.
 
 ## Slow or failing caches
 
@@ -135,9 +149,9 @@ interface CacheAdapter<T = unknown> {
 }
 ```
 
-When present, `resolveKey` runs once at the start of `cachedCall`, before the cache lookup and
-before the in-flight coalescing check. Its return value, not the original `cacheKey`, is what gets
-used for both. This means concurrent calls that `resolveKey` maps to the same string share one
+When present, `resolveKey` runs once per `cachedCall`, before the cache lookup and the in-flight
+coalescing check. Its return value, not the original `cacheKey`, is used for those and for the
+write, also by a rerun. This means concurrent calls that `resolveKey` maps to the same string share one
 in-flight call, the same way exact-match callers already do; without it, two calls that your
 adapter would consider "the same" for lookup purposes could still each trigger their own call if
 they happened to race.
@@ -236,6 +250,10 @@ you can remove the entry manually:
 await llm.deleteCache(`cv:${cvId}`);
 ```
 
+A request still running for the key when it is deleted answers the callers already waiting, but is
+not cached. A later caller starts a new request. This also holds for an adapter without `delete`,
+though an answer already stored stays there. It covers this instance only.
+
 ## `cachedCall`: cached + retried in one call
 
 `cachedCall` combines cache lookup, cache writes, and concurrent miss coalescing with the normal
@@ -251,7 +269,8 @@ level instead.
 A `wrap` with `reruns: true` can run a chain again with
 [`next.again()`](/docs/core/middleware#running-a-chain-again). The main chain stays the cache path
 described above. A rerun is a fresh call for that caller: it never reads the cache or joins a
-shared call, reserves as a full spend, and writes its answer over the cached one.
+shared call, reserves as a full spend, and writes its answer over the cached one, unless it was cut
+off or the key was deleted while it ran.
 
 ### Usage hooks
 

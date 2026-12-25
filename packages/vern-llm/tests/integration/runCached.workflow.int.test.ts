@@ -249,13 +249,12 @@ describe('cachedCall with a slow or dead cache read', () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
-  it('stops a rerun at the deadline while its resolveKey hangs, keeping the first answer', async () => {
+  it('looks the key up once, so a rerun never waits on resolveKey', async () => {
     let lookups = 0;
     const cache: CacheAdapter = {
       get: miss,
       set: async () => {},
-      // cachedCall and the cache path look the key up once each, then the rerun does.
-      resolveKey: (key) => (++lookups > 2 ? never() : Promise.resolve(key)),
+      resolveKey: (key) => (++lookups > 1 ? never() : Promise.resolve(key)),
     };
 
     for (const stream of [false, true]) {
@@ -282,7 +281,7 @@ describe('cachedCall with a slow or dead cache read', () => {
 
       if (typeof result === 'string') expect(result).toBe('first');
       else await expect(result.finalResult).resolves.toBe('first');
-      expect(lookups).toBe(3);
+      expect(lookups).toBe(1);
     }
   });
 
@@ -480,7 +479,11 @@ describe('cachedCall does not wait for a cache write', () => {
     const gate = new Promise<void>((resolve) => (land = resolve));
     const { llm, create } = build({
       get: (key) => inner.get(key),
-      set: (key, value, ttl) => gate.then(() => inner.set(key, value, ttl)),
+      // Only the first write is slow. The next is applied as soon as it is issued.
+      set: (key, value, ttl) =>
+        value === 'first'
+          ? gate.then(() => inner.set(key, value, ttl))
+          : inner.set(key, value, ttl),
       delete: (key) => inner.delete(key),
     });
     await llm.cachedCall(params());
@@ -492,7 +495,9 @@ describe('cachedCall does not wait for a cache write', () => {
     land();
     await deleted;
 
-    expect((await inner.get('k')).value).not.toBe('first');
+    // The answer made after the delete stays, although its write was queued behind the old one.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect((await inner.get('k')).value).toBe('second');
     expect(create).toHaveBeenCalledTimes(2);
   });
 
@@ -998,5 +1003,552 @@ describe('cachedCall serving an answer whose write is pending', () => {
     } finally {
       clone.mockRestore();
     }
+  });
+});
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** A client whose answers are released one by one, plain or streamed. */
+function heldClient() {
+  const calls: Array<{ answer: (text: string, finish?: string) => void; fail: () => void }> = [];
+  const hold = () =>
+    new Promise<{ text: string; finish: string }>((resolve, reject) => {
+      calls.push({
+        answer: (text, finish = 'stop') => resolve({ text, finish }),
+        fail: () => reject(new Error('provider down')),
+      });
+    });
+  const client = {
+    chat: {
+      completions: {
+        create: async () => {
+          const { text, finish } = await hold();
+          return { choices: [{ message: { content: text }, finish_reason: finish }] };
+        },
+        createStream: () => {
+          const answer = hold();
+          return (async function* () {
+            const { text, finish } = await answer;
+            yield { type: 'text-delta' as const, delta: text };
+            yield { type: 'finish' as const, reason: finish };
+          })();
+        },
+      },
+    },
+  };
+
+  return { client, calls };
+}
+
+function held(cache: CacheAdapter = new InMemoryCacheAdapter()) {
+  const { client, calls } = heldClient();
+  const error = vi.fn();
+  const llm = new VernLLM({
+    client,
+    model: 'test',
+    cache,
+    maxRetries: 0,
+    logger: { debug: vi.fn(), warn: vi.fn(), error },
+  });
+
+  return { llm, calls, error };
+}
+
+/** `cachedCall` as plain text, whether it streams or not. */
+async function ask(
+  llm: VernLLM,
+  stream: boolean,
+  extra: Record<string, unknown> = {},
+  call: Record<string, unknown> = {},
+): Promise<string> {
+  const result = await llm.cachedCall({
+    cacheKey: 'k',
+    ttl: 60,
+    ...extra,
+    call: { userContent: 'hi', jsonMode: false, stream, ...call },
+  });
+
+  return typeof result === 'string' ? result : ((await result.finalResult) as string);
+}
+
+/** Usage hooks that log what they were asked, and can be told to fail the reservation. */
+function hooks(name: string, log: string[], overBudget = false) {
+  return {
+    reserveUsage: async ({ coalesced }: { coalesced: boolean }) => {
+      await settle();
+      log.push(`${name} reserve ${coalesced ? 'join' : 'full'}`);
+      if (overBudget) throw new Error(`${name} over budget`);
+    },
+    refundUsage: async ({ coalesced }: { coalesced: boolean }) => {
+      log.push(`${name} refund ${coalesced ? 'join' : 'full'}`);
+    },
+  };
+}
+
+describe.each([
+  ['plain', false],
+  ['streamed', true],
+])('cachedCall, %s: a first caller over budget', (_name, stream) => {
+  const overBudget = { type: 'quota_exceeded' };
+
+  it('fails alone, and the next caller with budget pays for one call', async () => {
+    const { llm, calls } = held();
+    const log: string[] = [];
+    const all = Promise.allSettled([
+      ask(llm, stream, hooks('a', log, true)),
+      ask(llm, false, hooks('b', log, true)),
+      ask(llm, stream, hooks('c', log)),
+      ask(llm, stream, hooks('d', log)),
+    ]);
+
+    await vi.waitFor(() => expect(log).toHaveLength(4));
+    expect(calls).toHaveLength(1);
+    calls[0]!.answer('answer');
+
+    expect(await all).toMatchObject([
+      { status: 'rejected', reason: overBudget },
+      { status: 'rejected', reason: overBudget },
+      { status: 'fulfilled', value: 'answer' },
+      { status: 'fulfilled', value: 'answer' },
+    ]);
+    expect(log).toEqual(['a reserve full', 'b reserve full', 'c reserve full', 'd reserve join']);
+  });
+
+  it('makes no call when every caller is over budget, and leaves the key free', async () => {
+    const { llm, calls } = held();
+    const log: string[] = [];
+
+    const all = await Promise.allSettled([
+      ask(llm, stream, hooks('a', log, true)),
+      ask(llm, stream, hooks('b', log, true)),
+    ]);
+
+    expect(all).toMatchObject([
+      { reason: { message: 'a over budget' } },
+      { reason: { message: 'b over budget' } },
+    ]);
+    expect(calls).toHaveLength(0);
+
+    const next = ask(llm, stream);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.answer('later');
+    await expect(next).resolves.toBe('later');
+  });
+
+  it('never reserves for a caller that leaves while it waits for the first one', async () => {
+    const { llm, calls } = held();
+    const log: string[] = [];
+    let admit!: () => void;
+    const first = ask(llm, stream, {
+      reserveUsage: () => new Promise<void>((resolve) => (admit = resolve)),
+    });
+    await settle();
+    const leaver = new AbortController();
+    const second = ask(llm, stream, { ...hooks('b', log), signal: leaver.signal });
+    await settle();
+
+    leaver.abort();
+    await expect(second).rejects.toMatchObject({ type: 'aborted' });
+    expect(log).toEqual([]);
+
+    admit();
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.answer('answer');
+    await expect(first).resolves.toBe('answer');
+  });
+
+  it('hands over before a slow refund of an abort', async () => {
+    const { llm, calls } = held();
+    const leaver = new AbortController();
+    let admit!: () => void;
+    const first = ask(llm, stream, {
+      signal: leaver.signal,
+      reserveUsage: () => new Promise<void>((resolve) => (admit = resolve)),
+      refundUsage: () => never<void>(),
+    });
+    first.catch(() => {});
+    await settle();
+    const second = ask(llm, stream);
+    await settle();
+
+    leaver.abort();
+    admit();
+
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.answer('answer');
+    await expect(second).resolves.toBe('answer');
+  });
+});
+
+describe.each([
+  ['plain', false],
+  ['streamed', true],
+])('cachedCall, %s: the first caller leaves a running call', (_name, stream) => {
+  async function twoCallers(refund?: () => Promise<void>) {
+    const context = held();
+    const log: string[] = [];
+    const leaver = new AbortController();
+    const mine = hooks('a', log);
+    const first = ask(context.llm, stream, {
+      ...mine,
+      ...(refund && { refundUsage: refund }),
+      signal: leaver.signal,
+    });
+    first.catch(() => {});
+    await vi.waitFor(() => expect(context.calls).toHaveLength(1));
+    const other = new AbortController();
+    const second = ask(context.llm, stream, { ...hooks('b', log), signal: other.signal });
+    second.catch(() => {});
+    await vi.waitFor(() => expect(log).toHaveLength(2));
+
+    leaver.abort();
+    await expect(first).rejects.toMatchObject({ type: 'aborted' });
+
+    return { ...context, log, second, other };
+  }
+
+  const refunds = (log: string[]) => log.filter((line) => line.includes('refund'));
+
+  it('keeps its spend when the call answers for another caller', async () => {
+    const { calls, log, second } = await twoCallers();
+    calls[0]!.answer('answer');
+
+    await expect(second).resolves.toBe('answer');
+    await settle();
+    expect(refunds(log)).toEqual([]);
+  });
+
+  it('is refunded once when the call fails', async () => {
+    const { calls, log, second } = await twoCallers();
+    expect(refunds(log)).toEqual([]);
+    calls[0]!.fail();
+
+    await expect(second).rejects.toMatchObject({ type: 'unknown' });
+    await settle();
+    expect(refunds(log).sort()).toEqual(['a refund full', 'b refund join']);
+  });
+
+  it('is refunded once when everyone else leaves too', async () => {
+    const { log, second, other } = await twoCallers();
+    other.abort();
+
+    await expect(second).rejects.toMatchObject({ type: 'aborted' });
+    await settle();
+    expect(refunds(log).sort()).toEqual(['a refund full', 'b refund join']);
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ['rejects', () => Promise.reject(new Error('ledger down'))],
+    [
+      'throws',
+      () => {
+        throw new Error('ledger down');
+      },
+    ],
+  ])('logs a late refund that %s', async (_label, refund) => {
+    const spy = vi.fn(refund);
+    const { calls, error, second } = await twoCallers(spy);
+    calls[0]!.fail();
+
+    await expect(second).rejects.toMatchObject({ type: 'unknown' });
+    await settle();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      '[VernLLM] refundUsage failed after the shared call',
+      expect.anything(),
+    );
+  });
+});
+
+describe('cachedCall, a stream the first caller breaks out of', () => {
+  it('keeps its spend when another caller gets the answer', async () => {
+    const log: string[] = [];
+    const llm = new VernLLM({
+      client: createMockStreamingClient([
+        () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'text-delta' as const, delta: 'a' };
+            await settle();
+            await settle();
+            yield { type: 'text-delta' as const, delta: 'b' };
+          },
+        }),
+      ]).client,
+      model: 'test',
+      logger: 'silent',
+    });
+    const call = { userContent: 'hi', jsonMode: false, stream: true as const };
+    const first = await llm.cachedCall({ cacheKey: 'k', ttl: 60, ...hooks('a', log), call });
+    const second = await llm.cachedCall({ cacheKey: 'k', ttl: 60, call });
+
+    for await (const chunk of first.chunks) {
+      expect(chunk).toBeDefined();
+      break;
+    }
+
+    await expect(second.finalResult).resolves.toBe('ab');
+    await expect(first.finalResult).rejects.toMatchObject({ type: 'aborted' });
+    expect(log).toEqual(['a reserve full']);
+  });
+});
+
+describe.each([
+  ['plain', false],
+  ['streamed', true],
+])('cachedCall, %s: deleteCache while a call runs', (_name, stream) => {
+  const started = (calls: unknown[], count: number) =>
+    vi.waitFor(() => expect(calls).toHaveLength(count));
+
+  it('gives the old answer to its callers and stores only the new one', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const { llm, calls } = held(inner);
+    const oldFirst = ask(llm, stream);
+    await started(calls, 1);
+    const oldSecond = ask(llm, stream);
+    await settle();
+
+    await llm.deleteCache('k');
+    const fresh = ask(llm, stream);
+    await started(calls, 2);
+    calls[1]!.answer('new');
+    await expect(fresh).resolves.toBe('new');
+    // The old call ends last, so it could land on top.
+    calls[0]!.answer('old');
+
+    await expect(Promise.all([oldFirst, oldSecond])).resolves.toEqual(['old', 'old']);
+    await settle();
+    await expect(inner.get('k')).resolves.toEqual({ hit: true, value: 'new' });
+    await expect(ask(llm, stream)).resolves.toBe('new');
+    expect(calls).toHaveLength(2);
+  });
+
+  it('retires each call that a later delete finds running', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const { llm, calls } = held(inner);
+    const first = ask(llm, stream);
+    await started(calls, 1);
+    await llm.deleteCache('k');
+    const second = ask(llm, stream);
+    await started(calls, 2);
+    await llm.deleteCache('k');
+
+    calls[0]!.answer('one');
+    calls[1]!.answer('two');
+
+    await expect(Promise.all([first, second])).resolves.toEqual(['one', 'two']);
+    await settle();
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+  });
+
+  it('works through a slow resolveKey', async () => {
+    const inner = new InMemoryCacheAdapter();
+    let found!: () => void;
+    let slow = false;
+    const { llm, calls } = held({
+      get: (key) => inner.get(key),
+      set: (key, value, ttl) => inner.set(key, value, ttl),
+      delete: (key) => inner.delete(key),
+      resolveKey: async (key) => {
+        if (slow) await new Promise<void>((resolve) => (found = resolve));
+        return key;
+      },
+    });
+    const old = ask(llm, stream);
+    await started(calls, 1);
+    slow = true;
+    const deleted = llm.deleteCache('k');
+    slow = false;
+    // Finishes while the delete still looks the key up, so the delete removes it.
+    calls[0]!.answer('old');
+    await expect(old).resolves.toBe('old');
+    found();
+    await deleted;
+
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+  });
+
+  it('keeps the old answer out with an adapter that cannot delete', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const { llm, calls } = held({
+      get: (key) => inner.get(key),
+      set: (key, value, ttl) => inner.set(key, value, ttl),
+    });
+    const old = ask(llm, stream);
+    await started(calls, 1);
+    await llm.deleteCache('k');
+    const fresh = ask(llm, stream);
+    await started(calls, 2);
+    calls[1]!.answer('new');
+    calls[0]!.answer('old');
+
+    await expect(Promise.all([old, fresh])).resolves.toEqual(['old', 'new']);
+    await settle();
+    await expect(inner.get('k')).resolves.toMatchObject({ value: 'new' });
+  });
+
+  it('keeps a rerun that was running out of the cache', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const { client, calls } = heldClient();
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      cache: inner,
+      logger: 'silent',
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next) => {
+            await next();
+            return next.again!();
+          },
+        },
+      ],
+    });
+    const result = ask(llm, stream);
+    await started(calls, 1);
+    calls[0]!.answer('first');
+    await started(calls, 2);
+    await llm.deleteCache('k');
+    calls[1]!.answer('rerun');
+
+    await expect(result).resolves.toBe('rerun');
+    await settle();
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+  });
+});
+
+describe.each([
+  ['plain', false],
+  ['streamed', true],
+])('cachedCall, %s: an answer cut off at the token limit', (_name, stream) => {
+  it('reaches every caller and is not cached', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const { llm, calls } = held(inner);
+    const both = Promise.all([ask(llm, stream), ask(llm, stream)]);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.answer('half', 'length');
+
+    await expect(both).resolves.toEqual(['half', 'half']);
+    await settle();
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+  });
+
+  it('is not cached from a rerun either', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const { client, calls } = heldClient();
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      cache: inner,
+      logger: 'silent',
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next) => {
+            await next();
+            return next.again!();
+          },
+        },
+      ],
+    });
+    const result = ask(llm, stream);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.answer('whole');
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    calls[1]!.answer('half', 'length');
+
+    await expect(result).resolves.toBe('half');
+    await settle();
+    // The complete answer of the main chain stays.
+    await expect(inner.get('k')).resolves.toMatchObject({ value: 'whole' });
+  });
+});
+
+describe('cachedCall, a cut off tool result', () => {
+  it('is not cached', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const response = {
+      choices: [
+        {
+          message: {
+            content: null,
+            tool_calls: [
+              { id: '1', type: 'function' as const, function: { name: 'f', arguments: '{}' } },
+            ],
+          },
+          finish_reason: 'length',
+        },
+      ],
+    };
+    const llm = new VernLLM({
+      client: createMockClient([response]).client,
+      model: 'test',
+      cache: inner,
+      logger: 'silent',
+    });
+
+    await llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: {
+        userContent: 'hi',
+        tools: [{ name: 'f', description: 'f', parameters: { type: 'object' } }],
+      },
+    });
+    await settle();
+
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+  });
+});
+
+describe.each([
+  ['plain', false],
+  ['streamed', true],
+])('cachedCall, %s: resolveKey', (_name, stream) => {
+  it('runs once on a miss, a join, a hit and a rerun, and every step uses its key', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const seen: string[] = [];
+    const resolveKey = vi.fn(async (key: string) => `${key}!`);
+    const { client, calls } = heldClient();
+    let rerun = false;
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      logger: 'silent',
+      cache: {
+        get: (key) => (seen.push(key), inner.get(key)),
+        set: (key, value, ttl) => (seen.push(key), inner.set(key, value, ttl)),
+        resolveKey,
+      },
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next) => {
+            const result = await next();
+            return rerun ? next.again!() : result;
+          },
+        },
+      ],
+    });
+
+    const miss = ask(llm, stream);
+    const join = ask(llm, stream);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.answer('one');
+    await expect(Promise.all([miss, join])).resolves.toEqual(['one', 'one']);
+    await expect(ask(llm, stream)).resolves.toBe('one');
+    expect(resolveKey).toHaveBeenCalledTimes(3);
+
+    rerun = true;
+    const again = ask(llm, stream);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    calls[1]!.answer('two');
+    await expect(again).resolves.toBe('two');
+
+    expect(resolveKey).toHaveBeenCalledTimes(4);
+    expect(new Set(seen)).toEqual(new Set(['k!']));
   });
 });

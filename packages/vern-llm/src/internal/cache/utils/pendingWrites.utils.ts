@@ -29,6 +29,14 @@ interface PendingWrite {
   readonly settle: () => void;
 }
 
+/** A call that will store its answer under one key, from when it starts until it has. */
+export interface CallClaim {
+  /** The key was deleted while the call ran, so it must not store its answer or be joined. */
+  retired: boolean;
+  /** Ends the claim, once the call has stored its answer or failed. */
+  close: () => void;
+}
+
 /** Marks a key that may hold a retired answer, until that has expired at the latest. */
 interface SuspectMark {
   until: number;
@@ -84,6 +92,29 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
   /** Every write the cache has not answered yet, also once it is no longer waited on. */
   const running = new Map<string, readonly PendingWrite[]>();
   const suspect = new Map<string, SuspectMark>();
+  /** The calls still running for each key. */
+  const calls = new Map<string, Set<CallClaim>>();
+
+  /** Call when a call for `key` starts, and check `retired` before storing its answer. */
+  function claim(key: string): CallClaim {
+    const open = calls.get(key) ?? new Set<CallClaim>();
+    calls.set(key, open);
+
+    const entry: CallClaim = {
+      retired: false,
+      close: () => {
+        open.delete(entry);
+        if (open.size === 0 && calls.get(key) === open) calls.delete(key);
+      },
+    };
+    open.add(entry);
+    return entry;
+  }
+
+  /** Stops every call now running for `key` from storing its answer. */
+  function retireCalls(key: string): void {
+    for (const entry of calls.get(key) ?? []) entry.retired = true;
+  }
 
   const runningFor = (key: string) => running.get(key) ?? [];
 
@@ -175,17 +206,22 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
   }
 
   /**
-   * Stops serving the answer for `key` and waits for its write, so the key can be deleted after it.
-   * A write that outlasts the wait is removed again when it lands.
+   * Deletes `key`: retires the calls now running for it, stops serving its answer, and calls
+   * `remove` once its write has been waited for. A write that outlasts the wait is removed again
+   * when it lands.
    */
   async function retire(key: string): Promise<void> {
+    retireCalls(key);
     retireRunning(key);
     const write = pending.get(key);
-    if (!write) return;
 
-    write.retired = true;
-    write.answer = undefined;
-    await write.settled;
+    if (write) {
+      write.retired = true;
+      write.answer = undefined;
+      await write.settled;
+    }
+    // In the same turn as the wait ends, so a write queued since is applied after this removal.
+    await remove(key);
   }
 
   /**
@@ -206,5 +242,5 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
     };
   }
 
-  return { track, retire, reader };
+  return { claim, retireCalls, track, retire, reader };
 }
