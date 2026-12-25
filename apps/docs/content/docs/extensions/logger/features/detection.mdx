@@ -39,7 +39,8 @@ and refreshed as the window rotates, so the check costs nothing per call.
 
 Repeated errors become one entry instead of a flood. The first error for a fingerprint, which is
 `provider` plus `type` plus `code`, is written on its own. The rest in that window are counted, and
-one `error_group` entry is written when the window closes:
+one `error_group` entry is written when the window closes. A call that saw a
+[breaker change](#circuit-breaker-changes) is written too, and still counted:
 
 ```json title="error-group.json"
 {
@@ -55,7 +56,7 @@ one `error_group` entry is written when the window closes:
 }
 ```
 
-`count` includes the first error. Only `error` outcomes are grouped: `rejected` and `aborted` calls
+`count` includes every error in the window, the written ones too. Only `error` outcomes are grouped: `rejected` and `aborted` calls
 are not faults, so they never hide one. At most 500 fingerprints are tracked at once, and one past
 that is simply written on its own. Set `errorGrouping: false` to write every error. `dispose()`
 writes any pending group, and after it every error passes on its own.
@@ -63,7 +64,8 @@ writes any pending group, and after it every error passes on its own.
 ## Circuit breaker changes
 
 A breaker changing state during a call is recorded in that call's `breaker` list. A change outside
-any call has no record to join, so it is written as its own `breaker` entry:
+any call, or one that lands after its call was already recorded, has no record to join, so it is
+written as its own `breaker` entry:
 
 ```json title="breaker-entry.json"
 {
@@ -83,8 +85,8 @@ An entry is written at `warn` when the circuit opens and `info` otherwise.
 
 ## Tail sampling
 
-Only plain successes can be dropped. Errors, slow calls, aborts, rejections, and any call that saw a
-breaker change are always kept:
+Sampling only drops plain successes. It keeps every error, slow call, abort, rejection, and call that
+saw a breaker change. [Error groups](#error-groups) and `level` still apply:
 
 ```ts title="detection-sampling.ts"
 loggerMiddleware({

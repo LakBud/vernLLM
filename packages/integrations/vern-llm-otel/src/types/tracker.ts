@@ -2,7 +2,7 @@ import type { Guard } from '../internal/guard.utils.js';
 import type { Metrics } from '../internal/metrics/metrics.utils.js';
 import type { ResolvedConfig } from './resolvedConfig.js';
 import type { Span, Tracer } from '@opentelemetry/api';
-import type { CallResult, PreDispatchContext, WireCallRequest } from 'vern-llm';
+import type { CallResult, FinishReason, PreDispatchContext, WireCallRequest } from 'vern-llm';
 
 /**
  * What the tracker needs from content capture. Kept as an interface so the tracker never
@@ -12,7 +12,7 @@ export interface ContentCapture {
   /** Decides once per call whether content is recorded for it. Must fail closed. */
   decide(ctx: PreDispatchContext, request: Readonly<WireCallRequest>, span: Span): boolean;
   captureInput(span: Span, request: Readonly<WireCallRequest>): void;
-  captureOutput(span: Span, value: unknown): void;
+  captureOutput(span: Span, value: unknown, finishReason?: FinishReason): void;
 }
 
 export interface TrackerDeps {

@@ -8,6 +8,13 @@ export interface Guard {
   <T>(operation: string, fn: () => T, fallback: T): T;
   /** Logs a failure in the same shape without running anything. */
   report(operation: string, error: unknown): void;
+  /** Like calling the guard, but each `operation` is logged once. For the user's callbacks. */
+  once<T>(operation: string, fn: () => T, fallback: T): T;
+  /**
+   * Handles what a callback returned, since nothing waits for it and a rejection nobody handles
+   * ends the process. A rejection is logged once per `operation`. `true` when it was a promise.
+   */
+  watch(operation: string, value: unknown): boolean;
   /** Logs a configuration warning, not a failure. */
   warn(message: string): void;
 }
@@ -38,7 +45,38 @@ export function createGuard(option: LoggerOption | undefined): Guard {
     }
   }) as Guard;
 
+  // Bounded by the callbacks in the options, so it never grows with traffic.
+  const reported = new Set<string>();
+  const reportOnce = (operation: string, error: unknown): void => {
+    if (reported.has(operation)) return;
+    reported.add(operation);
+    report(operation, error);
+  };
+
   guard.report = report;
+  guard.once = (operation, fn, fallback) => {
+    try {
+      return fn();
+    } catch (error) {
+      reportOnce(operation, error);
+      return fallback;
+    }
+  };
+  // Guarded, since a custom thenable can throw from its `then` getter or while the handler is
+  // attached. `then` is read once, so a getter cannot answer differently the second time.
+  guard.watch = (operation, value) =>
+    guard.once(
+      operation,
+      () => {
+        const then: unknown = (value as { then?: unknown } | null | undefined)?.then;
+        if (typeof then !== 'function') return false;
+        (then as PromiseLike<unknown>['then']).call(value, undefined, (error: unknown) =>
+          reportOnce(operation, error),
+        );
+        return true;
+      },
+      true,
+    );
   guard.warn = (message) => {
     if (!logger) return;
     try {
