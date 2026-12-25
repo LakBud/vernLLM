@@ -145,6 +145,11 @@ omission isn't a surprise if you're inspecting the request.
 
 </Callout>
 
+The closest setting wins: the call's own, then the fallback target's defaults, then the instance's.
+Setting either field to a value replaces both fields from the levels below, so
+`reasoningEffort: 'low'` also drops an inherited `defaultBudgetTokens`. `null` clears only its own
+field. When one level sets both, both are sent.
+
 Each adapter reads its own native field first. Anthropic and Gemini use `budgetTokens` directly.
 OpenAI compatible clients use `reasoningEffort` directly. Bedrock forwards a budget only for Claude
 models, other Bedrock models get neither.

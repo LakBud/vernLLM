@@ -49,9 +49,9 @@ export interface VernLLMOptions {
    * request entirely, so the provider applies its own default instead.
    */
   defaultTemperature?: number | null;
-  /** Default reasoning effort for calls that don't set one. Not sent when omitted. */
+  /** Default reasoning effort for calls that set neither reasoning field. Not sent when omitted. */
   defaultReasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
-  /** Default reasoning token budget for calls that don't set one. Not sent when omitted. */
+  /** Default reasoning token budget for calls that set neither reasoning field. Not sent when omitted. */
   defaultBudgetTokens?: number;
   /**
    * Logs raw model output (up to 800 chars) and provider errors. Only affects the default
