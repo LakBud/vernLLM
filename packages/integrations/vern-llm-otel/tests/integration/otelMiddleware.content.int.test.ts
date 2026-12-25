@@ -1,6 +1,7 @@
 import { AlwaysOffSampler } from '@opentelemetry/sdk-trace';
 import {
   createMiddlewareRef,
+  InMemoryCacheAdapter,
   requireRef,
   VernLLM,
   type Logger,
@@ -487,6 +488,62 @@ describe('content capture end to end', () => {
       const innerSpan = spans().find((span) => span.name === 'inner')!;
       expect(callSpans()[0]!.parentSpanContext).toBeUndefined();
       expect(innerSpan.parentSpanContext?.spanId).toBe(callSpans()[0]!.spanContext().spanId);
+    });
+  });
+
+  describe('the output finish reason', () => {
+    const answered = (finishReason: string, content = 'half an ans') => ({
+      choices: [{ message: { content }, finish_reason: finishReason }],
+    });
+
+    const reasonOnSpan = () =>
+      (
+        parsed(attemptSpans().at(-1)!.attributes['gen_ai.output.messages']) as {
+          finish_reason: string;
+        }[]
+      )[0]!.finish_reason;
+
+    it.each([
+      ['stop', 'stop'],
+      ['length', 'length'],
+      ['content_filter', 'content_filter'],
+      ['guardrail', 'content_filter'],
+      ['refusal', 'refusal'],
+      ['something_new', 'other'],
+      // A forced tool that carries a structured answer is not a tool call of the caller's.
+      ['tool_calls', 'stop'],
+    ])('records a provider that stopped for %s as %s', async (wire, recorded) => {
+      const client = createMockClient([answered(wire)]).client;
+      const llm = new VernLLM({ ...BASE, client, middleware: [otel({ captureContent: true })] });
+
+      await llm.call({ userContent: 'hi', jsonMode: false });
+
+      expect(reasonOnSpan()).toBe(recorded);
+    });
+
+    it('reads a streamed reason once the stream has ended, for call and cachedCall', async () => {
+      const chunks = [
+        { type: 'text-delta' as const, delta: 'half' },
+        { type: 'finish' as const, reason: 'length' },
+      ];
+      const client = createMockStreamingClient([chunks]).client;
+      const llm = new VernLLM({
+        ...BASE,
+        client,
+        cache: new InMemoryCacheAdapter(),
+        middleware: [otel({ captureContent: true })],
+      });
+      const call = { userContent: 'hi', jsonMode: false as const, stream: true as const };
+
+      await (
+        await llm.call(call)
+      ).finalResult;
+      expect(reasonOnSpan()).toBe('length');
+
+      await (
+        await llm.cachedCall({ cacheKey: 'k', ttl: 1000, call })
+      ).finalResult;
+      expect(reasonOnSpan()).toBe('length');
     });
   });
 });
