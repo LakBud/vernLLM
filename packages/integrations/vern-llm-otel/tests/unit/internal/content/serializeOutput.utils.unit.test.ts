@@ -66,6 +66,19 @@ describe('serializeOutput', () => {
     ]);
   });
 
+  it.each([
+    ['stop', 'tool_call'],
+    ['tool_calls', 'tool_call'],
+    ['length', 'length'],
+  ] as const)('records tool calls that ended with %s as %s', (reason, recorded) => {
+    const { capture, guard } = setup();
+    const result: ToolCallResult = { type: 'tool_calls', toolCalls: [] };
+
+    expect(json(serializeOutput(result, capture, guard, reason))).toEqual([
+      expect.objectContaining({ finish_reason: recorded }),
+    ]);
+  });
+
   it('omits arguments that cannot be serialized', () => {
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;

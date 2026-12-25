@@ -25,29 +25,17 @@ export function createFinalize(
   registry: SeriesRegistry,
   groups: ErrorGrouper,
 ) {
-  let reportedRejection = false;
   const minimum = LEVEL_RANK[config.level];
 
   const write = (level: LogLevel, entry: LogEntry): void => {
     if (LEVEL_RANK[level] < minimum) return;
 
-    const pending: unknown = guard('sink.write', () => config.sink.write(level, entry), undefined);
-
-    // Guarded too, since a custom thenable can throw from its `then` getter or while the handler
-    // is attached. `then` is read once, so a getter cannot answer differently the second time.
-    guard(
+    const pending: unknown = guard.once(
       'sink.write',
-      () => {
-        const then: unknown = (pending as { then?: unknown } | null | undefined)?.then;
-        if (typeof then !== 'function') return;
-        (then as PromiseLike<void>['then']).call(pending, undefined, (error: unknown) => {
-          if (reportedRejection) return;
-          reportedRejection = true;
-          guard.report('sink.write', error);
-        });
-      },
+      () => config.sink.write(level, entry),
       undefined,
     );
+    guard.watch('sink.write', pending);
   };
 
   const callPipeline = (original: CallLogRecord): void => {
@@ -71,7 +59,9 @@ export function createFinalize(
     }
 
     if (config.errorGrouping && record.outcome === 'error') {
-      if (!guard('errorGroup', () => groups.offer(record), true)) return;
+      // A breaker change is written even inside a burst. The group still counts its error.
+      const first = guard('errorGroup', () => groups.offer(record), true);
+      if (!first && !record.breaker?.length) return;
     }
 
     // Tail sampling: only plain successes are ever dropped. Aborted, slow, rejected,

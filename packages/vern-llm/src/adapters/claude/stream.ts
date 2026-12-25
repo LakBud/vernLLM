@@ -8,6 +8,7 @@ import {
 } from './response.js';
 
 import type { ThinkingBlock, WireStreamChunk } from '../../types/index.js';
+import type { WireFinishReason } from '../internal/finishReason.js';
 import type { AnthropicStreamEvent, AnthropicUsage } from './types.js';
 
 type StreamEvent<T extends AnthropicStreamEvent['type']> = Extract<
@@ -32,8 +33,10 @@ interface StreamState {
   sawJsonTool: boolean;
   /** A refusal stop was seen. */
   refused: boolean;
-  /** Any stop reason was seen, so the answer is complete. */
-  finished: boolean;
+  /** The stop reason, once seen: the stream then ended where the provider meant it to. */
+  finish: WireFinishReason | undefined;
+  /** The answer was cut off by the token limit or the context window. */
+  cutOff: boolean;
 }
 
 function* onBlockStart(
@@ -178,7 +181,8 @@ export async function* toWireStreamChunks(
     startUsage: undefined,
     sawJsonTool: false,
     refused: false,
-    finished: false,
+    finish: undefined,
+    cutOff: false,
   };
 
   for await (const event of stream) {
@@ -201,8 +205,15 @@ export async function* toWireStreamChunks(
           yield { type: 'refusal' };
         }
         if (event.delta?.stop_reason) {
-          state.finished = true;
-          yield { type: 'finish', reason: claudeFinishReason(event.delta.stop_reason)! };
+          state.finish = claudeFinishReason(event.delta.stop_reason)!;
+          state.cutOff =
+            state.finish === 'length' ||
+            event.delta.stop_reason === 'model_context_window_exceeded';
+          yield {
+            type: 'finish',
+            reason: state.finish,
+            ...(toolName && state.cutOff ? { incomplete: true } : {}),
+          };
         }
         yield usageChunk(state, event);
         break;
@@ -212,10 +223,12 @@ export async function* toWireStreamChunks(
     }
   }
 
-  assertStreamFinished(state.finished);
+  assertStreamFinished(state.finish !== undefined);
 
-  // A refusal never calls the tool; core fails it as model_refused.
-  if (toolName && !state.sawJsonTool && !state.refused) {
+  // Core fails a refusal, a schema failure or a cut off answer itself, so a missing tool is no news.
+  const explained = state.refused || state.finish === 'schema_enforcement_failed' || state.cutOff;
+
+  if (toolName && !state.sawJsonTool && !explained) {
     throwMissingForcedJsonSchemaTool('Anthropic', toolName);
   }
 }

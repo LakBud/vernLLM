@@ -38,6 +38,13 @@ What to update:
 
 See [Structured Output](/docs/core/structured-output#what-is-checked-up-front).
 
+## 3.3.0: AIMD starts inside its bounds
+
+With `aimd` set, the in memory limiter now starts at `requestsPerMinute` moved inside
+`[minCapacity, maxCapacity]`. Before, it started at `requestsPerMinute` as given. If yours was below
+`minCapacity`, it now allows more requests from the start, so lower `minCapacity` to keep the old
+rate. See [AIMD](/docs/core/rate-limiting#aimd).
+
 ## 3.3.0: Cut streams fail
 
 A stream that ends before the provider says its answer is complete now fails with
@@ -48,6 +55,21 @@ Stored entries don't say which version wrote them, so a hit on an old one still 
 answer. If you cache streamed calls in a store that outlives a deploy, such as Redis, change their
 `cacheKey` as you upgrade. Clearing the store works too, but only once no older version still writes
 to it. Otherwise old entries go away when their `ttl` ends.
+
+## 3.3.0: Claude structured output failures
+
+- **Exhaustive `switch`.** `LLMErrorCode` gains `'schema_enforcement_failed'`, so a `switch` over
+  it that must cover every code needs the new case.
+- **More models reject a forced `tool_choice`.** On Claude Sonnet 5.5 and later and Mythos 5.1 and
+  later, `toolChoice: 'required'` or `{ name }` now throws `unsupported_capability` locally, where
+  the provider used to answer 400. `jsonSchema` uses native structured output and works.
+- **Cut off forced tools.** Where the schema is sent as a forced tool, a call without streaming that
+  stopped at its limit could resolve with a partial object. A partial one now fails, with
+  `response_truncated` for `max_tokens` and a `parse` error for `model_context_window_exceeded`. A
+  cut off answer where the tool never started fails as `response_truncated` with type `api`, which is
+  retried and falls back, where it used to fail as a missing tool error.
+
+See [Error Handling](/docs/core/error-handling#error-codes).
 
 ## 3.1.0: Provider refusals no longer retry or fall back
 

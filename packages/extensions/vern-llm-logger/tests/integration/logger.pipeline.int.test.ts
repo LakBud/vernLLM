@@ -302,6 +302,60 @@ describe('the scheduler', () => {
   });
 });
 
+describe('a broken callback', () => {
+  const broken = () => {
+    throw new Error('broken');
+  };
+  const rejects = async () => broken();
+  const thenableThatThrows = () => ({
+    get then(): never {
+      throw new Error('broken');
+    },
+  });
+
+  it.each([
+    ['throws', broken],
+    ['rejects', rejects],
+    ['returns a thenable that throws', thenableThatThrows],
+  ])('is reported once each when it %s, however often it runs', async (_how, fail) => {
+    vi.useFakeTimers();
+    const error = vi.fn();
+    const { llm, sink } = setup([textResponse('ok')], {
+      logger: { error, warn: vi.fn(), debug: vi.fn() },
+      summary: { everyMs: 1000, onSummary: fail },
+    });
+    sink.write = fail as () => void;
+
+    for (let i = 0; i < 3; i++) await llm.call(call);
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(error.mock.calls.map(([message]) => message).sort()).toEqual([
+      '[VernLLM] logger: onSummary failed',
+      '[VernLLM] logger: sink.write failed',
+    ]);
+  });
+
+  it('is reported once for each enricher and dimension', async () => {
+    const error = vi.fn();
+    const { llm, sink } = setup([textResponse('ok')], {
+      logger: { error, warn: vi.fn(), debug: vi.fn() },
+      enrich: [broken, rejects as never, () => ({ ok: true })],
+      dimensions: { thrown: broken, rejected: rejects as never },
+    });
+
+    for (let i = 0; i < 3; i++) await llm.call(call);
+    await sleep(0);
+
+    expect(error.mock.calls.map(([message]) => message).sort()).toEqual([
+      '[VernLLM] logger: dimension.rejected failed',
+      '[VernLLM] logger: dimension.thrown failed',
+      '[VernLLM] logger: enrich[0] failed',
+      '[VernLLM] logger: enrich[1] failed',
+    ]);
+    expect((sink.entries[2]!.entry as CallLogRecord).fields).toEqual({ ok: true });
+  });
+});
+
 describe('record()', () => {
   const finished = { provider: 'openai', model: 'gpt-4o', durationMs: 50 };
   const make = (options: LoggerMiddlewareOptions = {}) => {

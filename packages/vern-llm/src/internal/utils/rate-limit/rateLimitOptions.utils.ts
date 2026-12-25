@@ -65,6 +65,20 @@ export function buildAimdOptions(option: AimdOptions | undefined): AimdOptions |
 }
 
 /**
+ * Where the requests bucket starts. With AIMD, `requestsPerMinute` is moved inside
+ * `[minCapacity, maxCapacity]`, so a shrink can only ever lower the ceiling.
+ */
+export function startingRequestsPerMinute(
+  requestsPerMinute: number | undefined,
+  aimd: AimdOptions | undefined,
+): number | undefined {
+  if (!aimd) return requestsPerMinute;
+
+  // `assertValidLimits` already rejected `aimd` without `requestsPerMinute`.
+  return Math.min(Math.max(requestsPerMinute as number, aimd.minCapacity), aimd.maxCapacity);
+}
+
+/**
  * Validates the bucket and queue limits. Each mistake would otherwise misbehave silently: NaN reads
  * as unlimited, a negative ceiling blocks everything, `Infinity` or an out of range `maxQueueMs`
  * times out at once, and a ceiling between 0 and 1 can never be met. `0` stays valid where it means

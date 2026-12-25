@@ -43,9 +43,11 @@ Gemini API, which `fromGemini` reports as the provider. `fromGemini(ai.models)` 
   `thinkingConfig.thinkingBudget` instead. `fromGemini` detects which path a model needs. See the
   [Call Params reference](/docs/API-reference/call-params#reasoning-budget) for the full behavior,
   `fromGemini`'s second argument for `reasoningEffortTokens`/`thinkingLevelModels` to override
-  either. `thinkingConfig.thinkingLevel` on `GeminiClient` is typed `any`, not a string literal
-  union, since `@google/genai`'s real `ThinkingLevel` is a TypeScript `enum` a matching string type
-  can't satisfy; VernLLM builds the value internally through typed helpers regardless.
+  either. On Gemini 2.5 Flash and Flash-Lite, a budget converted from `reasoningEffort` is capped at
+  their maximum of 24576, while an explicit `budgetTokens` is sent as written.
+  `thinkingConfig.thinkingLevel` on `GeminiClient` is typed `any`, not a string literal union, since
+  `@google/genai`'s real `ThinkingLevel` is a TypeScript `enum` a matching string type can't
+  satisfy; VernLLM builds the value internally through typed helpers regardless.
 </Callout>
 
 ## Tool calling

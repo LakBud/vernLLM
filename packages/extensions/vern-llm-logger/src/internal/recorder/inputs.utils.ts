@@ -27,19 +27,22 @@ export function runEnrichers(
   const merged: Record<string, JsonValue> = {};
   enrichers.forEach((enrich, index) => {
     const operation = `enrich[${index}]`;
-    const fields: unknown = guard(operation, () => enrich(ctx), undefined);
-    if (typeof fields !== 'object' || fields === null) return;
+    // The copy is guarded too, since a getter on the returned object can throw.
+    guard.once(
+      operation,
+      () => {
+        const fields: unknown = enrich(ctx);
+        // An async enricher cannot be waited for, so only its rejection is reported.
+        if (guard.watch(operation, fields)) return;
+        if (typeof fields !== 'object' || fields === null) return;
 
-    // An async enricher cannot be waited for, so its rejection is reported.
-    if (typeof (fields as { then?: unknown }).then === 'function') {
-      Promise.resolve(fields).catch((error: unknown) => guard.report(operation, error));
-      return;
-    }
-
-    for (const [key, value] of Object.entries(fields)) {
-      // `__proto__` would change the record's prototype instead of adding a field.
-      if (key !== '__proto__') merged[key] = value as JsonValue;
-    }
+        for (const [key, value] of Object.entries(fields)) {
+          // `__proto__` would change the record's prototype instead of adding a field.
+          if (key !== '__proto__') merged[key] = value as JsonValue;
+        }
+      },
+      undefined,
+    );
   });
   return Object.keys(merged).length > 0 ? merged : undefined;
 }

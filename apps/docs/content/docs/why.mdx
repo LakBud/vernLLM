@@ -454,7 +454,8 @@ install only what you use. They nest in a fixed order, so the order you list the
   about.
 - **Guard.** Redaction uses keyed HMAC tokens with no vault, restored in answers and streams, with a
   hold window so a value split across chunks is still caught. An email token stays shaped like an
-  address, so validators still pass. `redactFor` can show a trusted primary the raw value and a
+  address, so a plain address check still passes, though a stricter rule in a `schema` does not.
+  `redactFor` can show a trusted primary the raw value and a
   fallback only the token, and spotlight marks untrusted text without breaking prompt caching.
 - **Hedge.** The delay is the live p95 of the first target for that stream mode and prompt size. A
   token bucket that starts empty holds extra traffic near 5 percent of calls. With `adapt`, a target

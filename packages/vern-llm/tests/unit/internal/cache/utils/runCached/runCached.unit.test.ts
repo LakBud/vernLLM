@@ -6,7 +6,12 @@ import {
   LLMError,
 } from '../../../../../../src/types/index.js';
 import { VernLLM } from '../../../../../../src/vernLLM.js';
-import { asTestable, createMockClient, jsonResponse } from '../../../../../helpers.js';
+import {
+  asTestable,
+  createMockClient,
+  textResponse,
+  jsonResponse,
+} from '../../../../../helpers.js';
 
 describe('VernLLM.runCached (internal)', () => {
   it('calls fn and caches the result on a miss', async () => {
@@ -291,31 +296,18 @@ describe('VernLLM.runCached (internal)', () => {
       }
     }
 
-    let resolveFn!: (value: string) => void;
-    const gate = new Promise<string>((resolve) => {
-      resolveFn = resolve;
-    });
-    const fn = vi.fn(() => gate);
-    const llm = new VernLLM({
-      client: createMockClient([]).client,
-      model: 'm',
-      cache: new FakeSemanticAdapter(),
-    });
+    const { client, create } = createMockClient([textResponse('shared result')]);
+    const llm = new VernLLM({ client, model: 'm', cache: new FakeSemanticAdapter() });
 
     // Three differently-worded but "semantically" equivalent prompts.
-    const calls = [
-      asTestable(llm).runCached({ cacheKey: 'Hello there', ttl: 60, fn }),
-      asTestable(llm).runCached({ cacheKey: 'hello, friend!', ttl: 60, fn }),
-      asTestable(llm).runCached({ cacheKey: 'HELLO world', ttl: 60, fn }),
-    ];
+    const results = await Promise.all(
+      ['Hello there', 'hello, friend!', 'HELLO world'].map((cacheKey) =>
+        llm.cachedCall({ cacheKey, ttl: 60, call: { userContent: 'hi', jsonMode: false } }),
+      ),
+    );
 
-    for (let i = 0; i < 15; i++) await Promise.resolve();
-    expect(fn).toHaveBeenCalledTimes(1); // would be 3 without resolveKey
-
-    resolveFn('shared result');
-    const results = await Promise.all(calls);
     expect(results).toEqual(['shared result', 'shared result', 'shared result']);
-    expect(fn).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1); // would be 3 without resolveKey
   });
 
   it('propagates a coalesced fn() failure to every waiting caller', async () => {

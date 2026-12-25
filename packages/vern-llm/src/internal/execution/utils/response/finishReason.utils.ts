@@ -10,6 +10,10 @@ const KNOWN: ReadonlySet<string> = new Set<FinishReason>([
   'other',
 ]);
 
+/** Whether the provider stopped because it could not match the schema. */
+export const isSchemaFailure = (reason: string | null | undefined): boolean =>
+  reason === 'schema_enforcement_failed';
+
 /**
  * Maps a wire `finish_reason` onto `FinishReason`. Adapters send the shared names, and OpenAI's
  * own values are the same apart from the legacy `function_call`. A provider refusal that came back

@@ -1,4 +1,4 @@
-import { toFinishReason } from '../response/finishReason.utils.js';
+import { isSchemaFailure, toFinishReason } from '../response/finishReason.utils.js';
 import { toTokenUsage, type TokenUsageMeta } from '../response/usage.utils.js';
 import { createToolCallAccumulator } from './toolCallAccumulator.utils.js';
 
@@ -25,6 +25,8 @@ export interface StreamAccumulation {
     usage: TokenUsage | undefined;
     thinking: ThinkingBlock[] | undefined;
     finishReason: FinishReason | undefined;
+    schemaFailed: boolean;
+    incomplete: boolean;
   };
 }
 
@@ -44,6 +46,7 @@ export function createStreamAccumulation(
   let usage: TokenUsage | undefined;
   let finish: string | undefined;
   let refused = false;
+  let incomplete = false;
 
   return {
     apply(chunk) {
@@ -65,6 +68,7 @@ export function createStreamAccumulation(
           return push({ type: 'usage', usage });
         case 'finish':
           finish = chunk.reason;
+          incomplete = chunk.incomplete === true;
           return undefined;
         case 'refusal':
           refused = true;
@@ -86,6 +90,8 @@ export function createStreamAccumulation(
       usage,
       thinking: thinking.length ? thinking : undefined,
       finishReason: toFinishReason(finish, refused),
+      schemaFailed: isSchemaFailure(finish),
+      incomplete,
     }),
   };
 }

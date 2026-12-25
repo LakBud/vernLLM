@@ -81,6 +81,9 @@ export type LLMErrorCode =
   | 'tool_arguments_parse_failed'
   | 'stream_frame_invalid'
   | 'response_truncated'
+  // Schema (validation)
+  /** The provider gave up on matching the schema, so its answer is unusable. Not retried, but another target may do better. */
+  | 'schema_enforcement_failed'
   // Soft failure (api, default; a custom code can also override the type)
   | 'soft_failure_detected';
 
@@ -140,6 +143,8 @@ function computeRetryable(type: LLMErrorType, code: LLMErrorCode | undefined): b
   // Output cut off at max_tokens can come back complete on a resend, since
   // generation varies, unlike a reply that was whole and still malformed.
   if (code === 'response_truncated') return true;
+  // The same request fails to match again, whatever `type` the error was built with.
+  if (code === 'schema_enforcement_failed') return false;
   if (NON_RETRYABLE_TYPES.has(type)) return false;
   if (code && NON_RETRYABLE_TOOL_CONTRACT_CODES.has(code)) return false;
   if (code && LOCAL_RATE_LIMIT_CODES.has(code)) return false;
