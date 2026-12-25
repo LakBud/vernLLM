@@ -18,7 +18,7 @@ import { PriceTable } from './internal/pricing/priceTable.js';
 import { createSavedSpend } from './internal/pricing/savedSpend.utils.js';
 import { warnIfPricesStale } from './internal/pricing/stalePrices.utils.js';
 import { createUsagePricer } from './internal/pricing/usagePricer.utils.js';
-import { applyEvent } from './internal/recorder/applyEvent.utils.js';
+import { applyEvent, isFinalUsage } from './internal/recorder/applyEvent.utils.js';
 import { CallRecorder } from './internal/recorder/callRecorder.js';
 import { createStandalone } from './internal/standalone/holds.js';
 import { TotalsRegistry } from './internal/totals/totalsRegistry.js';
@@ -195,6 +195,10 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
         () => {
           if (!ctx) return;
           const recorders = recordersFor(ctx.state, ctx.chain);
+          // Every call that followed the stream learns that its cost is known.
+          if (isFinalUsage(event)) {
+            for (const follower of recorders) follower.streamReported(ctx.chain);
+          }
           // A cost is charged once: to the call that returned this chain, else the latest one.
           const recorder =
             recorders.find((candidate) => candidate.returned(ctx.chain)) ?? recorders.pop();

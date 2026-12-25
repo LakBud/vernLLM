@@ -116,8 +116,9 @@ export class CallRecorder {
   private ended = false;
   /** Provider requests sent whose outcome is not known. */
   private unanswered = 0;
-  /** The chains a stream opened in. Its cost only arrives if it is read to the end. */
-  private readonly streamChains = new Set<number>();
+  private anyStream = false;
+  /** The chains with an open stream whose cost has not arrived yet. */
+  private readonly unreported = new Set<number>();
 
   /** Whether `commit` has settled the call, after which nothing more is recorded. */
   get done(): boolean {
@@ -148,18 +149,30 @@ export class CallRecorder {
       throw error;
     }
     this.unanswered--;
-    if (streaming) this.streamChains.add(chain);
+    if (streaming) {
+      this.anyStream = true;
+      this.unreported.add(chain);
+    }
+  }
+
+  /**
+   * The stream in `chain` ran to its end and said what it cost. A report from before the stream
+   * opened, such as a failed attempt's, settles nothing.
+   */
+  streamReported(chain = 0): void {
+    this.unreported.delete(chain);
   }
 
   /** Whether a stream opened, so a later cut off leaves its cost unknown. */
   get streamed(): boolean {
-    return this.streamChains.size > 0;
+    return this.anyStream;
   }
 
   /** Whether some request may be billed for a cost nobody reported. */
   get costUnknown(): boolean {
-    // A stream of a chain that was not returned is cancelled unread.
-    return this.unanswered > 0 || [...this.streamChains].some((chain) => chain !== this.kept);
+    // A stream of a chain that was not returned is cancelled if it is still running. The returned
+    // one is judged by how its `finalResult` ends.
+    return this.unanswered > 0 || [...this.unreported].some((chain) => chain !== this.kept);
   }
 
   /**

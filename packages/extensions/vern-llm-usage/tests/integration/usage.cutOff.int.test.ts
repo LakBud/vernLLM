@@ -482,7 +482,9 @@ describe('a stream cut off after it opened', () => {
       if (++requests > 1) return answered();
       return firstOpens
         ? stalled()
-        : (async function* () {
+        : // Never sends anything, not even a first chunk.
+          // eslint-disable-next-line require-yield
+          (async function* () {
             await new Promise(() => {});
           })();
     });
@@ -503,5 +505,134 @@ describe('a stream cut off after it opened', () => {
     const spent = firstOpens ? hold() : hold();
     await vi.waitFor(async () => expect((await budget()).reserved).toBe(0));
     expect((await budget()).spent).toBe(firstOpens ? spent : spent);
+  });
+});
+
+describe('streams a middleware inside usage starts but does not return', () => {
+  const usageChunk: WireStreamChunk = { type: 'usage', usage: tokens };
+
+  /** Starts a second chain, waits for both streams to end, and answers with the main one. */
+  const both: VernLLMMiddleware = {
+    name: 'both',
+    reruns: true,
+    wrap: async (_request, next, ctx) => {
+      // Only the main chain reruns, so a branch started outside usage streams once.
+      if (ctx.chain) return next();
+      const results = await Promise.all([next(), next.again!()]);
+      await Promise.allSettled(results.map((result) => (result.value as Streamed).finalResult));
+      return results[0]!;
+    },
+  };
+
+  /** Runs one call whose second stream is `second`, and whose first is answered. */
+  const run = async (
+    second: () => AsyncIterable<WireStreamChunk>,
+    options: Partial<Options> = {},
+  ) => {
+    let requests = 0;
+    const mock = createMockStreamingClient(() => (++requests === 2 ? second() : answered()));
+    const made = setup({ client: mock.client, middleware: [both], ...options });
+    await read((await made.llm.call({ ...call, stream: true })) as never as Streamed);
+    await vi.waitFor(() => expect(made.spy.open()).toBe(0));
+    return made;
+  };
+
+  it('charges both reported costs, not the hold, when both ran to the end', async () => {
+    const { budget, hold, usage } = await run(answered);
+
+    expect(hold()).toBeGreaterThan(2 * SPEND);
+    expect(await budget()).toMatchObject({ spent: 2 * SPEND, reserved: 0 });
+    expect(usage.totals()).toMatchObject({ unknownSpendCalls: 0 });
+  });
+
+  it('takes a reported cost as final when the provider then failed the stream', async () => {
+    const { budget, usage } = await run(async function* () {
+      yield { type: 'text-delta', delta: 'hi' };
+      yield usageChunk;
+      throw failed;
+    });
+
+    expect(await budget()).toMatchObject({ spent: 2 * SPEND, reserved: 0 });
+    expect(usage.totals()).toMatchObject({ unknownSpendCalls: 0 });
+  });
+
+  it('keeps the hold when the dropped stream reported usage and then went idle', async () => {
+    const { budget, hold, usage } = await run(
+      async function* () {
+        yield { type: 'text-delta', delta: 'he' };
+        yield usageChunk;
+        await new Promise(() => {});
+      },
+      { chunkIdleTimeoutMs: 10 },
+    );
+
+    expect(await budget()).toMatchObject({ spent: hold(), reserved: 0 });
+    expect(usage.totals()).toMatchObject({ unknownSpendCalls: 1 });
+  });
+
+  it('keeps the hold when the dropped stream ended without usage', async () => {
+    const { budget, hold } = await run(async function* () {
+      yield { type: 'text-delta', delta: 'hi' };
+    });
+
+    expect(await budget()).toMatchObject({ spent: hold(), reserved: 0 });
+  });
+
+  it('does not let a failed attempt report for the stream that its retry opened', async () => {
+    let requests = 0;
+    const mock = createMockStreamingClient(() => {
+      requests++;
+      // The second chain fails before any content, with usage, then goes idle on its retry.
+      if (requests === 2) {
+        return (async function* () {
+          yield usageChunk;
+          throw failed;
+        })();
+      }
+      return requests === 3 ? stalled() : answered();
+    });
+    const { llm, budget, hold, spy } = setup({
+      client: mock.client,
+      maxRetries: 1,
+      chunkIdleTimeoutMs: 10,
+      middleware: [both],
+    });
+
+    await read((await llm.call({ ...call, stream: true })) as never as Streamed);
+
+    await vi.waitFor(() => expect(spy.open()).toBe(0));
+    expect(requests).toBe(3);
+    expect(await budget()).toMatchObject({ spent: hold(), reserved: 0 });
+  });
+
+  it('knows the cost in every branch that may have started the stream', async () => {
+    /** Two branches outside usage, the second held back until the first one's streams ran. */
+    const outer: VernLLMMiddleware = {
+      name: 'outer',
+      reruns: true,
+      position: 'outermost',
+      wrap: async (_request, next) => {
+        const [first, second] = await Promise.all([next(), next.again!()]);
+        await read(second.value as Streamed);
+        return first;
+      },
+    };
+    const delay: VernLLMMiddleware = {
+      name: 'delay',
+      wrap: async (_request, next, ctx) => {
+        if (ctx.chain) await tick(30);
+        return next();
+      },
+    };
+    const mock = createMockStreamingClient(() => answered());
+    const { llm, budget, spy } = setup({
+      client: mock.client,
+      middleware: [outer, both, delay],
+    });
+
+    await read((await llm.call({ ...call, stream: true })) as never as Streamed);
+
+    await vi.waitFor(() => expect(spy.open()).toBe(0));
+    expect(await budget()).toMatchObject({ spent: 3 * SPEND, reserved: 0 });
   });
 });
