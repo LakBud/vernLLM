@@ -557,3 +557,208 @@ describe('TieredCacheAdapter expiry', () => {
     expect(tracked.has('k10049')).toBe(true);
   });
 });
+
+describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
+  /** An adapter whose named operations wait until released. */
+  function gated(...slow: Array<'get' | 'set' | 'delete'>) {
+    const inner = new InMemoryCacheAdapter<string>();
+    const waiting: Array<{ release: () => void; fail: () => void }> = [];
+    const wait = (operation: (typeof slow)[number]) =>
+      slow.includes(operation)
+        ? new Promise<void>((resolve, reject) => {
+            waiting.push({ release: resolve, fail: () => reject(new Error('L2 down')) });
+          })
+        : Promise.resolve();
+    const adapter: CacheAdapter<string> = {
+      // Reads before it waits, like a reply still on its way back.
+      get: async (key) => {
+        const read = await inner.get(key);
+        await wait('get');
+        return read;
+      },
+      set: async (key, value, ttl) => {
+        await wait('set');
+        await inner.set(key, value, ttl);
+      },
+      delete: async (key) => {
+        await wait('delete');
+        await inner.delete(key);
+      },
+    };
+
+    return { adapter, inner, waiting };
+  }
+
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const activity = (cache: TieredCacheAdapter<string>) =>
+    (cache as unknown as { activity: Map<string, unknown> }).activity;
+
+  it.each(['delete', 'set'] as const)('does not promote a value read before a %s', async (op) => {
+    const l1 = new InMemoryCacheAdapter<string>();
+    const l2 = gated('get');
+    await l2.inner.set('k', 'old', 60);
+    const cache = new TieredCacheAdapter(l1, l2.adapter);
+
+    const reading = cache.get('k');
+    await tick();
+    await (op === 'delete' ? cache.delete('k') : cache.set('k', 'new', 60));
+    l2.waiting[0]!.release();
+
+    await expect(reading).resolves.toEqual({ hit: true, value: 'old' });
+    await expect(l1.get('k')).resolves.toMatchObject(
+      op === 'delete' ? { hit: false } : { value: 'new' },
+    );
+    expect(activity(cache).size).toBe(0);
+  });
+
+  it.each(['delete', 'set'] as const)('does not promote during a slow %s', async (op) => {
+    const l1 = new InMemoryCacheAdapter<string>();
+    const l2 = gated(op);
+    await l2.inner.set('k', 'old', 60);
+    const cache = new TieredCacheAdapter(l1, l2.adapter);
+
+    const writing = op === 'delete' ? cache.delete('k') : cache.set('k', 'new', 60);
+    await l1.delete('k');
+    await expect(cache.get('k')).resolves.toMatchObject({ value: 'old' });
+    l2.waiting[0]!.release();
+    await writing;
+
+    await expect(l1.get('k')).resolves.toMatchObject({ hit: false });
+    expect(activity(cache).size).toBe(0);
+  });
+
+  it('keeps blocking promotion until the other tier settles after one fails', async () => {
+    const l1 = gated('set');
+    const l2 = gated('set');
+    await l2.inner.set('k', 'old', 60);
+    const cache = new TieredCacheAdapter(l1.adapter, l2.adapter);
+
+    const writing = cache.set('k', 'new', 60);
+    l1.waiting[0]!.fail();
+    await expect(writing).rejects.toThrow('L2 down');
+    await cache.get('k');
+    await expect(l1.inner.get('k')).resolves.toMatchObject({ hit: false });
+
+    l2.waiting[0]!.release();
+    await tick();
+    expect(activity(cache).size).toBe(0);
+    const promoting = cache.get('k');
+    await tick();
+    l1.waiting[1]!.release();
+    await promoting;
+    await expect(l1.inner.get('k')).resolves.toMatchObject({ value: 'new' });
+  });
+
+  it('removes a promotion that a slow L1 applies after a delete', async () => {
+    const l1 = gated('set');
+    const l2 = new InMemoryCacheAdapter<string>();
+    await l2.set('k', 'old', 60);
+    const cache = new TieredCacheAdapter(l1.adapter, l2);
+
+    const reading = cache.get('k');
+    await tick();
+    await cache.delete('k');
+    l1.waiting[0]!.release();
+    await reading;
+
+    await expect(cache.get('k')).resolves.toMatchObject({ hit: false });
+  });
+
+  it.each([
+    ['removes it', false],
+    ['keeps its error when removing it fails too', true],
+  ])(
+    'after a delete, a promotion that lands and loses its reply: %s',
+    async (_label, deleteFails) => {
+      const inner = new InMemoryCacheAdapter<string>();
+      const l2 = new InMemoryCacheAdapter<string>();
+      await l2.set('k', 'old', 60);
+      let land!: () => void;
+      let deletes = 0;
+      const cache = new TieredCacheAdapter<string>(
+        {
+          get: (key) => inner.get(key),
+          set: async (key, value, ttl) => {
+            await new Promise<void>((resolve) => (land = resolve));
+            await inner.set(key, value, ttl);
+            throw new Error('reply lost');
+          },
+          delete: async (key) => {
+            // The first is the caller's own delete, the second the cleanup.
+            if (deletes++ > 0 && deleteFails) throw new Error('cleanup failed');
+            await inner.delete(key);
+          },
+        },
+        l2,
+      );
+
+      const reading = cache.get('k');
+      reading.catch(() => {});
+      await tick();
+      await cache.delete('k');
+      land();
+
+      await expect(reading).rejects.toThrow('reply lost');
+      expect(deletes).toBe(2);
+      await expect(inner.get('k')).resolves.toMatchObject({ hit: deleteFails });
+      expect(activity(cache).size).toBe(0);
+    },
+  );
+
+  it('still writes and deletes while a promotion into L1 never settles', async () => {
+    const inner = new InMemoryCacheAdapter<string>();
+    const l2 = new InMemoryCacheAdapter<string>();
+    await l2.set('k', 'old', 60);
+    let promotions = 0;
+    const cache = new TieredCacheAdapter<string>(
+      {
+        get: (key) => inner.get(key),
+        // Only the promotion, the first write, hangs.
+        set: (key, value, ttl) =>
+          promotions++ === 0 ? new Promise<void>(() => {}) : inner.set(key, value, ttl),
+        delete: (key) => inner.delete(key),
+      },
+      l2,
+    );
+
+    void cache.get('k');
+    await tick();
+    await cache.set('k', 'new', 60);
+    await expect(cache.get('k')).resolves.toMatchObject({ value: 'new' });
+    await cache.delete('k');
+
+    await expect(cache.get('k')).resolves.toMatchObject({ hit: false });
+    // Held for the hung read only.
+    expect(activity(cache).size).toBe(1);
+  });
+
+  it('does not promote over a delete into an L1 that cannot delete', async () => {
+    const inner = new InMemoryCacheAdapter<string>();
+    const l2 = gated('get');
+    await l2.inner.set('k', 'old', 60);
+    const cache = new TieredCacheAdapter<string>(
+      { get: (key) => inner.get(key), set: (key, value, ttl) => inner.set(key, value, ttl) },
+      l2.adapter,
+    );
+
+    const reading = cache.get('k');
+    await tick();
+    await cache.delete('k');
+    l2.waiting[0]!.release();
+    await reading;
+
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+  });
+
+  it('forgets a key whose L2 read fails', async () => {
+    const cache = new TieredCacheAdapter(new InMemoryCacheAdapter<string>(), {
+      get: async () => {
+        throw new Error('L2 down');
+      },
+      set: async () => {},
+    });
+
+    await expect(cache.get('k')).rejects.toThrow('L2 down');
+    expect(activity(cache).size).toBe(0);
+  });
+});

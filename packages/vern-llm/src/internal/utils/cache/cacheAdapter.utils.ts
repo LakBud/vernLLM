@@ -23,14 +23,5 @@ export function buildCache(option: CacheOption | undefined): CacheAdapter {
   if (option === undefined) return new InMemoryCacheAdapter();
   if (isCacheAdapter(option)) return option;
 
-  if (
-    option.maxSize !== undefined &&
-    (!Number.isFinite(option.maxSize) || option.maxSize < 0 || !Number.isInteger(option.maxSize))
-  ) {
-    throw new RangeError(
-      `cache.maxSize must be a finite, non-negative integer, got ${String(option.maxSize)}`,
-    );
-  }
-
   return new InMemoryCacheAdapter(option.maxSize, option.eviction);
 }

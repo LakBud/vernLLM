@@ -92,14 +92,23 @@ describe('InMemoryCacheAdapter, ttl expiry', () => {
     expect((await cache.get('fresh')).hit).toBe(true);
   });
 
-  it('stops evicting once the store is empty, for a negative maxSize that keeps demanding further shrinkage', async () => {
-    // With maxSize < 0, `store.size > maxSize` stays true even once the
-    // store is completely empty (0 > -1), so enforceSizeLimit's eviction
-    // loop only terminates because getEvictee returns undefined on an
-    // empty store, not because the size condition itself became false.
-    const cache = new InMemoryCacheAdapter<string>(-1);
+  it.each([Number.NaN, -1, 1.5, -Infinity, null as never, '10' as never])(
+    'throws for a maxSize of %s, which could not be kept to',
+    (maxSize) => {
+      expect(() => new InMemoryCacheAdapter(maxSize)).toThrow(RangeError);
+    },
+  );
 
-    await expect(cache.set('a', 'A', 60)).resolves.toBeUndefined();
-    expect((await cache.get('a')).hit).toBe(false);
+  it.each([
+    [0, false],
+    [Infinity, true],
+  ])('keeps a maxSize of %s working', async (maxSize, hit) => {
+    const cache = new InMemoryCacheAdapter<string>(maxSize);
+
+    await cache.set('a', 'A', 60);
+    await cache.set('b', 'B', 60);
+
+    expect((await cache.get('a')).hit).toBe(hit);
+    expect((await cache.get('b')).hit).toBe(hit);
   });
 });

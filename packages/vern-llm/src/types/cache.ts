@@ -66,7 +66,8 @@ function isLiveTtl(ttl: number): boolean {
  * The default in-process cache. Not shared across processes; use a shared backend in production.
  * Values are copied on `set` and `get`, so mutating a result never changes the next hit. A value
  * that can't be copied faithfully, or a missing, NaN, zero or negative `ttl`, is not stored and
- * drops any existing entry.
+ * drops any existing entry. `maxSize` is the most entries kept: 0 stores nothing and `Infinity` sets
+ * no limit. Throws `RangeError` for any other value that isn't a non-negative integer.
  */
 export class InMemoryCacheAdapter<T = unknown> implements CacheAdapter<T> {
   private store = new Map<string, { value: T; expiresAt: number }>();
@@ -76,6 +77,11 @@ export class InMemoryCacheAdapter<T = unknown> implements CacheAdapter<T> {
     private readonly maxSize = 1000,
     eviction: EvictionOption = 'fifo',
   ) {
+    if (maxSize !== Infinity && (!Number.isInteger(maxSize) || maxSize < 0)) {
+      throw new RangeError(
+        `cache.maxSize must be a non-negative integer or Infinity, got ${String(maxSize)}`,
+      );
+    }
     this.eviction = buildEviction(eviction);
   }
 
@@ -127,12 +133,9 @@ export class InMemoryCacheAdapter<T = unknown> implements CacheAdapter<T> {
   }
 
   private enforceSizeLimit(): void {
+    // `maxSize` is never negative, so a store over it has an entry to evict.
     while (this.store.size > this.maxSize) {
-      const victim = this.eviction.getEvictee(this.store);
-
-      if (victim === undefined) break;
-
-      this.store.delete(victim);
+      this.store.delete(this.eviction.getEvictee(this.store)!);
     }
   }
 }
@@ -169,14 +172,26 @@ export class NormalizedCacheAdapter<T = unknown> implements CacheAdapter<T> {
 /** Upper bound on tracked L2 expiries, so a long running process can't grow the map forever. */
 const MAX_TRACKED_EXPIRIES = 10_000;
 
+/** What `TieredCacheAdapter` knows about a key while something is under way for it. */
+interface TieredKeyActivity {
+  /** `set` and `delete` calls not yet settled. */
+  writes: number;
+  /** L2 reads not yet settled, each marked once the key is written or deleted meanwhile. */
+  reads: Set<{ outdated: boolean }>;
+}
+
 /**
  * Two tier cache: fast local L1, shared L2, with L2 hits promoted to L1. An L1 entry never outlives
  * an L2 entry this adapter wrote. A promoted entry another process wrote keeps `l1Ttl`, since L2
- * doesn't report remaining ttl.
+ * doesn't report remaining ttl. An L2 hit is not promoted when this adapter wrote or deleted the key
+ * while it was being read.
  */
 export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
   /** L2 expiry (epoch ms) per key this adapter wrote, oldest write first. */
   private readonly l2ExpiresAt = new Map<string, number>();
+
+  /** Only keys with something under way, so it is bounded by the operations running. */
+  private readonly activity = new Map<string, TieredKeyActivity>();
 
   /**
    * Expiries as a min heap, so a write only visits expired records. Stale heap entries are skipped
@@ -205,13 +220,34 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
     const l1Result = await this.l1.get(key);
     if (l1Result.hit) return l1Result;
 
-    const l2Result = await this.l2.get(key);
+    const activity = this.activityFor(key);
+    const read = { outdated: activity.writes > 0 };
+    activity.reads.add(read);
 
-    if (l2Result.hit) {
-      await this.l1.set(key, l2Result.value as T, this.promotionTtl(key));
+    try {
+      const l2Result = await this.l2.get(key);
+
+      if (l2Result.hit && !read.outdated) {
+        // A slow L1 can apply this after what replaced it. L2 still has the newer value.
+        const dropOutdated = async () => {
+          if (read.outdated) await this.l1.delete?.(key);
+        };
+
+        try {
+          await this.l1.set(key, l2Result.value as T, this.promotionTtl(key));
+        } catch (error) {
+          // It may have been applied all the same. A failed cleanup must not replace this error.
+          await dropOutdated().catch(() => {});
+          throw error;
+        }
+        await dropOutdated();
+      }
+
+      return l2Result;
+    } finally {
+      activity.reads.delete(read);
+      this.forgetIfIdle(key, activity);
     }
-
-    return l2Result;
   }
 
   async set(key: string, value: T, ttl: number): Promise<void> {
@@ -220,12 +256,55 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
     // An L1 ttl above the L2 ttl would keep serving the value after L2 dropped it.
     const l1Ttl = this.l1Ttl === undefined ? ttl : Math.min(this.l1Ttl, ttl);
 
-    await Promise.all([this.l1.set(key, value, l1Ttl), this.l2.set(key, value, ttl)]);
+    await this.write(
+      key,
+      async () => this.l1.set(key, value, l1Ttl),
+      async () => this.l2.set(key, value, ttl),
+    );
   }
 
   async delete(key: string): Promise<void> {
     this.l2ExpiresAt.delete(key);
-    await Promise.all([this.l1.delete?.(key), this.l2.delete?.(key)]);
+    await this.write(
+      key,
+      async () => this.l1.delete?.(key),
+      async () => this.l2.delete?.(key),
+    );
+  }
+
+  /** Writes both tiers, keeping every read that overlaps from promoting what it found. */
+  private async write(key: string, ...tiers: Array<() => Promise<void>>): Promise<void> {
+    const activity = this.activityFor(key);
+    activity.writes++;
+    for (const read of activity.reads) read.outdated = true;
+
+    const done = () => {
+      activity.writes--;
+      this.forgetIfIdle(key, activity);
+    };
+    const running = tiers.map((tier) => tier());
+
+    try {
+      await Promise.all(running);
+    } catch (error) {
+      // One tier failed while the other may still be writing.
+      void Promise.allSettled(running).then(done);
+      throw error;
+    }
+    done();
+  }
+
+  private activityFor(key: string): TieredKeyActivity {
+    let activity = this.activity.get(key);
+    if (!activity) {
+      activity = { writes: 0, reads: new Set() };
+      this.activity.set(key, activity);
+    }
+    return activity;
+  }
+
+  private forgetIfIdle(key: string, activity: TieredKeyActivity): void {
+    if (activity.writes === 0 && activity.reads.size === 0) this.activity.delete(key);
   }
 
   /** L1 ttl for a promoted entry, capped at the seconds L2 has left when that is known. */
