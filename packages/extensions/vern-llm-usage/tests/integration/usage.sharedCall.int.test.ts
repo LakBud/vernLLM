@@ -123,17 +123,19 @@ describe('a cachedCall caller that leaves a shared call', () => {
     expect(spy.open()).toBe(0);
   });
 
-  it('frees the hold when every caller aborts', async () => {
+  it('keeps the first hold as spend, once, when every caller aborts a sent request', async () => {
     const mock = heldClient();
     const { llm, usage, spy, budget } = setup(mock.client);
     const first = new AbortController();
     const second = new AbortController();
 
     const leader = llm.cachedCall(params({ signal: first.signal }));
+    leader.catch(() => {});
     // Only once the leader has started the shared request.
     await tick();
     const joiner = llm.cachedCall(params({ signal: second.signal }));
     await tick();
+    const hold = spy.reserved()[0]!.amount.nanoUsd / 1e9;
     first.abort();
     await expect(leader).rejects.toMatchObject(aborted);
     second.abort();
@@ -141,8 +143,31 @@ describe('a cachedCall caller that leaves a shared call', () => {
     await tick();
 
     expect(usage.totals({ t: 'a' })).toMatchObject({ estimatedCostUsd: 0, calls: 2 });
-    expect(await budget()).toMatchObject({ spent: 0, reserved: 0 });
+    expect(usage.totals().unknownSpendCalls).toBe(1);
+    expect(await budget()).toMatchObject({ spent: hold, reserved: 0 });
     expect(spy.open()).toBe(0);
+  });
+
+  it('frees the hold when every caller leaves before the request is sent', async () => {
+    let release!: () => void;
+    const queued = new Promise<void>((resolve) => (release = resolve));
+    const mock = heldClient();
+    const slowTransform: VernLLMMiddleware = {
+      name: 'slow',
+      transform: async () => (await queued, {}),
+    };
+    const { llm, budget, spy } = setup(mock.client, [slowTransform]);
+    const first = new AbortController();
+
+    const leader = llm.cachedCall(params({ signal: first.signal }));
+    await tick();
+    first.abort();
+    await expect(leader).rejects.toMatchObject(aborted);
+    release();
+    await vi.waitFor(() => expect(spy.open()).toBe(0));
+
+    expect(mock.calls).toHaveLength(0);
+    expect(await budget()).toMatchObject({ spent: 0, reserved: 0 });
   });
 
   it('charges a call that fails after the first caller left', async () => {
@@ -258,6 +283,32 @@ describe('a cachedCall stream caller that leaves', () => {
 
     expect(usage.totals()).toMatchObject({ estimatedCostUsd: SPEND, unknownSpendCalls: 0 });
     expect(await budget()).toMatchObject({ spent: SPEND, reserved: 0 });
+    expect(spy.open()).toBe(0);
+  });
+
+  it('frees the hold of a stream joiner that aborts, since it sent nothing', async () => {
+    const mock = heldStream();
+    const { llm, usage, budget, spy } = setup(mock.client);
+    const leaver = new AbortController();
+
+    const leader = (await llm.cachedCall(streamed() as never)) as {
+      finalResult: Promise<unknown>;
+    };
+    const joiner = (await llm.cachedCall(
+      streamed({
+        call: { ...call, stream: true, context: { t: 'b' } },
+        signal: leaver.signal,
+      }) as never,
+    )) as { finalResult: Promise<unknown> };
+    leaver.abort();
+    await expect(joiner.finalResult).rejects.toMatchObject(aborted);
+    mock.open();
+    await leader.finalResult;
+    await tick();
+
+    expect(await budget('a')).toMatchObject({ spent: SPEND, reserved: 0 });
+    expect(await budget('b')).toMatchObject({ spent: 0, reserved: 0 });
+    expect(usage.totals().unknownSpendCalls).toBe(0);
     expect(spy.open()).toBe(0);
   });
 

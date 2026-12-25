@@ -1,6 +1,7 @@
 import { usageStateKey } from '../../logFields.js';
 import { isThenable, type MaybePromise } from '../maybePromise.utils.js';
 import { nanoToUsd } from '../pricing/charge.utils.js';
+import { isCutOff, type CallRecorder, type CallSummary } from '../recorder/callRecorder.js';
 import { attributionOf } from '../totals/attribution.utils.js';
 
 import type { Amount } from '../../types/index.js';
@@ -9,7 +10,6 @@ import type { BudgetWarnings } from '../budgets/warnings.js';
 import type { CallInfo } from '../callInfo.js';
 import type { Guard } from '../guard.utils.js';
 import type { SavedSpend } from '../pricing/savedSpend.utils.js';
-import type { CallRecorder, CallSummary } from '../recorder/callRecorder.js';
 import type { TotalsRegistry } from '../totals/totalsRegistry.js';
 import type { WireCallRequest } from 'vern-llm';
 
@@ -49,7 +49,7 @@ export interface CallFinisher {
   /**
    * Like `finish`, but when a `cachedCall` request this call started still runs for other callers,
    * ends it only once that request has, so its usage is counted. The spend then stays unknown only
-   * if that request was aborted too.
+   * if that request was cut off too.
    */
   finishAfterShared(...args: Parameters<CallFinisher['finish']>): MaybePromise<unknown>;
   /** Ends a stream's call when `finalResult` settles, observed on the side. */
@@ -81,9 +81,6 @@ function outcomeOf(result: StoreWrite, retry: () => MaybePromise<StoreOutcome>):
   }
 }
 
-const isAborted = (error: unknown): boolean =>
-  (error as { type?: string } | null)?.type === 'aborted';
-
 /** Publishes the call's cost for other middleware, with how full its budgets were. */
 function publish({ ctx, reservation }: Call, summary: CallSummary, savedNanoUsd?: number): void {
   const budgetShare = reservation?.shares.reduce<number | undefined>(
@@ -108,9 +105,10 @@ function atLeast(actual: Amount, floor: Amount): Amount {
 export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
   const { guard, gate, warnings, registry, savedSpend, attribute } = deps;
 
-  const finish: CallFinisher['finish'] = (call, cache, unknownSpend, answer) => {
+  const finish: CallFinisher['finish'] = (call, cache, cutOff, answer) => {
     const { recorder, request, ctx, reservation } = call;
     if (recorder.done) return STORED;
+    const unknownSpend = cutOff || recorder.costUnknown;
 
     guard(
       'commit',
@@ -139,7 +137,7 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
 
     if (!reservation) return STORED;
 
-    // No usage frees the hold, but an aborted stream keeps it as spend. Synchronous with a
+    // No usage frees the hold, but a request cut off keeps it as spend. Synchronous with a
     // synchronous store, so a stream's warning lands before the logger's record.
     const { tableCharges, reportedCharges, unpricedCharges } = recorder.snapshot();
     const reported = tableCharges + reportedCharges + unpricedCharges > 0;
@@ -185,6 +183,10 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
     return write();
   };
 
+  /** A stream that opened and then was cut off never reports the rest of its usage. */
+  const cutStream = (call: Call, error: unknown): boolean =>
+    call.recorder.streamed && isCutOff(error);
+
   const finishAfterShared: CallFinisher['finishAfterShared'] = (
     call,
     cache,
@@ -198,7 +200,7 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
     guard('publish', () => publish(call, call.recorder.summary()), undefined);
     void shared.then(
       () => finish(call, cache, false, answer),
-      (error: unknown) => finish(call, cache, unknownSpend && isAborted(error), answer),
+      (error: unknown) => finish(call, cache, cutStream(call, error), answer),
     );
     return undefined;
   };
@@ -206,8 +208,7 @@ export function createCallFinisher(deps: CallFinisherDeps): CallFinisher {
   const observeStream: CallFinisher['observeStream'] = (call, cache, stream) => {
     void stream.finalResult.then(
       (answer) => finishAfterShared(call, cache, false, answer),
-      // An aborted stream's partial usage is never reported: its spend is unknown.
-      (error: unknown) => finishAfterShared(call, cache, isAborted(error)),
+      (error: unknown) => finishAfterShared(call, cache, cutStream(call, error)),
     );
   };
 
