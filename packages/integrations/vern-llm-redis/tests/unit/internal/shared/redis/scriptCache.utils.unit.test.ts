@@ -55,6 +55,28 @@ describe('withScriptCache', () => {
     }
   });
 
+  it('hands full and cached replies back in the order Redis sent them', async () => {
+    const { redis, evalsha } = clientWithEvalsha();
+    const cached = withScriptCache(redis);
+    redis.eval.mockResolvedValueOnce('ok');
+    await cached.eval(SCRIPT, 0);
+    const replies: ((reply: string) => void)[] = [];
+    const held = () => new Promise<string>((resolve) => replies.push(resolve));
+    redis.eval.mockImplementationOnce(held);
+    evalsha.mockImplementationOnce(held);
+    const order: unknown[] = [];
+
+    const full = cached.eval('return 2', 0).then((reply) => order.push(reply));
+    const bySha = cached.eval(SCRIPT, 0).then((reply) => order.push(reply));
+    await vi.waitFor(() => expect(replies).toHaveLength(2));
+    // Both in one turn, as replies that arrive in one packet do.
+    replies[0]!('first');
+    replies[1]!('second');
+    await Promise.all([full, bySha]);
+
+    expect(order).toEqual(['first', 'second']);
+  });
+
   it('still returns the reply when the digest fails', async () => {
     const { redis } = clientWithEvalsha();
     redis.eval.mockResolvedValue('first');

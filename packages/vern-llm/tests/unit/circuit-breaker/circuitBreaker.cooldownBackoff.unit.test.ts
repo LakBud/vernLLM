@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CircuitBreaker } from '../../../src/circuitBreaker.js';
+import { buildCooldownBackoff } from '../../../src/internal/utils/circuit-breaker/circuitBucket.utils.js';
 
 // Tests switch to fake timers and spies themselves. Restoring here means a failed assertion
 // can't leak them into the next test.
@@ -237,35 +238,129 @@ describe('CircuitBreaker, cooldown backoff (unit)', () => {
     expect(() => cb.assertClosed()).not.toThrow();
   });
 
-  it('a backoff function returning a negative number is clamped to 0', () => {
+  it('falls back to cooldownMs when the function throws or returns a bad value, logging once', () => {
+    vi.useFakeTimers();
+    const rejected = Promise.reject(new Error('async backoff'));
+    const results: (() => unknown)[] = [
+      () => {
+        throw new Error('off the end of the table');
+      },
+      () => {
+        throw 'not an Error';
+      },
+      () => {
+        throw Object.create(null);
+      },
+      () => -500,
+      () => Number.NaN,
+      () => Number.NEGATIVE_INFINITY,
+      () => '30s',
+      () => '',
+      () => Object.create(null),
+      () => undefined,
+      () => rejected,
+    ];
+
+    for (const result of results) {
+      const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const cb = new CircuitBreaker({
+        threshold: 1,
+        cooldownMs: 1000,
+        cooldownBackoff: result as () => number,
+      });
+      cb.setLogger(logger);
+
+      for (let open = 0; open < 2; open++) {
+        cb.recordFailure();
+        vi.advanceTimersByTime(999);
+        expect(cb.getState()).toBe('open');
+        vi.advanceTimersByTime(1);
+        cb.assertClosed();
+      }
+
+      expect(logger.error).toHaveBeenCalledTimes(1);
+      expect(logger.error.mock.calls[0]?.[0]).toContain('cooldownBackoff');
+    }
+  });
+
+  // What `condition && { multiplier: 2 }` gives in plain JavaScript.
+  it.each([false, 0, '', null])('treats %o as no backoff', (value) => {
     vi.useFakeTimers();
     const cb = new CircuitBreaker({
       threshold: 1,
       cooldownMs: 1000,
-      cooldownBackoff: () => -500,
+      cooldownBackoff: value as unknown as undefined,
     });
 
-    cb.recordFailure();
-    // A 0ms cooldown is already elapsed, so getState reports trial-ready.
-    expect(cb.getState()).toBe('half-open');
-    // Clamped to 0: no wait at all, admits a trial immediately.
-    expect(() => cb.assertClosed()).not.toThrow();
-    expect(cb.getState()).toBe('half-open');
+    for (let open = 0; open < 2; open++) {
+      cb.recordFailure();
+      vi.advanceTimersByTime(999);
+      expect(cb.getState()).toBe('open');
+      vi.advanceTimersByTime(1);
+      cb.assertClosed();
+    }
   });
 
-  it('treats a NaN cooldownBackoff result as a zero-length cooldown', () => {
+  it('keeps the circuit open until close() when the function returns Infinity', () => {
     vi.useFakeTimers();
+    const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const cb = new CircuitBreaker({
       threshold: 1,
       cooldownMs: 1000,
-      cooldownBackoff: () => Number.NaN,
+      cooldownBackoff: () => Number.POSITIVE_INFINITY,
     });
+    cb.setLogger(logger);
 
     cb.recordFailure();
-    // A NaN backoff result is clamped to 0, so the circuit should already
-    // be eligible to move to half-open with no time advanced at all.
-    expect(() => cb.assertClosed()).not.toThrow();
+    vi.advanceTimersByTime(365 * 24 * 3_600_000);
+
+    expect(cb.getState()).toBe('open');
+    cb.close();
+    expect(cb.getState()).toBe('closed');
+    expect(logger.error).not.toHaveBeenCalled();
   });
+
+  it.each([0, 0.5, 0.999])(
+    'the options form stays finite or at maxMs after huge growth, with Math.random at %s',
+    (random) => {
+      vi.spyOn(Math, 'random').mockReturnValue(random);
+      const uncapped = buildCooldownBackoff({ multiplier: 2 })!(100_000, 1000);
+      const capped = buildCooldownBackoff({ multiplier: 2, maxMs: 60_000 })!(100_000, 1000);
+
+      expect(Number.isFinite(uncapped)).toBe(true);
+      expect(uncapped).toBeGreaterThanOrEqual(1000);
+      expect(capped).toBeGreaterThanOrEqual(1000);
+      expect(capped).toBeLessThanOrEqual(60_000);
+    },
+  );
+
+  it.each([0, 0.5, 2, Number.POSITIVE_INFINITY])(
+    'an Infinity cooldownMs never gives NaN with multiplier %s',
+    (multiplier) => {
+      for (const reopenCount of [0, 1, 100_000]) {
+        expect(buildCooldownBackoff({ multiplier })!(reopenCount, Number.POSITIVE_INFINITY)).toBe(
+          Number.POSITIVE_INFINITY,
+        );
+      }
+    },
+  );
+
+  it.each([{ multiplier: 2 }, { multiplier: 2, maxMs: Number.POSITIVE_INFINITY }])(
+    'keeps an Infinity cooldownMs open with %o',
+    (cooldownBackoff) => {
+      vi.useFakeTimers();
+      const cb = new CircuitBreaker({
+        threshold: 1,
+        cooldownMs: Number.POSITIVE_INFINITY,
+        cooldownBackoff,
+      });
+
+      cb.recordFailure();
+      vi.advanceTimersByTime(365 * 24 * 3_600_000);
+
+      expect(cb.getState()).toBe('open');
+    },
+  );
 
   it('recordSuccess resets reopenCount, so a later reopen starts the backoff over', () => {
     vi.useFakeTimers();

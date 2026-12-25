@@ -87,8 +87,9 @@ export function createSnapshots(buckets: Bucket[]): Snapshots {
         if (change.settledAt !== Infinity) return;
         change.settledAt = ++tick;
         change.ranAt = ranAt;
-        // The applied reply ran after the change did, and was only handled first.
-        if (ranAt <= snap.ranAt) snap.changes.delete(change);
+        // The applied reply ran after the change did, and was only handled first. An equal time
+        // proves nothing, as Redis can give two commands the same one, so the change is kept.
+        if (ranAt < snap.ranAt) snap.changes.delete(change);
       };
     },
 

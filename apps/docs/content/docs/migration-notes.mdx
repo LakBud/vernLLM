@@ -122,6 +122,23 @@ to it. Otherwise old entries go away when their `ttl` ends.
 
 See [Error Handling](/docs/core/error-handling#error-codes).
 
+## 3.3.0: Bad circuit breaker options throw
+
+Some bad numbers used to be accepted and left the breaker unable to protect you. They now throw
+`LLMError('invalid_params')` at construction:
+
+- `threshold`, `tripping.threshold`, `cooldownMs`, `cooldownBackoff.multiplier` and
+  `cooldownBackoff.maxMs` must be numbers of 0 or more. Numeric strings such as `'30000'` still work.
+  `NaN`, negative values, blank strings, booleans and strings such as `'30s'` are refused. So is a
+  `cooldownBackoff` object without a `multiplier`.
+- A `CooldownBackoff` function that throws, or returns anything but a number or numeric string of 0
+  or more, now gets `cooldownMs` for that open and one error log. Before, a bad result mostly meant
+  no cooldown, and a throw left the circuit stuck half open. `Infinity` still keeps it open until
+  `closeCircuit()`.
+- With `isolateByModel`, a call admitted before the circuit opened is now ignored if it succeeds or
+  fails after recovery. A late success no longer clears newer failures, so the circuit can open where
+  it stayed closed before.
+
 ## 3.1.0: Provider refusals no longer retry or fall back
 
 A response where the provider declined and returned no content used to throw `empty_response`.

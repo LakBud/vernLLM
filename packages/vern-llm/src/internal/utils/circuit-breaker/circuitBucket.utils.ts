@@ -16,15 +16,18 @@ import type { LLMErrorCode } from '../../../types/errors.js';
 export function buildCooldownBackoff(
   option: ExponentialBackoffOptions | CooldownBackoff | undefined,
 ): CooldownBackoff | undefined {
-  if (option === undefined) return undefined;
+  // Any falsy value is unset, such as the `false` from `condition && { multiplier: 2 }`.
+  if (!option) return undefined;
   if (typeof option === 'function') return option;
 
   const { multiplier, maxMs = Infinity } = option;
   return (reopenCount, baseCooldownMs) => {
-    const exp = Math.min(baseCooldownMs * multiplier ** reopenCount, maxMs);
+    // Capped to a finite number, so long growth never latches the circuit open or jitters to NaN.
+    const exp = Math.min(baseCooldownMs * multiplier ** reopenCount, maxMs, Number.MAX_VALUE);
     // Only an explicit `maxMs` below the base may lower the floor; a
     // shrinking `multiplier` must not. The ternary also maps a NaN `exp` to the floor.
     const floor = Math.min(baseCooldownMs, maxMs);
+    if (floor === Infinity) return floor;
     const upper = exp > floor ? exp : floor;
     return floor + fullJitter(upper - floor);
   };
@@ -53,8 +56,6 @@ export interface CircuitBucket {
   failuresByReason: Map<LLMErrorCode | 'unknown', number>;
   /** Cooldown for this open period, sampled once so a jittered value doesn't change mid-cooldown. */
   cooldownMsForOpen: number;
-  /** Breaker-wide generation this bucket last opened in, 0 if never opened. */
-  openedInGeneration: number;
 }
 
 export function newBucket(): CircuitBucket {
@@ -66,7 +67,6 @@ export function newBucket(): CircuitBucket {
     reopenCount: 0,
     failuresByReason: new Map(),
     cooldownMsForOpen: 0,
-    openedInGeneration: 0,
   };
 }
 

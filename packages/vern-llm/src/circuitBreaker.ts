@@ -1,5 +1,10 @@
 import { RollingRatio } from './internal/rollingRatio.js';
 import {
+  assertValidBreakerOptions,
+  toNumber,
+} from './internal/utils/circuit-breaker/breakerOptions.utils.js';
+import { reportRejection } from './internal/utils/circuit-breaker/circuitBreaker.utils.js';
+import {
   attributeFailure,
   buildCooldownBackoff,
   claimOf,
@@ -10,11 +15,15 @@ import {
   UNLABELED_MODEL,
   type CircuitBucket,
 } from './internal/utils/circuit-breaker/circuitBucket.utils.js';
+import { callHookSafely, createSafeLogger, logHookError } from './internal/utils/logger.utils.js';
 import { validateMinCalls, validateRatio } from './internal/utils/validate.utils.js';
+import { ConsoleLogger, type Logger } from './logger.js';
 import { LLMError, type LLMErrorCode } from './types/errors.js';
 
-import type { Logger } from './logger.js';
 import type { MiddlewareStateBag } from './types/middleware.js';
+
+/** How many models' last open is remembered for late outcomes, see `lastOpened`. */
+const MAX_REMEMBERED_OPENS = 1000;
 
 /** The call this mutation happened as part of, forwarded to `onStateChange` untouched. */
 export interface CircuitBreakerCallContext {
@@ -44,9 +53,12 @@ export type CircuitBreakerStateChangeHandler = (
 ) => void;
 
 export interface CircuitBreakerOptions {
-  /** Consecutive failures before the circuit opens, default 5 */
+  /** Consecutive failures before the circuit opens, default 5. 0 or more. */
   threshold?: number;
-  /** How long the circuit stays open before allowing a trial request, in ms. Default 30000 */
+  /**
+   * How long the circuit stays open before allowing a trial request, in ms. Default 30000. 0 or
+   * more; `Infinity` keeps it open until `close()`.
+   */
   cooldownMs?: number;
   onStateChange?: CircuitBreakerStateChangeHandler;
   /**
@@ -74,7 +86,11 @@ export interface CircuitBreakerOptions {
   tripping?: TrippingOption;
 }
 
-/** Computes the cooldown for a bucket's `reopenCount`-th repeat open. */
+/**
+ * Computes the cooldown for a bucket's `reopenCount`-th repeat open. `Infinity` keeps the circuit
+ * open until `close()`. A throw, or a result that is not a number of 0 or more, is logged once and
+ * `cooldownMs` is used.
+ */
 export type CooldownBackoff = (reopenCount: number, baseCooldownMs: number) => number;
 
 export interface ExponentialBackoffOptions {
@@ -205,7 +221,11 @@ export interface CircuitBreakerAdapter {
   open?(model?: string, context?: CircuitBreakerCallContext): void;
   /** Manually closes the circuit, without requiring a real success first. Same opt-in reasoning as `open`. */
   close?(model?: string, context?: CircuitBreakerCallContext): void;
-  /** Gives back a half-open trial slot when a call ends without `recordSuccess` or `recordFailure`. Idempotent, and a no-op for a call that holds no slot. */
+  /**
+   * Gives back a half-open trial slot when a call ends without `recordSuccess` or `recordFailure`.
+   * Idempotent, and a no-op for a call that holds no slot. The built in breaker finds the slot by
+   * `context`, so without one it does nothing: pass the object you gave `assertClosed`.
+   */
   releaseTrial?(model?: string, context?: CircuitBreakerCallContext): void;
   /** Awaited right before `assertClosed` to refresh local state. Never blocks or fails a call: a rejection or `prepareTimeoutMs` is logged and the call carries on. */
   prepare?(model?: string, context?: CircuitBreakerCallContext): Promise<void>;
@@ -250,10 +270,22 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   private generation = 0;
   /** Each admission's generation, keyed by its claim, so its outcome can be told apart from a later generation's. */
   private readonly admittedInGeneration = new WeakMap<object, number>();
+  /**
+   * The generation each key last opened in, oldest first. Outlives the bucket, which is dropped once
+   * idle. Holds only keys that have opened, up to `MAX_REMEMBERED_OPENS`. A forgotten key's
+   * outcomes all count.
+   */
+  private readonly lastOpened = new Map<string, number>();
+  /** Keys whose `tripping.reset` threw, so may still hold failures from before the close. */
+  private readonly unresetKeys = new Set<string>();
+  private logger: Logger = createSafeLogger(new ConsoleLogger(false));
+  private warnedAboutBackoff = false;
 
   constructor(options: CircuitBreakerOptions = {}) {
+    assertValidBreakerOptions(options);
     const threshold = options.threshold ?? 5;
-    this.cooldownMs = options.cooldownMs ?? 30_000;
+    // Converted, so a numeric string never reaches `cooldownBackoff`, where `+` would join it.
+    this.cooldownMs = toNumber(options.cooldownMs ?? 30_000);
     this.onStateChange = options.onStateChange ?? (() => {});
     this.isolateByModel = options.isolateByModel ?? false;
     // Clamped rather than thrown, same as `TokenBucket.give`.
@@ -265,6 +297,11 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
 
     this.cooldownBackoff = buildCooldownBackoff(options.cooldownBackoff);
     this.tripping = buildTripping(options.tripping ?? { kind: 'consecutive', threshold });
+  }
+
+  /** Where a throwing callback is logged. `VernLLM` passes its own logger; the default is the console. */
+  setLogger(logger: Logger): void {
+    this.logger = createSafeLogger(logger);
   }
 
   /**
@@ -324,7 +361,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
       return;
     }
 
-    if (this.isFromEarlierGeneration(bucket, context)) return;
+    if (this.isFromEarlierGeneration(model, context)) return;
 
     if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket.trial, context)) {
       // Outcome recorded, so this call's permit is spent: a later
@@ -343,7 +380,9 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     if (bucket.state === 'open') return;
 
     resetBucket(bucket);
-    this.tripping.onSuccess(this.trippingKeyFor(model));
+    const key = this.trippingKeyFor(model);
+    this.retryFailedReset(key);
+    this.callTripping('onSuccess', () => this.tripping.onSuccess(key));
     this.transition(bucket, 'closed', model, context);
 
     // Drop only the idle bucket. The tripping state stays, since a rolling
@@ -355,9 +394,10 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
 
   /** `code`, when present, is the failing `LLMError`'s `code`. Missing attributes to `'unknown'`. */
   recordFailure(model?: string, context?: CircuitBreakerCallContext, code?: LLMErrorCode): void {
-    const bucket = this.ensureBucketFor(model);
+    // Checked before a bucket is allocated, so a late failure leaves none behind.
+    if (this.isFromEarlierGeneration(model, context)) return;
 
-    if (this.isFromEarlierGeneration(bucket, context)) return;
+    const bucket = this.ensureBucketFor(model);
 
     if (bucket.state === 'half-open' && bucket.trial && claimsCurrentTrial(bucket.trial, context)) {
       if (context) bucket.trial.holders.delete(claimOf(context));
@@ -377,7 +417,10 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     bucket.consecutiveFailures += 1;
     attributeFailure(bucket, code);
 
-    if (this.tripping.onFailure(this.trippingKeyFor(model))) {
+    const key = this.trippingKeyFor(model);
+    this.retryFailedReset(key);
+    const trips = this.callTripping('onFailure', () => this.tripping.onFailure(key));
+    if (trips) {
       this.openBucket(bucket, model, context);
     }
   }
@@ -385,6 +428,9 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   /**
    * Gives back the trial slot `context`'s call claimed when it ended without an outcome. Safe to
    * call on any failure path: a no-op without a live permit.
+   *
+   * The slot is found by `context`, so without one this does nothing and a half-open circuit can stay
+   * waiting on a trial that will never report. Pass the same object to `assertClosed` and here.
    */
   releaseTrial(model?: string, context?: CircuitBreakerCallContext): void {
     if (!context) return;
@@ -428,7 +474,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     const bucket = this.ensureBucketFor(model);
 
     resetBucket(bucket);
-    this.tripping.reset(this.trippingKeyFor(model));
+    this.resetTripping(model);
     this.transition(bucket, 'closed', model, context);
 
     // transition() may have synchronously re-entered, so re-check state rather than assuming it still holds.
@@ -448,7 +494,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   ): void {
     bucket.openedAt = Date.now();
     bucket.cooldownMsForOpen = this.computeCooldown(bucket);
-    bucket.openedInGeneration = ++this.generation;
+    this.rememberOpen(model);
     this.transition(bucket, 'open', model, context);
   }
 
@@ -456,9 +502,84 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   private computeCooldown(bucket: CircuitBucket): number {
     if (!this.cooldownBackoff) return this.cooldownMs;
 
-    const computed = this.cooldownBackoff(bucket.reopenCount, this.cooldownMs);
-    if (Number.isNaN(computed)) return 0;
-    return Math.max(0, computed);
+    let computed: unknown;
+    try {
+      computed = this.cooldownBackoff(bucket.reopenCount, this.cooldownMs);
+    } catch {
+      // The thrown value is left out: it can hold secrets, and the breaker has no redactor.
+      this.reportBadBackoff('threw');
+      return this.cooldownMs;
+    }
+
+    // `NaN` fails the comparison too.
+    const cooldown = toNumber(computed);
+    if (cooldown >= 0) return cooldown;
+
+    // An async function's rejection must not go unhandled.
+    void Promise.resolve(computed).catch(() => {});
+    this.reportBadBackoff(`returned ${typeof computed === 'number' ? computed : typeof computed}`);
+    return this.cooldownMs;
+  }
+
+  private reportBadBackoff(problem: string): void {
+    if (this.warnedAboutBackoff) return;
+    this.warnedAboutBackoff = true;
+    this.logger.error(
+      `[VernLLM] circuitBreaker.cooldownBackoff ${problem}. Using cooldownMs (${this.cooldownMs}) instead.`,
+    );
+  }
+
+  private rememberOpen(model: string | undefined): void {
+    const key = this.trippingKeyFor(model);
+    // Reinserted, so the map stays ordered oldest open first.
+    this.lastOpened.delete(key);
+    this.lastOpened.set(key, ++this.generation);
+
+    if (this.lastOpened.size > MAX_REMEMBERED_OPENS) {
+      this.lastOpened.delete(this.lastOpened.keys().next().value!);
+    }
+  }
+
+  /** A custom `TrippingPolicy` that throws is logged, so a transition is never left half made. */
+  private callTripping<T>(method: keyof TrippingPolicy, call: () => T): T | undefined {
+    try {
+      return call();
+    } catch (error) {
+      logHookError(this.logger, `circuitBreaker.tripping.${method}`, error);
+      return undefined;
+    }
+  }
+
+  private resetTripping(model: string | undefined): void {
+    const key = this.trippingKeyFor(model);
+    if (this.tryReset(key)) {
+      this.unresetKeys.delete(key);
+      return;
+    }
+    this.unresetKeys.add(key);
+    this.logger.error(
+      '[VernLLM] circuitBreaker closed without resetting its failure history. The reset is retried once before the next outcome.',
+      { model },
+    );
+  }
+
+  /**
+   * Retries a failed reset once, before the first outcome after the close, so it can't erase
+   * failures recorded since.
+   */
+  private retryFailedReset(key: string): void {
+    if (!this.unresetKeys.delete(key) || this.tryReset(key)) return;
+    this.logger.error(
+      '[VernLLM] circuitBreaker.tripping.reset failed again. Failures from before the close may reopen the circuit.',
+    );
+  }
+
+  private tryReset(key: string): boolean {
+    const done = this.callTripping('reset', () => {
+      this.tripping.reset(key);
+      return true;
+    });
+    return done === true;
   }
 
   private markAdmitted(context: CircuitBreakerCallContext | undefined): void {
@@ -466,16 +587,17 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   }
 
   /**
-   * True if this call was admitted before `bucket` last opened, so its outcome belongs to an ended
+   * True if this call was admitted before `model`'s circuit last opened, so its outcome belongs to an ended
    * generation. A call without context always counts.
    */
   private isFromEarlierGeneration(
-    bucket: CircuitBucket,
+    model: string | undefined,
     context: CircuitBreakerCallContext | undefined,
   ): boolean {
     if (!context) return false;
     const admitted = this.admittedInGeneration.get(claimOf(context));
-    return admitted !== undefined && admitted < bucket.openedInGeneration;
+    const opened = this.lastOpened.get(this.trippingKeyFor(model)) ?? 0;
+    return admitted !== undefined && admitted < opened;
   }
 
   /** Returns the bucket for a model if one already exists, without allocating. */
@@ -515,7 +637,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   /** Drops a reset model's bucket and lets `tripping` release that key's state too. */
   private forgetModel(model: string | undefined): void {
     this.dropBucket(model);
-    this.tripping.forget?.(this.trippingKeyFor(model));
+    this.callTripping('forget', () => this.tripping.forget?.(this.trippingKeyFor(model)));
   }
 
   /** Every state mutation routes through here, so `onStateChange` fires exactly once per real change. */
@@ -529,7 +651,14 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
 
     const from = bucket.state;
     bucket.state = to;
-    this.onStateChange(from, to, bucket.consecutiveFailures, model, context);
+    // The new state is already set, so a failing callback must not stop what follows.
+    callHookSafely(this.logger, 'circuitBreaker.onStateChange', () =>
+      reportRejection(
+        this.logger,
+        '[VernLLM] circuitBreaker.onStateChange rejected',
+        this.onStateChange(from, to, bucket.consecutiveFailures, model, context),
+      ),
+    );
   }
 
   /** Once every admitted trial has reported in, closes or reopens based on `halfOpenSuccessRatio`. */
@@ -549,7 +678,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
       // Reset rather than record a success, so failures from before the
       // circuit opened can't push a rolling window straight back over
       // its threshold. Same as the manual `close()`.
-      this.tripping.reset(this.trippingKeyFor(model));
+      this.resetTripping(model);
       this.transition(bucket, 'closed', model, context);
 
       if (this.isolateByModel && bucket.state === 'closed') {

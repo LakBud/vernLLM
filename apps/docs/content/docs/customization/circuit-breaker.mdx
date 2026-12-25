@@ -175,6 +175,10 @@ dispatch), `recordSuccess` and `recordFailure` never run, and the slot would sta
 `releaseTrial` so `VernLLM` can hand it back: the next call then becomes the trial. It must be
 idempotent, and a no-op for a call that holds no slot or whose outcome was already recorded.
 
+The built in `CircuitBreaker` finds the slot by `context`, so `releaseTrial(model)` without one does
+nothing. If you drive it yourself, pass the same object to `assertClosed` and `releaseTrial`, see
+[Core Reliability Classes](/docs/standalone/core).
+
 Track who holds a slot by `context.claim`, the same object on `assertClosed` and on the outcome or
 release that follows. A call that hedges or falls back has several claims under one `context.state`,
 so a slot keyed by `state` can be settled by the wrong one.
@@ -401,8 +405,16 @@ const llm = new VernLLM({
 });
 ```
 
+Return a number or numeric string of 0 or more, or `Infinity` to keep the circuit open until `closeCircuit()`. A throw
+or any other result, a promise included, is logged once and that open uses `cooldownMs`.
+
 `reopenCount` counts a trial that failed back to open, not the first open from a closed circuit,
 and resets to 0 on recovery, the same moments `TrippingPolicy.reset()` fires.
+
+If `reset()` throws, the circuit still closes, and a second error says it closed without resetting
+its failure history. The state reads `'closed'` as usual. The reset is retried once, before the next
+outcome is recorded. If that also throws, this is logged too, and the old failures can reopen the
+circuit.
 
 <Callout type="warn">
   The `{ multiplier, maxMs }` shorthand applies full jitter to the growth above `cooldownMs`, so
