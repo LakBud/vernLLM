@@ -1,8 +1,8 @@
 import { unrefTimer, type TimerHandle } from '../shared/timing/timers.utils.js';
-import { TAKE_RECORD_MS } from './scripts.js';
 
 import type { AdapterLogger } from '../shared/logger.utils.js';
 import type { Bucket } from './buckets.utils.js';
+import type { TAKE_RECORD_MS } from './scripts.js';
 
 /** Pause between tries while Redis is failing. */
 const RETRY_MS = 1000;
@@ -10,27 +10,36 @@ const RETRY_MS = 1000;
 /** How long one try may go unanswered. A hung command rejects nothing, and may never have been sent. */
 const ANSWER_MS = 1000;
 
-/** Rollbacks of takes no call holds. Each may run any number of times, since Redis undoes a take once. */
-export interface Rollbacks {
+/**
+ * How long a rate limit take is remembered. Typed by the scripts' own constant, so the two cannot
+ * drift, without bundling the limiter's scripts into the usage store.
+ */
+const TAKE_KEPT_MS: typeof TAKE_RECORD_MS = 60_000;
+
+/**
+ * Rollbacks of takes or holds no call has. Each may run any number of times, since Redis undoes one
+ * once.
+ */
+export interface Rollbacks<T = Bucket> {
   /**
-   * Undoes a take. Settles after the first try and never rejects. One that fails or goes unanswered
-   * is retried in the background.
+   * Undoes `id` on `target`. Settles after the first try and never rejects. One that fails or goes
+   * unanswered is retried in the background, for up to `keepMs`.
    */
-  run(bucket: Bucket, leaseId: string): Promise<void>;
+  run(target: T, id: string, keepMs?: number): Promise<void>;
   /** Drops the retries still waiting. */
   stop(): void;
 }
 
-export function createRollbacks(deps: {
-  undo(bucket: Bucket, leaseId: string): Promise<void>;
-  log: AdapterLogger;
-}): Rollbacks {
+export function createRollbacks<T = Bucket>(deps: {
+  undo(target: T, id: string): Promise<unknown>;
+  log?: AdapterLogger;
+}): Rollbacks<T> {
   const { undo, log } = deps;
 
   interface Failed {
-    bucket: Bucket;
-    leaseId: string;
-    /** Past this Redis has forgotten the take, so a retry would do nothing. */
+    target: T;
+    id: string;
+    /** Past this Redis has dropped it by itself, so a retry would do nothing. */
     expiresAt: number;
   }
   const failed = new Set<Failed>();
@@ -38,13 +47,13 @@ export function createRollbacks(deps: {
   let retrying = false;
   let stopped = false;
 
-  /** One try, failed once it goes unanswered. A late answer is harmless, since Redis undoes a take once. */
-  function attempt(bucket: Bucket, leaseId: string): Promise<void> {
+  /** One try, failed once it goes unanswered. A late answer is harmless, since Redis undoes it once. */
+  function attempt(target: T, id: string): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const unanswered = setTimeout(() => reject(new Error('no reply in time')), ANSWER_MS);
       unrefTimer(unanswered);
 
-      void undo(bucket, leaseId)
+      void undo(target, id)
         .then(resolve, reject)
         .finally(() => clearTimeout(unanswered));
     });
@@ -66,7 +75,7 @@ export function createRollbacks(deps: {
       if (Date.now() >= entry.expiresAt) continue;
 
       try {
-        await attempt(entry.bucket, entry.leaseId);
+        await attempt(entry.target, entry.id);
       } catch {
         // To the back, so one bad key can't hold up the rest.
         if (!stopped) failed.add(entry);
@@ -79,14 +88,14 @@ export function createRollbacks(deps: {
   }
 
   return {
-    async run(bucket, leaseId) {
+    async run(target, id, keepMs = TAKE_KEPT_MS) {
       try {
-        await attempt(bucket, leaseId);
+        await attempt(target, id);
       } catch (error) {
         if (stopped) return;
         // Once per outage, not once per call it fails.
-        if (failed.size === 0) log.failure('rollback', error);
-        failed.add({ bucket, leaseId, expiresAt: Date.now() + TAKE_RECORD_MS });
+        if (failed.size === 0) log?.failure('rollback', error);
+        failed.add({ target, id, expiresAt: Date.now() + keepMs });
         schedule();
       }
     },

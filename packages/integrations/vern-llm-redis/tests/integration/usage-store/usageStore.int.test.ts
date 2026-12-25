@@ -5,7 +5,7 @@ import { describe, expect } from 'vitest';
 import { SETTLE_SCRIPT } from '../../../src/internal/usage-store/scripts.js';
 import { redisUsageStore, type UsageScope } from '../../../src/usageStore.js';
 import { it } from '../../fixtures.js';
-import { uniquePrefix, waitUntil } from '../../helpers.js';
+import { connect, uniquePrefix, waitUntil } from '../../helpers.js';
 
 import type { RedisClient } from '../../../src/types.js';
 import type { Redis } from 'ioredis';
@@ -64,6 +64,86 @@ describe.concurrent('redisUsageStore, real Redis', () => {
 
     if (held.ok) await store.commit(held.id, amount(100));
     await expect(store.read(s)).resolves.toEqual({ spent: amount(100), reserved: amount(0) });
+  });
+
+  /** A client whose `eval` goes through `run`, numbered from 1. */
+  const through = (
+    redis: Redis,
+    run: (n: number, send: () => Promise<unknown>) => Promise<unknown>,
+  ): RedisClient => {
+    let calls = 0;
+    return {
+      get: (key) => redis.get(key),
+      set: (key, value, mode, ms) => redis.set(key, value, mode, ms),
+      del: (...keys) => redis.del(...keys),
+      eval: (script, keys, ...args) => run(++calls, () => redis.eval(script, keys, ...args)),
+    };
+  };
+  const lost = () => new Error('Command timed out');
+
+  it('releases the hold of a reserve whose reply was lost', async ({ redis }) => {
+    const client = through(redis, async (n, send) => {
+      const reply = await send();
+      if (n === 1) throw lost();
+      return reply;
+    });
+    const store = redisUsageStore(client, { keyPrefix: uniquePrefix('us') });
+    const s = scope('a');
+
+    await expect(store.reserve([s], amount(600), 60_000)).rejects.toThrow('reserve');
+
+    await waitUntil(async () => (await store.read(s)).reserved.nanoUsd === 0);
+    await expect(store.reserve([s], amount(1_000), 60_000)).resolves.toMatchObject({ ok: true });
+  });
+
+  it('holds nothing for a reserve that runs after its cleanup, and leaves newer holds', async ({
+    redis,
+  }) => {
+    let late!: () => Promise<unknown>;
+    let cleaned!: Promise<unknown>;
+    const client = through(redis, (n, send) => {
+      if (n === 1) {
+        late = send;
+        return Promise.reject(lost());
+      }
+      const reply = send();
+      if (n === 2) cleaned = reply;
+      return reply;
+    });
+    const store = redisUsageStore(client, { keyPrefix: uniquePrefix('us') });
+    const s = scope('a');
+
+    await expect(store.reserve([s], amount(600), 60_000)).rejects.toThrow('reserve');
+    await cleaned;
+    await expect(store.reserve([s], amount(300), 60_000)).resolves.toMatchObject({ ok: true });
+    await late();
+
+    await expect(store.read(s)).resolves.toEqual({ spent: amount(0), reserved: amount(300) });
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(lost())],
+    ['never gets an answer', () => new Promise(() => {})],
+  ])('tries again when the cleanup %s', async (_label, broken) => {
+    const redis = connect();
+    try {
+      const client = through(redis, async (n, send) => {
+        if (n === 2) return broken();
+        const reply = await send();
+        if (n === 1) throw lost();
+        return reply;
+      });
+      const store = redisUsageStore(client, { keyPrefix: uniquePrefix('us') });
+      const s = scope('a');
+
+      await expect(store.reserve([s], amount(600), 60_000)).rejects.toThrow('reserve');
+
+      await waitUntil(async () => (await store.read(s)).reserved.nanoUsd === 0, {
+        timeoutMs: 5_000,
+      });
+    } finally {
+      await redis.quit();
+    }
   });
 
   it('frees the hold of a dead process when the client adds its own key prefix', async ({
