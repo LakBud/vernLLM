@@ -7,7 +7,18 @@ icon: TriangleAlert
 This page tracks breaking changes in `vern-llm-redis`. For `vern-llm` itself, see
 [Migration Notes](/docs/migration-notes).
 
-## 0.4.2: AIMD bounds win over the stored ceiling
+## 0.5.0: `aimd.increaseBy` is spread over a minute
+
+`increaseBy` used to be added to the shared ceiling on every successful release. It is now how much
+the ceiling rises over one minute of calls at that ceiling, across every process: each release adds
+`increaseBy` divided by the ceiling, as `vern-llm` 3.3.0 does in memory. Review your value, about a
+tenth of the provider's limit is a good start. No key needs deleting.
+
+During a rolling deploy, old and new processes share the ceiling and each applies its own rule, so it
+keeps climbing fast until the last old process stops. From 100 with `increaseBy: 10`, 100 successes
+raise it to about 110 with only new processes, and about 206 when one in ten comes from an old one.
+
+## 0.5.0: AIMD bounds win over the stored ceiling
 
 With `aimd`, `redisRateLimit` now holds the ceiling inside `minCapacity` and `maxCapacity`, whatever
 is stored in Redis. Lowering `maxCapacity` takes effect at once, and no key needs deleting.

@@ -284,7 +284,7 @@ export function parseQueueResult(raw: unknown): { isHead: boolean; depth: number
 }
 
 /**
- * AIMD resize: add on 'grow', multiply on 'shrink', at most one shrink per
+ * AIMD resize: add amount / ceiling on 'grow', as core does, multiply on 'shrink', at most one shrink per
  * shrinkWindowMs across processes. KEYS: bucket, ceiling key. ARGV: op,
  * amount, initialCapacity, shrinkWindowMs, minCapacity, maxCapacity.
  */
@@ -297,7 +297,7 @@ local shrinkWindowMs = tonumber(ARGV[4])
 ${READ_CAP}
 
 if op == 'grow' then
-  cap = math.min(cap + amount, maxCap)
+  cap = math.min(cap + amount / cap, maxCap)
 else
   local shrunkAt = tonumber(redis.call('HGET', KEYS[2], 'shrunkAt'))
   if shrunkAt and now >= shrunkAt and now - shrunkAt < shrinkWindowMs then
