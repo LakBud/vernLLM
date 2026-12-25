@@ -307,3 +307,58 @@ function mapLatency(latencies: Record<string, number>): Raw {
     Object.entries(latencies).map(([name, latencyMs]) => [name, { latencyMs }]),
   );
 }
+
+describe('a price of 0', () => {
+  const priced = (prices: Record<string, number | undefined>) =>
+    Object.fromEntries(Object.entries(prices).map(([name, costUsd]) => [name, { costUsd }]));
+
+  it.each(['cost', 'effectiveCost'] as const)('ranks free targets first by %s', (metric) => {
+    const result = run(
+      rank({ [metric]: 1 }),
+      priced({ dear: 0.002, free: 0, cheap: 0.001, other: 0 }),
+    );
+    expect(result.order.slice(0, 2).sort()).toEqual(['free', 'other']);
+    expect(result.order.slice(2)).toEqual(['cheap', 'dear']);
+    expect(result.scores).toEqual({ dear: 4, free: 0, cheap: 3, other: 0 });
+  });
+
+  it('ties targets that are all free', () => {
+    expect(run(rank({ cost: 1 }), priced({ a: 0, b: 0 })).scores).toEqual({ a: 0, b: 0 });
+  });
+
+  it('keeps a negative or NaN price unknown', () => {
+    const result = run(rank({ cost: 1 }), priced({ a: 0, b: -1, c: Number.NaN, d: 1 }));
+    expect(result.scores).toEqual({ a: 0, b: 1.5, c: 1.5, d: 3 });
+  });
+
+  it('scores free next to unknown prices', () => {
+    const result = run(rank({ cost: 1 }), priced({ a: 0, b: undefined }));
+    expect(result.scores).toEqual({ a: 0, b: 0 });
+  });
+
+  it.each([
+    [1, 'paid'],
+    [0.5, 'free'],
+    [0, 'free'],
+  ])('charges a free target failing at %d for it on effectiveCost', (rate, first) => {
+    const result = run(rank({ effectiveCost: 1 }), {
+      paid: { costUsd: 1, qualityFailureRate: 0 },
+      free: { costUsd: 0, qualityFailureRate: rate },
+    });
+    expect(result.order[0]).toBe(first);
+  });
+
+  it('adds to other metrics, so a much slower free target loses', () => {
+    const slow = run(rank({ cost: 1, latency: 1 }), {
+      free: { costUsd: 0, latencyMs: 5_000 },
+      paid: { costUsd: 1, latencyMs: 100 },
+    });
+    expect(slow.order[0]).toBe('paid');
+
+    const two = run(rank({ cost: 1, latency: 1 }), {
+      slow: { costUsd: 0, latencyMs: 400 },
+      fast: { costUsd: 0, latencyMs: 100 },
+    });
+    expect(two.scores).toEqual({ slow: 2, fast: 0 });
+  });
+});

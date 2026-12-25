@@ -617,7 +617,13 @@ export class CallTracker {
 
         if (!failure && this.captureContent && deps.content) {
           const { content } = deps;
-          guard('captureOutput', () => content.captureOutput(attempt.span, value), undefined);
+          // Read now, since a stream sets the reason on the same object as it ends.
+          const reason = this.meta?.finishReason;
+          guard(
+            'captureOutput',
+            () => content.captureOutput(attempt.span, value, reason),
+            undefined,
+          );
         }
         this.closeAttempt(chain, attemptFailure);
       }

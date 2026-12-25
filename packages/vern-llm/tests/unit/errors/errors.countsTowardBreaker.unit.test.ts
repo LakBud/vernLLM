@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
 import { LLMError, type LLMErrorType } from '../../../src/types/errors.js';
-import { FallbackExhaustedError } from '../../../src/types/fallback.js';
+import { defaultFallbackOn, FallbackExhaustedError } from '../../../src/types/fallback.js';
 
 /**
  * `quota_exceeded` is the one type where `retryable` and
@@ -109,6 +109,32 @@ describe('response_truncated', () => {
   it('leaves a plain parse error non retryable', () => {
     expect(new LLMError('bad json', 'parse').retryable).toBe(false);
   });
+});
+
+describe('schema_enforcement_failed', () => {
+  it('is not retryable, moves on to the next target and never counts toward the breaker', () => {
+    const err = new LLMError('no match', 'validation', { code: 'schema_enforcement_failed' });
+
+    expect(err.retryable).toBe(false);
+    expect(err.countsTowardBreaker).toBe(false);
+    expect(defaultFallbackOn(err, { isLastTarget: false })).toBe('next');
+    expect(defaultFallbackOn(new LLMError('x', 'validation'), { isLastTarget: false })).toBe(
+      'stop',
+    );
+  });
+});
+
+describe('schema_enforcement_failed on any type', () => {
+  it.each(['api', 'validation'] as const)(
+    'is not retryable and never counts toward the breaker as %s',
+    (type) => {
+      const err = new LLMError('no match', type, { code: 'schema_enforcement_failed' });
+
+      expect(err.retryable).toBe(false);
+      expect(err.toSnapshot().retryable).toBe(false);
+      expect(err.countsTowardBreaker).toBe(false);
+    },
+  );
 });
 
 describe('provider_quota_exhausted', () => {

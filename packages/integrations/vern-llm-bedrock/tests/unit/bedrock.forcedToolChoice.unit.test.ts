@@ -64,12 +64,17 @@ describe('fromBedrock, models that reject forced tool_choice', () => {
     expect((error as LLMError).message).toContain("toolChoice: { name: 'lookup' }");
   });
 
-  it('rejects a forced choice on every Claude major 6 and later, whatever the family', async () => {
+  it.each([
+    'us.anthropic.claude-sonnet-5-5-v1:0',
+    'anthropic.claude-sonnet-5-6-v1:0',
+    'anthropic.claude-mythos-5-1-v1:0',
+    'anthropic.claude-sonnet-6-v1:0',
+  ])('rejects a forced choice on %s', async (model) => {
     const { client: bedrock, converse } = client();
 
     await expect(
       fromBedrock(bedrock).chat.completions.create(
-        request('anthropic.claude-sonnet-6-v1:0', { tools, tool_choice: 'required' }),
+        request(model, { tools, tool_choice: 'required' }),
         { signal },
       ),
     ).rejects.toMatchObject({ code: 'unsupported_capability' });
@@ -88,11 +93,26 @@ describe('fromBedrock, models that reject forced tool_choice', () => {
     expect(converse).toHaveBeenCalledOnce();
   });
 
-  it('uses outputConfig for jsonSchema without nativeStructuredOutputModels', async () => {
+  it('takes a family name like an object property as an ordinary model', async () => {
     const { client: bedrock, converse } = client();
 
     await fromBedrock(bedrock).chat.completions.create(
-      request('anthropic.claude-fable-5-1-v1:0', { response_format: jsonSchema }),
+      request('anthropic.claude-constructor-5-5-v1:0', { tools, tool_choice: 'required' }),
+      { signal },
+    );
+
+    expect(converse).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    'anthropic.claude-fable-5-1-v1:0',
+    'anthropic.claude-sonnet-5-5-v1:0',
+    'anthropic.claude-mythos-5-1-v1:0',
+  ])('uses outputConfig for jsonSchema on %s without a model list', async (model) => {
+    const { client: bedrock, converse } = client();
+
+    await fromBedrock(bedrock).chat.completions.create(
+      request(model, { response_format: jsonSchema }),
       { signal },
     );
 

@@ -59,8 +59,25 @@ describe('least-busy', () => {
     expect(result.order[0]).toBe('a');
   });
 
-  it('breaks a tie by declared order', () => {
-    expect(run({}, draws(0.99, 0)).order[0]).toBe('a');
+  it('gives a tie to the first draw, so equal load spreads over every target', () => {
+    expect(run({}, draws(0, 0)).order[0]).toBe('a');
+    expect(run({}, draws(0.5, 0)).order[0]).toBe('b');
+    expect(run({}, draws(0.99, 0)).order[0]).toBe('c');
+  });
+
+  it('gives a tie to each target by its weight', () => {
+    const rng = seededRng(3);
+    let b = 0;
+    for (let i = 0; i < 1_000; i++) {
+      if (run({}, rng, { a: 1, b: 9 }, ['a', 'b']).order[0] === 'b') b++;
+    }
+    expect(b).toBeGreaterThan(870);
+    expect(b).toBeLessThan(930);
+  });
+
+  it('keeps a zero weight behind every weighted target, however idle it is', () => {
+    const result = run({ a: 0, b: 2, c: 3 }, draws(0, 0), { a: 0, b: 1 });
+    expect(result.order).toEqual(['b', 'c', 'a']);
   });
 
   it('divides load by weight, so a heavier target takes more', () => {

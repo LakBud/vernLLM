@@ -68,6 +68,7 @@ describe('TargetState', () => {
   it('caps how many targets it tracks', () => {
     const state = new TargetState(1000);
     for (let i = 0; i < 1000; i++) state.attemptStarted(`t${i}`);
+    expect(state.attemptStarted('late')).toBe(false);
     expect(state.size).toBe(256);
     state.rateLimited('late', 1, 0);
     state.holdBack('late', 1, 0);

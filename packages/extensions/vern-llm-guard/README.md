@@ -52,7 +52,7 @@ provider sees    Write to x3f9a1c@redacted.invalid
 caller receives  Mail sent to jane@acme.com
 ```
 
-Tokens are keyed HMACs, so the same value always gets the same token and nothing is stored in a vault. An email token stays shaped like an address, so validators still pass.
+Tokens are keyed HMACs, so the same value always gets the same token and nothing is stored in a vault. An email token stays shaped like an address, so a plain address check still passes. A `schema` sees tokens, though, so a stricter rule such as a domain or a phone format rejects them: see [what a schema sees](https://vernllm.dev/docs/extensions/guard/features/redaction#what-a-schema-sees).
 
 ## What it does and does not do
 
