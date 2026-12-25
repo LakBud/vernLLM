@@ -186,8 +186,21 @@ describe('CallRecorder.track', () => {
   ])('knows whether %s left its cost unknown', async (_label, send, unknown) => {
     const recorder = new CallRecorder();
 
-    await recorder.track(send, false).catch(() => {});
+    await recorder
+      .track(send, false, 0, { running: () => true, settled: () => true })
+      .catch(() => {});
 
     expect(recorder.costUnknown).toBe(unknown);
+  });
+
+  it('knows the cost of an aborted request that never left', async () => {
+    const recorder = new CallRecorder();
+    const send = () => Promise.reject({ type: 'aborted' });
+
+    await recorder
+      .track(send, false, 0, { running: () => false, settled: () => false })
+      .catch(() => {});
+
+    expect(recorder.costUnknown).toBe(false);
   });
 });

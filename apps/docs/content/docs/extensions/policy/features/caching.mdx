@@ -38,10 +38,7 @@ shows up instead of passing silently:
 For a streamed join, the check runs when the stream ends, so it names the target that answered. It
 does not hold the stream back.
 
-<Callout type="warn">
-  A streamed join is not checked when the joiner gets no `meta` as it joins: the shared stream has
-  not opened yet, or the shared call is a plain `cachedCall`. Policy cannot tell who answered.
-</Callout>
+A joiner that left, or whose shared call failed, got no answer, so nothing is reported.
 
 A cache hit carries no record of which target answered, so it cannot be checked. A key that
 separates the callers is the only complete answer.

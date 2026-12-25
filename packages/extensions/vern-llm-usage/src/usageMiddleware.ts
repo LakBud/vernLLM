@@ -2,6 +2,7 @@ import {
   createMiddlewareRef,
   createStateKey,
   isStreamResult,
+  type AttemptContext,
   type CallResult,
   type MiddlewareStateBag,
   type VernLLMMiddleware,
@@ -19,7 +20,7 @@ import { createSavedSpend } from './internal/pricing/savedSpend.utils.js';
 import { warnIfPricesStale } from './internal/pricing/stalePrices.utils.js';
 import { createUsagePricer } from './internal/pricing/usagePricer.utils.js';
 import { applyEvent, isFinalUsage } from './internal/recorder/applyEvent.utils.js';
-import { CallRecorder } from './internal/recorder/callRecorder.js';
+import { CallRecorder, type SentProbe } from './internal/recorder/callRecorder.js';
 import { createStandalone } from './internal/standalone/holds.js';
 import { TotalsRegistry } from './internal/totals/totalsRegistry.js';
 import { usageBudgetKey } from './logFields.js';
@@ -40,6 +41,12 @@ import type {
 
 /** One module level ref, so registering two instances hits the core's duplicate ref check. */
 export const usageMiddlewareRef = createMiddlewareRef('usage');
+
+/** Without `requestSent`, an attempt counts as sent. */
+function sentProbe(ctx: AttemptContext): SentProbe {
+  const settled = (): boolean => ctx.requestSent?.() ?? true;
+  return { settled, running: () => settled() || !ctx.signal?.aborted };
+}
 
 /** The middleware to register, and the reads that belong to this instance. */
 export interface UsageMiddleware extends VernLLMMiddleware {
@@ -115,12 +122,14 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
   const recorderKey = createStateKey<Map<number, CallRecorder>>('usage.recorder');
 
   // Chains share `state`, so each `wrap` keeps its own recorder. A chain started inside `wrap` has
-  // none, and nothing says which chain started it, so it may belong to any call still running.
-  const recordersFor = (state: MiddlewareStateBag, chain = 0): CallRecorder[] => {
+  // none, and belongs to the nearest chain above it that does, or else to the main one.
+  const recorderFor = (
+    state: MiddlewareStateBag,
+    chain = 0,
+    parents: readonly number[] = [],
+  ): CallRecorder | undefined => {
     const recorders = state.get(recorderKey);
-    if (!recorders) return [];
-    const own = recorders.get(chain);
-    return own ? [own] : [...recorders.values()].filter((recorder) => !recorder.done);
+    return recorders?.get([chain, ...parents].find((n) => recorders.has(n)) ?? 0);
   };
 
   // No `enabled` on purpose: a function `enabled` makes the core deliver `onEvent`
@@ -179,14 +188,14 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
 
     // Runs once per provider request, after the limiter.
     dispatch: (_request, next, ctx) => {
-      const recorders = guard('trackRequest', () => recordersFor(ctx.state, ctx.chain), []);
+      const recorder = guard(
+        'trackRequest',
+        () => recorderFor(ctx.state, ctx.chain, ctx.chainParents),
+        undefined,
+      );
       // An attempt already aborted sends nothing.
-      if (ctx.signal?.aborted) return next();
-      // Followed by every call it may belong to, so a cut off keeps each hold that may be billed.
-      return recorders.reduce(
-        (send, recorder) => () => recorder.track(send, ctx.streaming === true, ctx.chain),
-        next,
-      )();
+      if (!recorder || ctx.signal?.aborted) return next();
+      return recorder.track(next, ctx.streaming === true, ctx.chain ?? 0, sentProbe(ctx));
     },
 
     onEvent: (event, ctx) => {
@@ -194,15 +203,10 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
         'handleEvent',
         () => {
           if (!ctx) return;
-          const recorders = recordersFor(ctx.state, ctx.chain);
-          // Every call that followed the stream learns that its cost is known.
-          if (isFinalUsage(event)) {
-            for (const follower of recorders) follower.streamReported(ctx.chain);
-          }
-          // A cost is charged once: to the call that returned this chain, else the latest one.
-          const recorder =
-            recorders.find((candidate) => candidate.returned(ctx.chain)) ?? recorders.pop();
-          if (recorder) applyEvent(recorder, event, priceUsage);
+          const recorder = recorderFor(ctx.state, ctx.chain, ctx.chainParents);
+          if (!recorder) return;
+          if (isFinalUsage(event)) recorder.streamReported(ctx.chain);
+          applyEvent(recorder, event, priceUsage);
         },
         undefined,
       );

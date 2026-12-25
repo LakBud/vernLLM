@@ -201,13 +201,8 @@ The hold is freed when nothing was sent: an abort while queued in the rate limit
 a middleware that blocks the call, or a refused budget. A request the provider answered with an error
 and no usage frees it too, and so does a connection that failed.
 
-One case is kept though nothing was sent. A `dispatch` hook of your own that runs inside this
-middleware, as any at the default position does, may still be waiting before `next()` when the call
-is aborted or passes its deadline. This middleware cannot tell that the request never went out.
-
-When middleware both outside and inside this one rerun a call, a cost can land on the wrong one of
-the parallel runs. The total can then be too high by up to a hold, or too low by the cost of an
-answer that landed on a run that was cut off.
+A request counts as sent once it is handed to the client. So one your client still holds back, in
+a queue of its own for example, keeps the hold when it is cut off.
 
 A cut off call is counted under `unknownSpendCalls` in the totals, which add nothing to the cost for
 the unknown part.

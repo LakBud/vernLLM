@@ -321,7 +321,7 @@ export function unfinishedEcho(
 }
 
 /** A value with every masked value inside it masked, so masking wins inside a longer value too. */
-function maskedInside(value: string, map: TokenMap): string {
+export function maskedInside(value: string, map: TokenMap): string {
   const masked = echoFor(map, false).masked;
   if (masked === undefined) return value;
   return coverMasked(value, masked, (token) => map.entries.get(token.toLowerCase())!.mask!);

@@ -1,5 +1,6 @@
 import { AlwaysOffSampler } from '@opentelemetry/sdk-trace';
 import {
+  captureTokenizerKey,
   createMiddlewareRef,
   InMemoryCacheAdapter,
   requireRef,
@@ -544,6 +545,219 @@ describe('content capture end to end', () => {
         await llm.cachedCall({ cacheKey: 'k', ttl: 1000, call })
       ).finalResult;
       expect(reasonOnSpan()).toBe('length');
+    });
+  });
+});
+
+describe('a capture tokenizer set by another middleware', () => {
+  let trace: TraceHarness;
+  let errorLog: ReturnType<typeof vi.fn<Logger['error']>>;
+  let logger: Logger;
+
+  beforeEach(() => {
+    trace = createTraceHarness();
+    errorLog = vi.fn<Logger['error']>();
+    logger = { debug: errorLog, warn: errorLog, error: errorLog };
+  });
+
+  afterEach(() => trace.shutdown());
+
+  const swap = (value: unknown) =>
+    JSON.parse(JSON.stringify(value).replaceAll('SECRET', 'TOKEN')) as unknown;
+
+  const redactor = (tokenize: (value: unknown) => unknown): VernLLMMiddleware => ({
+    name: 'redactor',
+    wrap: (_request, next, ctx) => {
+      ctx.state.set(captureTokenizerKey, tokenize);
+      return next();
+    },
+  });
+
+  const llmWith = (tokenize: (value: unknown) => unknown, extra: object = {}) =>
+    new VernLLM({
+      ...BASE,
+      client: createMockClient([textResponse('about SECRET', USAGE)]).client,
+      middleware: [
+        redactor(tokenize),
+        otelMiddleware({ tracer: trace.tracer, logger, captureContent: true }),
+      ],
+      ...extra,
+    });
+
+  const recorded = (key: string) =>
+    trace
+      .spans()
+      .map((span) => span.attributes[key])
+      .filter((value) => value !== undefined)
+      .map(String);
+
+  const call = {
+    userContent: 'tell SECRET',
+    systemPrompt: 'keep SECRET',
+    jsonMode: false as const,
+  };
+
+  it('applies it to the input, the system instructions and the output', async () => {
+    const answer = await llmWith(swap).call(call);
+
+    expect(answer).toBe('about SECRET');
+    for (const key of [
+      'gen_ai.input.messages',
+      'gen_ai.system_instructions',
+      'gen_ai.output.messages',
+    ]) {
+      expect(recorded(key).join()).toContain('TOKEN');
+      expect(recorded(key).join()).not.toContain('SECRET');
+    }
+  });
+
+  it('records neither when it throws, and logs nothing it threw', async () => {
+    const answer = await llmWith(() => {
+      throw new Error('SECRET');
+    }).call(call);
+
+    expect(answer).toBe('about SECRET');
+    expect(recorded('gen_ai.input.messages')).toEqual([]);
+    expect(recorded('gen_ai.system_instructions')).toEqual([]);
+    expect(recorded('gen_ai.output.messages')).toEqual([]);
+    expect(errorLog).toHaveBeenCalled();
+    expect(JSON.stringify(errorLog.mock.calls.map((args) => args.map(String)))).not.toContain(
+      'SECRET',
+    );
+  });
+
+  it.each(['hit', 'join'])('has no output to record on a cachedCall %s', async (mode) => {
+    const llm = llmWith(swap, { cache: new InMemoryCacheAdapter() });
+    const cached = () => llm.cachedCall({ cacheKey: 'k', ttl: 10_000, call });
+
+    if (mode === 'join') await Promise.all([cached(), cached()]);
+    else {
+      await cached();
+      await cached();
+    }
+
+    expect(trace.spans().filter((span) => span.name === 'vernllm.call')).toHaveLength(2);
+    expect(recorded('gen_ai.output.messages')).toHaveLength(1);
+  });
+
+  it('hands it the text, arguments and results, never the message structure', async () => {
+    // Redacts words that the recorded structure uses too.
+    const words = (value: unknown) =>
+      JSON.parse(
+        JSON.stringify(value).replaceAll(/user|assistant|tool|text|type/g, 'X'),
+      ) as unknown;
+    const answered = {
+      choices: [
+        {
+          message: {
+            content: null,
+            tool_calls: [
+              {
+                id: 'c2',
+                type: 'function' as const,
+                function: { name: 'tool', arguments: '{"user":"a"}' },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const llm = llmWith(words, { client: createMockClient([answered]).client });
+
+    await llm.call({
+      userContent: 'a user',
+      systemPrompt: 'some text',
+      history: [
+        {
+          role: 'assistant',
+          toolCalls: [{ id: 'c1', name: 'tool', arguments: {} }],
+        },
+        { role: 'tool', toolResults: [{ toolCallId: 'c1', content: { type: 'tool' } }] },
+      ],
+      jsonMode: false,
+      tools: [
+        { name: 'tool', description: 'a tool', parameters: { type: 'object', properties: {} } },
+      ],
+    });
+
+    expect(JSON.parse(recorded('gen_ai.input.messages')[0]!)).toEqual([
+      { role: 'assistant', parts: [{ type: 'tool_call', id: 'c1', name: 'tool', arguments: {} }] },
+      { role: 'tool', parts: [{ type: 'tool_call_response', id: 'c1', response: '{"X":"X"}' }] },
+      { role: 'user', parts: [{ type: 'text', content: 'a X' }] },
+    ]);
+    expect(JSON.parse(recorded('gen_ai.system_instructions')[0]!)).toEqual([
+      { type: 'text', content: 'some X' },
+    ]);
+    expect(JSON.parse(recorded('gen_ai.output.messages')[0]!)).toEqual([
+      {
+        role: 'assistant',
+        parts: [{ type: 'tool_call', id: 'c2', name: 'tool', arguments: { X: 'a' } }],
+        finish_reason: 'tool_call',
+      },
+    ]);
+  });
+
+  describe('a rerun inside it that gets a cached answer', () => {
+    const cases = ['hit', 'join'].flatMap((mode) =>
+      [false, true].map((stream) => ({ mode, stream })),
+    );
+
+    const run = async (mode: string, stream: boolean, keep: 'cached' | 'rerun') => {
+      const rerun: VernLLMMiddleware = {
+        name: 'rerun',
+        reruns: true,
+        wrap: async (_request, next) => {
+          const first = await next();
+          if (!first.cache) return first;
+          const second = await next.again!();
+          return keep === 'cached' ? first : second;
+        },
+      };
+      const answers = ['one', 'two'];
+      const llm = new VernLLM({
+        ...BASE,
+        client: stream
+          ? createMockStreamingClient(
+              answers.map((delta) => [{ type: 'text-delta' as const, delta }]),
+            ).client
+          : createMockClient(answers.map((text) => textResponse(text, USAGE))).client,
+        cache: new InMemoryCacheAdapter(),
+        middleware: [otelMiddleware({ tracer: trace.tracer, logger, captureContent: true }), rerun],
+      });
+      const cached = async () => {
+        const answer = await llm.cachedCall({
+          cacheKey: 'k',
+          ttl: 10_000,
+          call: { userContent: 'hi', jsonMode: false, stream },
+        });
+        if (typeof answer === 'string') return answer;
+        for await (const chunk of answer.chunks) void chunk;
+        return answer.finalResult;
+      };
+
+      const results =
+        mode === 'join'
+          ? await Promise.all([cached(), cached()])
+          : [await cached(), await cached()];
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      return { results, outputs: recorded('gen_ai.output.messages').join() };
+    };
+
+    it.each(cases)('records none for the cached $mode, stream $stream', async (c) => {
+      const { results, outputs } = await run(c.mode, c.stream, 'cached');
+
+      expect(results).toEqual(['one', 'one']);
+      expect(recorded('gen_ai.output.messages')).toHaveLength(1);
+      expect(outputs).toContain('one');
+    });
+
+    it.each(cases)('records the rerun answer it returns, $mode, stream $stream', async (c) => {
+      const { results, outputs } = await run(c.mode, c.stream, 'rerun');
+
+      expect([...results].sort()).toEqual(['one', 'two']);
+      expect(recorded('gen_ai.output.messages')).toHaveLength(2);
+      expect(outputs).toContain('two');
     });
   });
 });

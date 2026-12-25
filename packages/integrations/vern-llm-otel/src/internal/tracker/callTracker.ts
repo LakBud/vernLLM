@@ -11,6 +11,7 @@ import {
 } from '@opentelemetry/api';
 import {
   isStreamResult,
+  captureTokenizerKey,
   type AttemptContext,
   type CallMeta,
   type PreDispatchContext,
@@ -86,6 +87,8 @@ export class CallTracker {
   private streaming = false;
   private shortCircuitedBy: string | undefined;
   private meta: CallMeta | undefined;
+  /** The result is a `cachedCall` hit or join, so no attempt of this call produced it. */
+  private cached = false;
   private ended = false;
   /** Local rate limit waiting reported for the attempt about to be dispatched, by chain. */
   private readonly pendingWaitMs = new Map<number, number>();
@@ -289,8 +292,7 @@ export class CallTracker {
     // `request` is what the adapter received, after every transform, so a redacting transform
     // has always run by now, whatever the middleware order.
     if (this.captureContent && this.deps.content) {
-      const { content } = this.deps;
-      guard('captureInput', () => content.captureInput(span, request), undefined);
+      this.captureInput(span, request);
     }
 
     return span;
@@ -398,6 +400,7 @@ export class CallTracker {
         return;
       case 'result':
         this.meta = outcome.result.meta;
+        this.cached = outcome.result.cache !== undefined;
         if (isStreamResult(outcome.result.value)) this.openStream(outcome.result.value);
         else this.complete(undefined, outcome.result.value);
         return;
@@ -588,6 +591,38 @@ export class CallTracker {
     }
   }
 
+  /** Swaps a redacting middleware's values out of a piece of text before it is recorded. */
+  private tokenizer(): ((text: string) => string) | undefined {
+    const tokenize = this.ctx.state.get(captureTokenizerKey);
+    return (
+      tokenize &&
+      ((text) => {
+        try {
+          return tokenize(text) as string;
+        } catch {
+          // Thrown anew, since the error can carry the content.
+          throw new Error('the capture tokenizer failed, so nothing is recorded');
+        }
+      })
+    );
+  }
+
+  private captureInput(span: Span, request: Readonly<WireCallRequest>): void {
+    const { content, guard } = this.deps;
+    guard('captureInput', () => content!.captureInput(span, request, this.tokenizer()), undefined);
+  }
+
+  private captureOutput(span: Span, value: unknown): void {
+    const { content, guard } = this.deps;
+    // Read now, since a stream sets the reason on the same object as it ends.
+    const reason = this.meta?.finishReason;
+    guard(
+      'captureOutput',
+      () => content!.captureOutput(span, value, reason, this.tokenizer()),
+      undefined,
+    );
+  }
+
   private complete(failure: Failure | undefined, value?: unknown): void {
     if (this.ended) return;
     this.ended = true;
@@ -615,15 +650,9 @@ export class CallTracker {
         // The answering attempt never got a usage event when the provider omitted usage.
         guard('settleAttempt', () => this.settle(attempt, attemptFailure), undefined);
 
-        if (!failure && this.captureContent && deps.content) {
-          const { content } = deps;
-          // Read now, since a stream sets the reason on the same object as it ends.
-          const reason = this.meta?.finishReason;
-          guard(
-            'captureOutput',
-            () => content.captureOutput(attempt.span, value, reason),
-            undefined,
-          );
+        // A cached answer can follow a rerun inside this middleware, whose attempt is open.
+        if (!failure && !this.cached && this.captureContent && deps.content) {
+          this.captureOutput(attempt.span, value);
         }
         this.closeAttempt(chain, attemptFailure);
       }

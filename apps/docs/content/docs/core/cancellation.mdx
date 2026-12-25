@@ -22,6 +22,8 @@ controller.abort();
 
 Each attempt gets its own internal timeout controller. If you also pass a `signal`, VernLLM combines both into a single signal via `AbortSignal.any([yourSignal, internalTimeoutSignal])`, either one firing cancels the in-flight request.
 
+Node versions before 24.16, and Node 22 so far, keep about 180 bytes for every call that shares one long lived `signal`, such as one that only aborts at shutdown. On a server that makes millions of calls, use Node 24.16 or newer.
+
 If the internal timeout fires, VernLLM throws `LLMError('timeout')`. If the signal you provide fires, VernLLM throws `LLMError('aborted')`. This lets callers distinguish between requests that exceeded their time limit and requests that were intentionally cancelled.
 
 The internal timer is always cleared afterward, whether the call succeeds, fails, or is aborted, so nothing is left running in the background.

@@ -482,3 +482,50 @@ describe('next.again()', () => {
     expect(unhandled).not.toHaveBeenCalled();
   });
 });
+
+describe('ctx.chainParents', () => {
+  it('lists the chains a rerun was started from, nearest first, in every hook', async () => {
+    const { client } = createMockClient([textResponse('ok')]);
+    const seen = new Set<string>();
+    const note = (hook: string, ctx: { chain?: number; chainParents?: readonly number[] }) => {
+      seen.add(`${hook} ${ctx.chain ?? 0}:${ctx.chainParents?.join(',') ?? '-'}`);
+    };
+    const probe: VernLLMMiddleware = {
+      name: 'probe',
+      priority: 9,
+      wrap: async (_request, next, ctx) => {
+        note('wrap', ctx);
+        return next();
+      },
+      dispatch: async (_request, next, ctx) => {
+        note('dispatch', ctx);
+        await next();
+      },
+    };
+    const twice = (name: string, priority: number): VernLLMMiddleware => ({
+      name,
+      priority,
+      reruns: true,
+      wrap: async (_request, next) => {
+        await next();
+        return next.again!();
+      },
+    });
+
+    const llm = new VernLLM({
+      client,
+      model: 'm',
+      middleware: [twice('outer', 1), twice('inner', 2), probe],
+    });
+    await llm.call(CALL);
+
+    for (const hook of ['wrap', 'dispatch']) {
+      expect([...seen].filter((line) => line.startsWith(hook)).sort()).toEqual([
+        `${hook} 0:-`,
+        `${hook} 1:0`,
+        `${hook} 2:0`,
+        `${hook} 3:2,0`,
+      ]);
+    }
+  });
+});

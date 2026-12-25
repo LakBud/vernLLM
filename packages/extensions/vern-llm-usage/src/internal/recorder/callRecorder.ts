@@ -90,6 +90,14 @@ const emptyKinds = (): TokenKinds => ({
   reasoning: 0,
 });
 
+/** Whether one request may have reached the provider. */
+export interface SentProbe {
+  /** While it runs: one not sent yet still may be, unless its attempt is aborted. */
+  running(): boolean;
+  /** Once it has failed. */
+  settled(): boolean;
+}
+
 /** Whether we ended the request ourselves, before the provider answered with a status. */
 export function isCutOff(error: unknown): boolean {
   const { type, status } = (error ?? {}) as { type?: unknown; status?: unknown };
@@ -114,8 +122,8 @@ export class CallRecorder {
   private readonly priced: PricedCharge[] = [];
   private kept = 0;
   private ended = false;
-  /** Provider requests sent whose outcome is not known. */
-  private unanswered = 0;
+  /** One per provider request whose outcome is not known. Says whether it may have been sent. */
+  private readonly unanswered = new Set<() => boolean>();
   private anyStream = false;
   /** The chains with an open stream whose cost has not arrived yet. */
   private readonly unreported = new Set<number>();
@@ -130,25 +138,26 @@ export class CallRecorder {
     this.kept = chain;
   }
 
-  /** Whether `chain` is the one whose result the call returned. */
-  returned(chain = 0): boolean {
-    return this.kept === chain;
-  }
-
   /**
    * Follows one provider request. One still running when the call ends, or cut off by an abort or a
-   * timeout, may be billed without ever saying what it cost.
+   * timeout, may be billed without ever saying what it cost, unless it never left.
    */
-  async track(send: () => Promise<void>, streaming: boolean, chain = 0): Promise<void> {
-    this.unanswered++;
+  async track(
+    send: () => Promise<void>,
+    streaming: boolean,
+    chain: number,
+    sent: SentProbe,
+  ): Promise<void> {
+    const pending = (): boolean => sent.running();
+    this.unanswered.add(pending);
     try {
       await send();
     } catch (error) {
       // Any other failure is the provider's answer, or a request that never reached it.
-      if (!isCutOff(error)) this.unanswered--;
+      if (!isCutOff(error) || !sent.settled()) this.unanswered.delete(pending);
       throw error;
     }
-    this.unanswered--;
+    this.unanswered.delete(pending);
     if (streaming) {
       this.anyStream = true;
       this.unreported.add(chain);
@@ -172,7 +181,10 @@ export class CallRecorder {
   get costUnknown(): boolean {
     // A stream of a chain that was not returned is cancelled if it is still running. The returned
     // one is judged by how its `finalResult` ends.
-    return this.unanswered > 0 || [...this.unreported].some((chain) => chain !== this.kept);
+    return (
+      [...this.unanswered].some((mayBeSent) => mayBeSent()) ||
+      [...this.unreported].some((chain) => chain !== this.kept)
+    );
   }
 
   /**

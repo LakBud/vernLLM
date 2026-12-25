@@ -1,7 +1,7 @@
 import { VernLLM, type VernLLMMiddleware } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
-import { usageMiddleware } from '../../src/index.js';
+import { usageLogFields, usageMiddleware } from '../../src/index.js';
 import { costProbe, createMockClient, daysAgo, textResponse } from '../helpers.js';
 
 const prices = { 'gpt-6-sol': { input: 2, output: 10 }, cheap: { input: 1, output: 1 } };
@@ -39,7 +39,76 @@ function setup(keep: 0 | 1) {
   return { llm, usage, fields: probe.fields };
 }
 
+const tick = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const call = { userContent: 'hi', jsonMode: false as const };
+
+describe('a rerun started inside usage', () => {
+  // Without `chainParents`, as on an older core, every such rerun is charged to the main chain.
+  it.each([
+    ['the branch that started it', false, [0.004, 0.006]],
+    ['the main chain without parents', true, [0.004, 0.002]],
+  ])('is charged to %s, with another branch still running', async (_name, strip, expected) => {
+    const usage = usageMiddleware({
+      prices: { m: { input: 1, output: 1 } },
+      pricesAsOf: daysAgo(1),
+      logger: 'silent',
+    });
+    const older: VernLLMMiddleware = {
+      ...usage,
+      onEvent: (event, ctx) => usage.onEvent!(event, { ...ctx!, chainParents: undefined }),
+      dispatch: (request, next, ctx) =>
+        usage.dispatch!(request, next, { ...ctx, chainParents: undefined }),
+    };
+    // Request n answers after 10n ms and costs $0.00n.
+    let sent = 0;
+    const create = async () => {
+      const n = ++sent;
+      await tick(10 * n);
+      return textResponse('a', {
+        prompt_tokens: n * 1000,
+        completion_tokens: 0,
+        total_tokens: n * 1000,
+      });
+    };
+    const branches: VernLLMMiddleware = {
+      name: 'branches',
+      reruns: true,
+      position: -100,
+      wrap: async (_request, next) => (await Promise.all([next(), next.again!()]))[0],
+    };
+    const costs: number[] = [];
+    const reader: VernLLMMiddleware = {
+      name: 'reader',
+      position: -60,
+      wrap: async (_request, next, ctx) => {
+        const result = await next();
+        costs[ctx.chain ?? 0] = usageLogFields(ctx).estimatedCostUsd as number;
+        return result;
+      },
+    };
+    const twice: VernLLMMiddleware = {
+      name: 'twice',
+      reruns: true,
+      position: 0,
+      wrap: async (_request, next) => {
+        await next();
+        return next.again!();
+      },
+    };
+    const llm = new VernLLM({
+      client: { chat: { completions: { create } } },
+      model: 'm',
+      logger: 'silent',
+      middleware: [branches, reader, strip ? older : usage, twice],
+    });
+
+    await llm.call(call);
+
+    // The first branch sent requests 1 and 3, the second 2 and 4.
+    expect(costs).toEqual(expected.map((cost) => expect.closeTo(cost, 9)));
+  });
+});
 
 describe('calls with more than one chain', () => {
   it('counts both chains in the cost, and reports the spend of the chain that was not returned', async () => {

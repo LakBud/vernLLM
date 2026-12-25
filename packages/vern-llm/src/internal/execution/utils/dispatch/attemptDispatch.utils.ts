@@ -131,14 +131,24 @@ export async function prepareAttempt<T>(p: PrepareAttemptParams<T>): Promise<Pre
 
   const hooks = dispatchHooks.filter((hook) => enabledEntries.has(hook.entry));
 
-  const dispatch = (send: () => Promise<void>): Promise<void> =>
-    runDispatch({
+  const dispatch = (send: () => Promise<void>): Promise<void> => {
+    let sent = false;
+
+    return runDispatch({
       request,
       hooks,
-      ctx: gateway.buildAttemptContext(attempt, params.signal, state),
-      send,
+      ctx: {
+        ...gateway.buildAttemptContext(attempt, params.signal, state),
+        requestSent: () => sent,
+      },
+      // `send` calls the client before it first waits, unless the signal is aborted by now.
+      send: () => {
+        sent ||= !params.signal?.aborted;
+        return send();
+      },
       logger,
     });
+  };
 
   return { request, model, useJson, state, release, dispatch };
 }
