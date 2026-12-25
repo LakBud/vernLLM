@@ -770,7 +770,7 @@ describe('CacheOrchestrator, claims on a key', () => {
 
     const newer = writes.claim('claimed-key');
     first.close();
-    writes.retireCalls('claimed-key');
+    writes.suppress('claimed-key');
     expect(newer.retired).toBe(true);
   });
 

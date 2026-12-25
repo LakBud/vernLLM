@@ -55,6 +55,17 @@ function backgroundTimer(run: () => void, ms: number): ReturnType<typeof setTime
   return timer;
 }
 
+/** Resolves once `promise` does, or after `MAX_HOLD_MS`. `promise` must not reject. */
+function settledOrCapped(promise: Promise<unknown>): Promise<void> {
+  const { promise: done, resolve } = createDeferred<void>();
+  const capTimer = backgroundTimer(resolve, MAX_HOLD_MS);
+  void promise.then(() => {
+    clearTimeout(capTimer);
+    resolve();
+  });
+  return done;
+}
+
 /**
  * The cache gets its own copy, since the caller can change `value` while the write still runs. The
  * answer is served for no longer than its `ttl`.
@@ -91,6 +102,8 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
   const pending = new Map<string, PendingWrite>();
   /** Every write the cache has not answered yet, also once it is no longer waited on. */
   const running = new Map<string, readonly PendingWrite[]>();
+  /** Resolves once the removals running for a key are done, each waited on for `MAX_HOLD_MS`. */
+  const removing = new Map<string, Promise<void>>();
   const suspect = new Map<string, SuspectMark>();
   /** The calls still running for each key. */
   const calls = new Map<string, Set<CallClaim>>();
@@ -111,12 +124,23 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
     return entry;
   }
 
-  /** Stops every call now running for `key` from storing its answer. */
-  function retireCalls(key: string): void {
+  const runningFor = (key: string) => running.get(key) ?? [];
+
+  /**
+   * Keeps every answer for `key` the cache was not given yet out of it: those of the calls now
+   * running, and a queued write. A write the cache already has can't be stopped, so it goes on.
+   */
+  function suppress(key: string): void {
     for (const entry of calls.get(key) ?? []) entry.retired = true;
+
+    const write = pending.get(key);
+    if (write && !runningFor(key).includes(write)) retireWrite(write);
   }
 
-  const runningFor = (key: string) => running.get(key) ?? [];
+  function retireWrite(write: PendingWrite): void {
+    write.retired = true;
+    write.answer = undefined;
+  }
 
   /** Whether the cache may hold a retired answer for `key`: one still being written, or left there. */
   function isSuspect(key: string): boolean {
@@ -149,11 +173,21 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
     write.settle();
   }
 
+  /** Calls `remove` at once, and has every write that starts later wait for it. */
+  function removeInOrder(key: string): Promise<boolean> {
+    const removed = remove(key);
+    const done = Promise.all([removing.get(key), settledOrCapped(removed)]).then(() => {
+      if (removing.get(key) === done) removing.delete(key);
+    });
+    removing.set(key, done);
+    return removed;
+  }
+
   /** Removes a retired answer nobody waited for, which may have landed on what replaced it. */
   async function removeLate({ key, ttl }: PendingWrite): Promise<void> {
     const mark = { until: Date.now() + ttl * 1000 };
     suspect.set(key, mark);
-    if (await remove(key)) clearSuspect(key, mark);
+    if (await removeInOrder(key)) clearSuspect(key, mark);
   }
 
   /** Hands `write` to the cache and follows it to its end, however late. Never rejects. */
@@ -184,44 +218,45 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
     release(write);
   }
 
+  /** Runs `write` after `previous` and any removal, unless it was replaced or deleted meanwhile. */
+  async function runInTurn(write: PendingWrite, previous: PendingWrite | undefined): Promise<void> {
+    await previous?.settled;
+    // Checked again each time, since another removal can start while this one is waited for.
+    while (removing.has(write.key)) await removing.get(write.key);
+
+    if (pending.get(write.key) === write && !write.retired) void run(write);
+    else release(write);
+  }
+
   /**
-   * Starts a write after any earlier one for `key`, so an older answer can't land on top of a newer
-   * one. Never waits for the write.
+   * Starts a write after any earlier one or removal for `key`, so an older answer can't land on top
+   * of a newer one and a removal can't erase it. Never waits for the write.
    */
   function track(key: string, value: unknown, ttl: number): void {
     const previous = pending.get(key);
     const write = createWrite(key, value, ttl);
     pending.set(key, write);
 
-    if (!previous) {
-      void run(write);
-      return;
-    }
-
-    void previous.settled.then(() => {
-      // Skipped when a newer write has replaced this one.
-      if (pending.get(key) === write) void run(write);
-      else release(write);
-    });
+    if (previous || removing.has(key)) void runInTurn(write, previous);
+    else void run(write);
   }
 
   /**
    * Deletes `key`: retires the calls now running for it, stops serving its answer, and calls
-   * `remove` once its write has been waited for. A write that outlasts the wait is removed again
-   * when it lands.
+   * `remove` once a write the cache already has was waited for. A write that outlasts the wait is
+   * removed again when it lands.
    */
   async function retire(key: string): Promise<void> {
-    retireCalls(key);
+    suppress(key);
     retireRunning(key);
     const write = pending.get(key);
 
     if (write) {
-      write.retired = true;
-      write.answer = undefined;
+      retireWrite(write);
       await write.settled;
     }
-    // In the same turn as the wait ends, so a write queued since is applied after this removal.
-    await remove(key);
+    // In the same turn as the wait ends, so a write queued since waits for this removal.
+    await removeInOrder(key);
   }
 
   /**
@@ -242,5 +277,5 @@ export function createPendingWrites({ set, remove, onError }: PendingWritesTarge
     };
   }
 
-  return { claim, retireCalls, track, retire, reader };
+  return { claim, suppress, track, retire, reader };
 }

@@ -17,7 +17,13 @@ import {
 } from './utils/sharedAbort.utils.js';
 
 import type { Logger } from '../../logger.js';
-import type { CacheAdapter, RefundUsage, StreamChunk, UsageHooks } from '../../types/index.js';
+import type {
+  CacheAdapter,
+  RefundUsage,
+  ReserveUsage,
+  StreamChunk,
+  UsageHooks,
+} from '../../types/index.js';
 import type {
   InternalCacheParams,
   InternalCacheStreamParams,
@@ -25,20 +31,21 @@ import type {
   SharedCallProbe,
 } from './utils/cache.utils.js';
 
+/** Whether a participant starts the shared work or follows it. */
+type Role = 'lead' | 'follow';
+
 /** One shared call for a key, from the first miss until it settles. */
 interface Flight<T> {
   readonly promise: Promise<T>;
   readonly shared: SharedAbort;
   readonly claim: CallClaim;
   readonly meta: MetaHolder;
-  /** A participant is reserving usage to start the work, or has started it. */
-  led: boolean;
   /** The work has started, so everyone else on it is coalesced. */
   started: boolean;
   /** The provider answered. */
   succeeded: boolean;
-  /** Resolves once the work starts, or the lead is free for another participant to take. */
-  turn: Deferred<void>;
+  /** Everyone waiting for the work to start, first come first. Each is told its role once. */
+  readonly waiting: Set<Deferred<Role>>;
   readonly resolve: (value: T) => void;
   readonly reject: (error: unknown) => void;
   readonly settle: (succeeded: boolean) => void;
@@ -92,7 +99,7 @@ export class CacheOrchestrator {
     }
 
     if (!this.cache.delete) {
-      this.writes.retireCalls(resolvedKey);
+      this.writes.suppress(resolvedKey);
       return;
     }
 
@@ -159,7 +166,7 @@ export class CacheOrchestrator {
 
   /**
    * Creates and registers a flight synchronously, so a concurrent caller always sees it in time to
-   * join.
+   * join. Whoever creates it leads it.
    */
   private createFlight<T>(key: string): Flight<T> {
     const shared = createSharedAbort();
@@ -172,10 +179,9 @@ export class CacheOrchestrator {
       shared,
       claim: this.writes.claim(key),
       meta: {},
-      led: false,
       started: false,
       succeeded: false,
-      turn: createDeferred<void>(),
+      waiting: new Set(),
       settle: (succeeded) => {
         flight.succeeded ||= succeeded;
         shared.settle();
@@ -200,40 +206,40 @@ export class CacheOrchestrator {
     return flight;
   }
 
-  /**
-   * Waits until this participant either has to start the work, because whoever led failed before
-   * doing so, or can follow it.
-   */
-  private async takeTurn<T>(
-    flight: Flight<T>,
-    signal: AbortSignal | undefined,
-  ): Promise<'lead' | 'follow'> {
-    while (!flight.started) {
-      if (!flight.led) {
-        flight.led = true;
-        return 'lead';
-      }
-      await raceAbort(flight.turn.promise, signal);
-    }
+  /** Gives the lead to whoever has waited longest, or fails the flight when nobody is left. */
+  private handOver<T>(flight: Flight<T>, error: unknown): void {
+    const [next] = flight.waiting;
 
-    return 'follow';
+    if (!next) {
+      flight.reject(error);
+      return;
+    }
+    flight.waiting.delete(next);
+    next.resolve('lead');
   }
 
-  /** Takes a place on `flight`, leaving again if this caller gives up before its turn. */
+  /**
+   * Takes a place on `flight`, then waits until this participant can follow the work, or has to
+   * start it because whoever led did not. Leaves again if this caller gives up before that.
+   */
   private async enter<T>(
     flight: Flight<T>,
     params: Pick<InternalCacheParams<T>, 'signal' | 'onShared'>,
-  ): Promise<{ role: 'lead' | 'follow'; release: () => void }> {
+  ): Promise<{ role: Role; release: () => void }> {
     params.onShared?.(flight.meta);
     const release = flight.shared.join();
+    if (flight.started) return { role: 'follow', release };
+
+    const turn = createDeferred<Role>();
+    flight.waiting.add(turn);
 
     try {
-      const role = flight.started ? 'follow' : await this.takeTurn(flight, params.signal);
-      return { role, release };
+      return { role: await raceAbort(turn.promise, params.signal), release };
     } catch (error) {
       release();
-      // Whoever led may have failed while this one was leaving, with nobody left to take over.
-      if (!flight.led && !flight.started && flight.shared.participants === 0) flight.reject(error);
+      // No longer waiting before the work started means it was given the lead as it left.
+      const wasWaiting = flight.waiting.delete(turn);
+      if (!wasWaiting && !flight.started) this.handOver(flight, error);
       throw error;
     }
   }
@@ -241,42 +247,50 @@ export class CacheOrchestrator {
   /** Marks the work as started and wakes everyone waiting to follow it. */
   private begin<T>(flight: Flight<T>, onStart: InternalCacheParams<T>['onStart']): void {
     flight.started = true;
-    flight.turn.resolve();
+    for (const turn of flight.waiting) turn.resolve('follow');
+    flight.waiting.clear();
     const probe: SharedCallProbe = () => (flight.shared.running ? flight.promise : undefined);
     onStart?.(probe);
   }
 
   /**
-   * What the participant leading `flight` needs: `leave` for its failure, and `hooks` whose refund
-   * knows about the others.
+   * What the participant leading `flight` needs: `leave` for its failure, and `hooks` that know
+   * about the others.
    *
    * `leave` before the work started hands the lead to the next participant, or fails the flight
-   * when none is left. A refund after it started is held back while the shared call still runs for
-   * others: it is made only if that call fails or is cancelled, and never once the provider has answered.
+   * when none is left. An abort does so at once, even while the reservation is pending. A refund
+   * after this participant started the work is held back while it still runs for others: it is made
+   * only if that call fails or is cancelled, and never once the provider has answered.
    */
-  private leader<T, P extends UsageHooks>(flight: Flight<T>, params: P, release: () => void) {
+  private leader<T, P extends UsageHooks & { signal?: AbortSignal }>(
+    flight: Flight<T>,
+    params: P,
+    release: () => void,
+  ) {
     let leading = true;
 
     const leave = (error: unknown) => {
       release();
       if (flight.started || !leading) return;
       leading = false;
-      flight.led = false;
+      this.handOver(flight, error);
+    };
 
-      if (flight.shared.participants === 0) {
-        flight.reject(error);
-        return;
-      }
-      const { resolve } = flight.turn;
-      flight.turn = createDeferred<void>();
-      resolve();
+    const reserve: ReserveUsage = (info) => {
+      const reservation = Promise.resolve(params.reserveUsage!(info));
+      // Any other failure reaches `leave` through the call itself, as the error its caller gets.
+      raceAbort(reservation, params.signal).catch((error: unknown) => {
+        if (params.signal?.aborted) leave(error);
+      });
+      return reservation;
     };
 
     const refund: RefundUsage = async (info) => {
       // Handed over first, so a slow refund holds up nobody else.
       leave(new LLMError('LLM request aborted', 'aborted'));
 
-      if (flight.started) {
+      // Without the lead, whatever runs was started and reserved by someone else.
+      if (leading) {
         if (flight.succeeded) return;
         if (flight.shared.running) {
           // Cancelled counts as failed, even where the provider never answers the cancel.
@@ -292,7 +306,10 @@ export class CacheOrchestrator {
       await params.refundUsage!(info);
     };
 
-    const hooks: P = params.refundUsage ? { ...params, refundUsage: refund } : params;
+    const hooks: UsageHooks = {
+      ...(params.reserveUsage && { reserveUsage: reserve }),
+      ...(params.refundUsage && { refundUsage: refund }),
+    };
 
     return { hooks, leave };
   }
@@ -393,7 +410,6 @@ export class CacheOrchestrator {
 
     params.assertCanRun?.();
     const flight = this.createFlight<T>(params.cacheKey);
-    flight.led = true;
     params.onShared?.(flight.meta);
     return this.lead(flight, params, flight.shared.join());
   }
@@ -496,7 +512,6 @@ export class CacheOrchestrator {
 
     params.assertCanRun?.();
     const flight = this.createFlight<T>(params.cacheKey);
-    flight.led = true;
     params.onShared?.(flight.meta);
     return this.leadStream(flight, params, flight.shared.join());
   }

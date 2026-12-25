@@ -569,6 +569,145 @@ describe('cachedCall does not wait for a cache write', () => {
   });
 });
 
+describe('cachedCall storing an answer around a deleteCache', () => {
+  /** An adapter that cannot delete, still writing 'first' while the rerun's 'second' is queued. */
+  async function queuedAnswer() {
+    const { cache, writes } = manualStore();
+    const { client, create } = createMockClient([
+      textResponse('first'),
+      textResponse('second'),
+      textResponse('third'),
+    ]);
+    const llm = new VernLLM({
+      client,
+      model: 'test',
+      cache: { get: cache.get, set: cache.set },
+      logger: 'silent',
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_request, next, ctx) => {
+            const answer = await next();
+            return ctx.context?.again ? next.again!() : answer;
+          },
+        },
+      ],
+    });
+    await expect(
+      llm.cachedCall({ ...params(), call: { userContent: 'hi', context: { again: true } } }),
+    ).resolves.toBe('second');
+    expect(writes.map((write) => write.value)).toEqual(['first']);
+    return { llm, create, writes };
+  }
+
+  it('never stores a queued answer, even when the adapter cannot delete', async () => {
+    const { llm, writes } = await queuedAnswer();
+
+    await llm.deleteCache('k');
+    await writes[0]!.land();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(writes).toHaveLength(1);
+  });
+
+  it('starts fresh after dropping a queued answer, and still writes in order', async () => {
+    const { llm, create, writes } = await queuedAnswer();
+
+    await llm.deleteCache('k');
+
+    await expect(llm.cachedCall(params())).resolves.toBe('third');
+    expect(create).toHaveBeenCalledTimes(3);
+    // The new answer still waits its turn, so the first can't land on top of it.
+    expect(writes).toHaveLength(1);
+    await writes[0]!.land();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]!.value).toBe('third');
+  });
+
+  it('still serves an answer already handed to an adapter that cannot delete', async () => {
+    const { cache } = manualStore();
+    const { llm, create } = build({ get: cache.get, set: cache.set });
+    await llm.cachedCall(params());
+
+    await llm.deleteCache('k');
+
+    await expect(llm.cachedCall(params())).resolves.toBe('first');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  /** An adapter whose deletes take effect only when told to. */
+  function slowDelete() {
+    const inner = new InMemoryCacheAdapter();
+    const deletes: Array<() => Promise<void>> = [];
+    const cache: CacheAdapter = {
+      get: (key) => inner.get(key),
+      set: (key, value, ttl) => inner.set(key, value, ttl),
+      delete: (key) =>
+        new Promise<void>((resolve) =>
+          deletes.push(async () => {
+            await inner.delete(key);
+            resolve();
+          }),
+        ),
+    };
+    return { inner, cache, deletes };
+  }
+
+  it('stores an answer made during a slow delete once every delete is done', async () => {
+    const { inner, cache, deletes } = slowDelete();
+    const { llm, create } = build(cache);
+    const deleted = Promise.all([llm.deleteCache('k'), llm.deleteCache('k')]);
+    await vi.waitFor(() => expect(deletes).toHaveLength(2));
+
+    await expect(llm.cachedCall(params())).resolves.toBe('first');
+    // Served while it waits, but not stored where the delete would erase it.
+    await expect(llm.cachedCall(params())).resolves.toBe('first');
+    await deletes[0]!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+    await deletes[1]!();
+    await deleted;
+
+    await vi.waitFor(async () => expect((await inner.get('k')).value).toBe('first'));
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops an answer waiting for a slow delete when the key is deleted again', async () => {
+    const { inner, cache, deletes } = slowDelete();
+    const { llm } = build(cache);
+    const first = llm.deleteCache('k');
+    await vi.waitFor(() => expect(deletes).toHaveLength(1));
+    await llm.cachedCall(params());
+
+    const second = llm.deleteCache('k');
+    await deletes[0]!();
+    await vi.waitFor(() => expect(deletes).toHaveLength(2));
+    await deletes[1]!();
+    await Promise.all([first, second]);
+
+    await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+    await expect(llm.cachedCall(params())).resolves.toBe('second');
+  });
+
+  it('stops waiting for a delete that hangs after 5 seconds', async () => {
+    vi.useFakeTimers();
+    try {
+      const { inner, cache } = slowDelete();
+      const { llm } = build(cache);
+      void llm.deleteCache('k');
+      await llm.cachedCall(params());
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(inner.get('k')).resolves.toMatchObject({ value: 'first' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 /** A store whose writes land only when told to, in whatever order the test picks. */
 function manualStore() {
   const inner = new InMemoryCacheAdapter();
@@ -1178,6 +1317,108 @@ describe.each([
     calls[0]!.answer('answer');
     await expect(second).resolves.toBe('answer');
   });
+
+  it('hands over when it leaves while its reservation is pending, and refunds that once made', async () => {
+    const { llm, calls } = held();
+    const log: string[] = [];
+    const leaver = new AbortController();
+    let admit!: () => void;
+    const first = ask(llm, stream, {
+      ...hooks('a', log),
+      signal: leaver.signal,
+      reserveUsage: () => new Promise<void>((resolve) => (admit = resolve)),
+    });
+    first.catch(() => {});
+    await settle();
+    const second = ask(llm, stream, hooks('b', log));
+    await settle();
+
+    leaver.abort();
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(log).toEqual(['b reserve full']);
+
+    // The call now runs for the other caller, whose reservation covers it.
+    admit();
+    await expect(first).rejects.toMatchObject({ type: 'aborted' });
+    expect(log).toEqual(['b reserve full', 'a refund full']);
+
+    calls[0]!.answer('answer');
+    await expect(second).resolves.toBe('answer');
+    expect(log).toHaveLength(2);
+  });
+
+  it('leaves the key free when it was alone and leaves while its reservation is pending', async () => {
+    const { llm, calls } = held();
+    const leaver = new AbortController();
+    const first = ask(llm, stream, { signal: leaver.signal, reserveUsage: () => never<void>() });
+    first.catch(() => {});
+    await settle();
+    leaver.abort();
+
+    const next = ask(llm, stream);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.answer('answer');
+    await expect(next).resolves.toBe('answer');
+  });
+
+  // The lead reaches the next caller over a few microtasks, so it can leave at any point of that.
+  it.each(Array.from({ length: 12 }, (_, ticks) => ticks))(
+    'passes the lead on when the next caller leaves %i microtasks after the hand over',
+    async (ticks) => {
+      const { llm, calls } = held();
+      const log: string[] = [];
+      const leaver = new AbortController();
+      let refuse!: (error: Error) => void;
+      const first = ask(llm, stream, {
+        reserveUsage: () => new Promise<void>((_resolve, reject) => (refuse = reject)),
+      });
+      first.catch(() => {});
+      await settle();
+      const second = ask(llm, stream, { ...hooks('b', log), signal: leaver.signal });
+      second.catch(() => {});
+      // Joins after the second, so the second is next in line.
+      await settle();
+      const third = ask(llm, stream, hooks('c', log));
+      await settle();
+
+      refuse(new Error('over budget'));
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+      leaver.abort();
+
+      await expect(first).rejects.toMatchObject({ type: 'quota_exceeded' });
+      await expect(second).rejects.toMatchObject({ type: 'aborted' });
+      await vi.waitFor(() => expect(calls).toHaveLength(1));
+      calls[0]!.answer('answer');
+      await expect(third).resolves.toBe('answer');
+      expect(log.filter((line) => line.startsWith('c'))).toEqual(['c reserve full']);
+    },
+  );
+
+  it.each(Array.from({ length: 12 }, (_, ticks) => ticks))(
+    'keeps the call when a waiting caller leaves %i microtasks after the first one is admitted',
+    async (ticks) => {
+      const { llm, calls } = held();
+      const leaver = new AbortController();
+      let admit!: () => void;
+      const first = ask(llm, stream, {
+        reserveUsage: () => new Promise<void>((resolve) => (admit = resolve)),
+      });
+      await settle();
+      const second = ask(llm, stream, { signal: leaver.signal });
+      second.catch(() => {});
+      await settle();
+
+      admit();
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+      leaver.abort();
+
+      await expect(second).rejects.toMatchObject({ type: 'aborted' });
+      await vi.waitFor(() => expect(calls).toHaveLength(1));
+      calls[0]!.answer('answer');
+      await expect(first).resolves.toBe('answer');
+      expect(calls).toHaveLength(1);
+    },
+  );
 });
 
 describe.each([
