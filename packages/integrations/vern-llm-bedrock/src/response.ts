@@ -3,6 +3,7 @@ import { LLMError, type FinishReason, type ThinkingBlock, type WireToolCall } fr
 import { bytesToBase64 } from './bytes.js';
 import {
   assertForcedJsonSchemaToolInputIsObject,
+  cutOffJson,
   throwMissingForcedJsonSchemaTool,
 } from './structuredOutput.js';
 import { createToolCallId } from './toolCallIds.js';
@@ -20,7 +21,10 @@ const REFUSAL_STOP_REASONS: ReadonlySet<string> = new Set([
   'refusal',
 ]);
 
-const FINISH_REASONS: Readonly<Record<string, FinishReason>> = {
+/** What goes on the wire: a `FinishReason`, or the one stop that core turns into an error. */
+type WireFinishReason = FinishReason | 'schema_enforcement_failed';
+
+const FINISH_REASONS: Readonly<Record<string, WireFinishReason>> = {
   end_turn: 'stop',
   stop_sequence: 'stop',
   max_tokens: 'length',
@@ -28,10 +32,11 @@ const FINISH_REASONS: Readonly<Record<string, FinishReason>> = {
   guardrail_intervened: 'guardrail',
   content_filtered: 'content_filter',
   refusal: 'refusal',
+  schema_enforcement_failed: 'schema_enforcement_failed',
 };
 
-/** The shared finish reason for a Converse `stopReason`. */
-export function bedrockFinishReason(stopReason: string | undefined): FinishReason | undefined {
+/** The wire finish reason for a Converse `stopReason`. */
+export function bedrockFinishReason(stopReason: string | undefined): WireFinishReason | undefined {
   return stopReason ? (FINISH_REASONS[stopReason] ?? 'other') : undefined;
 }
 
@@ -64,13 +69,22 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
   const thinking = toThinkingBlocks(blocks);
   let text: string;
   let wireToolCalls: WireToolCall[] | undefined;
+  let incomplete = false;
 
   if (toolName) {
     // The forced tool's parsed input is the structured output; serialize it
     // back to text so it follows every other adapter's string contract.
     const toolUse = blocks.find((block) => block.toolUse?.name === toolName)?.toolUse;
 
-    if (toolUse) {
+    const stop = bedrockFinishReason(response.stopReason);
+
+    if (stop === 'schema_enforcement_failed') {
+      // Core fails it with its own code, whatever came back.
+      text = '';
+    } else if (stop === 'length' || response.stopReason === 'model_context_window_exceeded') {
+      incomplete = true;
+      text = cutOffJson(toolUse?.input);
+    } else if (toolUse) {
       const { input } = toolUse;
       assertForcedJsonSchemaToolInputIsObject(toolName, input);
       text = JSON.stringify(input);
@@ -113,6 +127,7 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
           ...(isRefusalStop(response.stopReason) ? { refusal: response.stopReason } : {}),
         },
         ...(response.stopReason ? { finish_reason: bedrockFinishReason(response.stopReason) } : {}),
+        ...(incomplete ? { incomplete } : {}),
       },
     ],
     usage: toWireUsage(response.usage),

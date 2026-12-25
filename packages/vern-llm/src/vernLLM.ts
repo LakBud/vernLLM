@@ -1,5 +1,4 @@
 import { CacheOrchestrator } from './internal/cache/cacheOrchestrator.js';
-import { claimMetaHolder, type MetaHolder } from './internal/cache/utils/metaHolder.utils.js';
 import { CallExecutor } from './internal/execution/callExecutor.js';
 import { type LogicalCallDependencies } from './internal/execution/logicalCall.js';
 import { runReservedLogicalCall } from './internal/execution/reservedLogicalCall.js';
@@ -81,7 +80,11 @@ import {
 import { createMiddlewareStateBag, type MiddlewareStateBag } from './types/middleware.js';
 
 import type { CircuitState } from './circuitBreaker.js';
-import type { InternalCacheParams, SharedCallProbe } from './internal/cache/utils/cache.utils.js';
+import type {
+  InternalCacheParams,
+  MetaHolder,
+  SharedCallProbe,
+} from './internal/cache/utils/cache.utils.js';
 import type { RateLimitState } from './rateLimit.js';
 import type { RetryBudgetSnapshot } from './retryBudget.js';
 
@@ -114,9 +117,6 @@ export class VernLLM {
    * since concurrent `cachedCall()`s can share an explicit `requestId`.
    */
   private readonly cachedCallInnerParams = new WeakMap<CallParams<unknown>, MiddlewareStateBag>();
-
-  /** Shared `CallMeta` holders per resolved cache key. See `claimMetaHolder`. */
-  private readonly cachedCallMeta = new Map<string, MetaHolder>();
 
   /** @param options Client, model and tunables. See `VernLLMOptions` for each default. */
   constructor(options: VernLLMOptions) {
@@ -469,7 +469,7 @@ export class VernLLM {
       createCallFacts(restCallParams),
     );
     registerCallScope(middlewareState, scope);
-    // Before the cache is touched or a meta holder claimed, like `context` above.
+    // Before the cache is touched, like `context` above.
     const targets = this.resolveTargets(restCallParams.targets);
 
     // These end only this caller's wait. The shared request has its own signal
@@ -478,7 +478,8 @@ export class VernLLM {
       restCallParams.deadlineMs,
       combineSignals([cacheParams.signal, restCallParams.signal]),
     );
-    // Ending early falls back to the raw key, so the aborted call still reaches middleware.
+    // Resolved once, for every read, join and write of this call. Ending early falls back to the raw
+    // key, so the aborted call still reaches middleware.
     const resolvedCacheKey = await this.cacheOrchestrator
       .resolveCacheKey(cacheParams.cacheKey, participantSignal)
       .catch((error: unknown) => {
@@ -486,11 +487,11 @@ export class VernLLM {
         clearTimeout(deadlineTimer);
         throw error;
       });
-    const { holder: metaHolder, release: releaseMetaHolder } = claimMetaHolder(
-      this.cachedCallMeta,
-      resolvedCacheKey,
-      (key) => this.cacheOrchestrator.inFlightFor(key),
-    );
+    // Where the shared call this caller is on writes its meta. A hit is on none, so it reports none.
+    let metaHolder: MetaHolder = {};
+    const onShared = (holder: MetaHolder) => {
+      metaHolder = holder;
+    };
 
     const callerMeta = restCallParams.meta;
     // The meta of every rerun's answer. When the one the core kept is among them, it was written to
@@ -501,7 +502,11 @@ export class VernLLM {
       if (callerMeta && !metaFromRerun) callerMeta.current = metaHolder.current;
     };
 
-    const participantCacheParams = { ...cacheParams, signal: participantSignal };
+    const participantCacheParams = {
+      ...cacheParams,
+      cacheKey: resolvedCacheKey,
+      signal: participantSignal,
+    };
 
     const participantParams = {
       ...restCallParams,
@@ -532,17 +537,16 @@ export class VernLLM {
         this.cachedCallInnerParams.delete(innerParams);
       });
     };
-    const callShared = (sharedSignal: AbortSignal, chosen: readonly ResolvedTarget[]) =>
-      callInner(sharedSignal, chosen, metaHolder).finally(syncCallerMeta);
+    const callShared = (
+      sharedSignal: AbortSignal,
+      chosen: readonly ResolvedTarget[],
+      meta: MetaHolder,
+    ) => callInner(sharedSignal, chosen, meta).finally(syncCallerMeta);
 
     let cacheOutcome: 'hit' | 'join' | undefined;
     const onOutcome = (outcome: 'hit' | 'join') => {
       cacheOutcome = outcome;
     };
-
-    // A stream hands the holder's release to `finalResult`, since a joiner may
-    // still attach after this returns.
-    let releaseOnSettle = false;
 
     try {
       const wrapped = await runOperation(
@@ -558,7 +562,7 @@ export class VernLLM {
           if (chain.number > 0) {
             // A rerun: a fresh call for this caller, never the cache path. Its own meta holder keeps
             // the caller's meta and the shared call's untouched while it runs.
-            const freshMeta: { current?: CallMeta } = {};
+            let freshMeta: MetaHolder = {};
             const freshParams = {
               ...participantCacheParams,
               signal: chain.params.signal!,
@@ -567,14 +571,19 @@ export class VernLLM {
             const value = restCallParams.stream
               ? await this.cacheOrchestrator.runFreshStream({
                   ...freshParams,
-                  openStream: (signal) =>
-                    callInner(markChain(signal, chain.number), chosen, freshMeta) as Promise<
+                  openStream: (signal, meta) => {
+                    freshMeta = meta;
+                    return callInner(markChain(signal, chain.number), chosen, meta) as Promise<
                       StreamCallResult<unknown>
-                    >,
+                    >;
+                  },
                 })
               : await this.cacheOrchestrator.runFresh({
                   ...freshParams,
-                  fn: (signal) => callInner(markChain(signal, chain.number), chosen, freshMeta),
+                  fn: (signal, meta) => {
+                    freshMeta = meta;
+                    return callInner(markChain(signal, chain.number), chosen, meta);
+                  },
                 });
 
             rerunMetas.add(freshMeta.current);
@@ -588,6 +597,7 @@ export class VernLLM {
             ...participantCacheParams,
             signal: chain.params.signal ?? participantSignal,
             assertCanRun,
+            onShared,
             onStart: (shared: SharedCallProbe) => {
               scope.sharedCall = shared;
             },
@@ -598,15 +608,15 @@ export class VernLLM {
                 {
                   ...waitParams,
                   onOutcome,
-                  openStream: (sharedSignal) =>
-                    callShared(sharedSignal, chosen) as Promise<StreamCallResult<unknown>>,
+                  openStream: (sharedSignal, meta) =>
+                    callShared(sharedSignal, chosen, meta) as Promise<StreamCallResult<unknown>>,
                 },
                 Boolean(restCallParams.tools),
               )
             : await this.runCached({
                 ...waitParams,
                 onOutcome,
-                fn: (sharedSignal) => callShared(sharedSignal, chosen),
+                fn: (sharedSignal, meta) => callShared(sharedSignal, chosen, meta),
               });
 
           return cacheOutcome
@@ -620,13 +630,7 @@ export class VernLLM {
 
       if (restCallParams.stream) {
         const streamResult = wrapped.value as StreamCallResult<T | CallWithToolsResult<T>>;
-        const onStreamSettled = () => {
-          syncCallerMeta();
-          releaseMetaHolder();
-        };
-
-        releaseOnSettle = true;
-        void streamResult.finalResult.then(onStreamSettled, onStreamSettled);
+        void streamResult.finalResult.then(syncCallerMeta, syncCallerMeta);
 
         return streamResult;
       }
@@ -637,7 +641,6 @@ export class VernLLM {
     } catch (error) {
       throw stampDeadlineCode(error, participantSignal);
     } finally {
-      if (!releaseOnSettle) releaseMetaHolder();
       clearTimeout(deadlineTimer);
     }
   }

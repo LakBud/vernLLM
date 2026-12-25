@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { CacheOrchestrator } from '../../../../src/internal/cache/cacheOrchestrator.js';
+import { createPendingWrites } from '../../../../src/internal/cache/utils/pendingWrites.utils.js';
 import { InMemoryCacheAdapter, type CacheAdapter } from '../../../../src/types/index.js';
 
 import type { Logger } from '../../../../src/logger.js';
@@ -606,5 +607,211 @@ describe('CacheOrchestrator.resolveCacheKey / deleteCache', () => {
     expect(logger.warn).toHaveBeenCalledWith(
       expect.stringContaining('[VernLLM] cache read failed: unknown'),
     );
+  });
+});
+
+describe('CacheOrchestrator, a follower promoted to start the call', () => {
+  it.each([false, true])(
+    'passes the lead on when it cannot run the call, stream: %s',
+    async (stream) => {
+      const orchestrator = new CacheOrchestrator(new InMemoryCacheAdapter(), silentLogger());
+      let refuse!: (error: Error) => void;
+      const work = vi.fn(async () => 'answer');
+      const params = {
+        cacheKey: 'k',
+        ttl: 60,
+        fn: work,
+        openStream: async () => ({
+          chunks: (async function* () {})(),
+          finalResult: work(),
+        }),
+      };
+      const run = async (extra: object) => {
+        if (!stream) return orchestrator.runCached({ ...params, ...extra });
+        return (await orchestrator.runCachedStream({ ...params, ...extra }, false)).finalResult;
+      };
+
+      const first = run({
+        reserveUsage: () => new Promise<void>((_resolve, reject) => (refuse = reject)),
+      });
+      first.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const unable = run({
+        assertCanRun: () => {
+          throw new Error('cannot serve');
+        },
+      });
+      unable.catch(() => {});
+      const able = run({});
+      refuse(new Error('over budget'));
+
+      await expect(first).rejects.toMatchObject({ type: 'quota_exceeded' });
+      await expect(unable).rejects.toThrow('cannot serve');
+      await expect(able).resolves.toBe('answer');
+      expect(work).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe('CacheOrchestrator, a leader that leaves once the answer is in', () => {
+  it('keeps its spend', async () => {
+    const orchestrator = new CacheOrchestrator(new InMemoryCacheAdapter(), silentLogger());
+    const leaver = new AbortController();
+    const refundUsage = vi.fn(async () => {});
+
+    const call = orchestrator.runCached({
+      cacheKey: 'k',
+      ttl: 60,
+      fn: async () => 'answer',
+      signal: leaver.signal,
+      reserveUsage: async () => {},
+      refundUsage,
+      onStart: (shared) => void shared()!.then(() => leaver.abort()),
+    });
+
+    await expect(call).rejects.toMatchObject({ type: 'aborted' });
+    expect(refundUsage).not.toHaveBeenCalled();
+  });
+});
+
+describe('CacheOrchestrator, the next caller leaving as the lead passes to it', () => {
+  it('settles the shared call, so nothing is left behind', async () => {
+    const orchestrator = new CacheOrchestrator(new InMemoryCacheAdapter(), silentLogger());
+    const inFlight = (orchestrator as unknown as { inFlight: { get(key: string): unknown } })
+      .inFlight;
+    const first = new AbortController();
+    const second = new AbortController();
+    const fn = vi.fn(async () => 'answer');
+    let admit!: () => void;
+
+    const leader = orchestrator.runCached({
+      cacheKey: 'k',
+      ttl: 60,
+      fn,
+      signal: first.signal,
+      reserveUsage: () => new Promise<void>((resolve) => (admit = resolve)),
+      // Runs right after the lead is handed over.
+      refundUsage: async () => second.abort(),
+    });
+    leader.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const next = orchestrator.runCached({ cacheKey: 'k', ttl: 60, fn, signal: second.signal });
+    next.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    first.abort();
+    admit();
+
+    await expect(leader).rejects.toMatchObject({ type: 'aborted' });
+    await expect(next).rejects.toMatchObject({ type: 'aborted' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(inFlight.get('k')).toBeUndefined();
+    expect(fn).not.toHaveBeenCalled();
+  });
+});
+
+describe('CacheOrchestrator, a shared stream that fails to open', () => {
+  it('refunds the leader before its call rejects, although others waited', async () => {
+    const orchestrator = new CacheOrchestrator(new InMemoryCacheAdapter(), silentLogger());
+    let fail!: (error: Error) => void;
+    let refunded = false;
+    const params = {
+      cacheKey: 'k',
+      ttl: 60,
+      openStream: () =>
+        new Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<string> }>(
+          (_resolve, reject) => (fail = reject),
+        ),
+    };
+
+    const leader = orchestrator.runCachedStream(
+      {
+        ...params,
+        reserveUsage: async () => {},
+        refundUsage: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          refunded = true;
+        },
+      },
+      false,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const follower = await orchestrator.runCachedStream(params, false);
+    follower.finalResult.catch(() => {});
+    fail(new Error('no stream'));
+
+    await expect(leader).rejects.toThrow('no stream');
+    expect(refunded).toBe(true);
+    await expect(follower.finalResult).rejects.toThrow('no stream');
+  });
+});
+
+describe('CacheOrchestrator, claims on a key', () => {
+  type Writes = ReturnType<typeof createPendingWrites>;
+
+  it('forgets a key once its last claim closes, and never a newer claim', () => {
+    const writes = createPendingWrites({
+      set: async () => {},
+      remove: async () => true,
+      onError: () => {},
+    });
+    const set = vi.spyOn(Map.prototype, 'set');
+    const first = writes.claim('claimed-key');
+    // The map `claim` just stored the key in.
+    const calls = set.mock.contexts[
+      set.mock.calls.findIndex(([key]) => key === 'claimed-key')
+    ] as Map<string, unknown>;
+    set.mockRestore();
+    const second = writes.claim('claimed-key');
+
+    first.close();
+    expect(calls.has('claimed-key')).toBe(true);
+    second.close();
+    expect(calls.has('claimed-key')).toBe(false);
+
+    const newer = writes.claim('claimed-key');
+    first.close();
+    writes.suppress('claimed-key');
+    expect(newer.retired).toBe(true);
+  });
+
+  it.each<[string, () => Promise<never>, () => Promise<void>]>([
+    [
+      'the reservation fails',
+      async () => Promise.reject(new Error('unused')),
+      async () => {
+        throw new Error('over budget');
+      },
+    ],
+    [
+      'the stream fails to open',
+      async () => Promise.reject(new Error('no stream')),
+      async () => {},
+    ],
+  ])('closes the claim of a streamed rerun when %s', async (_label, openStream, reserveUsage) => {
+    const orchestrator = new CacheOrchestrator(new InMemoryCacheAdapter(), silentLogger());
+    const writes = (orchestrator as unknown as { writes: Writes }).writes;
+    const claim = writes.claim;
+    const closed = vi.fn();
+    writes.claim = (key) => {
+      const entry = claim(key);
+      const close = entry.close;
+      entry.close = () => {
+        closed();
+        close();
+      };
+      return entry;
+    };
+
+    await expect(
+      orchestrator.runFreshStream({
+        cacheKey: 'k',
+        ttl: 60,
+        signal: new AbortController().signal,
+        openStream,
+        reserveUsage,
+      }),
+    ).rejects.toThrow();
+
+    expect(closed).toHaveBeenCalledTimes(1);
   });
 });

@@ -163,9 +163,15 @@ export type WireStreamChunk =
       delta?: string;
     }
   | {
-      /** Why generation stopped, as the provider spells it. Never reaches callers; core maps it onto `FinishReason`. */
+      /** Why generation stopped, as the provider spells it. Never reaches callers; core maps it onto `FinishReason`, or fails the call on `'schema_enforcement_failed'`. */
       type: 'finish';
       reason: string;
+      /**
+       * Set when structured output was cut off. The call fails before anything is parsed. With no
+       * content it is the retryable `response_truncated`, not an empty response. With content only
+       * `finalResult` rejects, since the chunks have already been sent.
+       */
+      incomplete?: boolean;
     }
   | {
       /**

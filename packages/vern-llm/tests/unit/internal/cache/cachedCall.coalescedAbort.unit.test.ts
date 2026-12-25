@@ -2,7 +2,12 @@ import { describe, it, expect } from 'vitest';
 
 import { isLLMError } from '../../../../src/types/errors.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
-import { createMockClient, createMockStreamingClient, jsonResponse } from '../../../helpers.js';
+import {
+  createMockClient,
+  createMockStreamingClient,
+  jsonResponse,
+  textResponse,
+} from '../../../helpers.js';
 
 import type { CallMeta, LLMClient } from '../../../../src/types/index.js';
 
@@ -237,8 +242,8 @@ describe('VernLLM.cachedCall, trigger failing before it starts the shared call',
     await expect(joiner).resolves.toEqual({ ok: true });
   });
 
-  it('fails a joiner with the trigger error when reservation fails for another reason', async () => {
-    const { client, create } = gatedClient();
+  it("runs the call for a joiner when the trigger's reservation fails", async () => {
+    const { client, create, resolveGate } = gatedClient();
     const llm = new VernLLM({ client, model: 'm' });
     let rejectReserve!: (error: Error) => void;
 
@@ -249,17 +254,24 @@ describe('VernLLM.cachedCall, trigger failing before it starts the shared call',
         new Promise<void>((_resolve, reject) => {
           rejectReserve = reject;
         }),
-      call: { userContent: 'hi' },
+      call: { userContent: 'hi', jsonMode: false },
     });
     await tick();
-    const joiner = llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi' } });
+    const joiner = llm.cachedCall({
+      cacheKey: 'k',
+      ttl: 60,
+      call: { userContent: 'hi', jsonMode: false },
+    });
     await tick();
 
     rejectReserve(new Error('over budget'));
 
     await expect(trigger).rejects.toSatisfy((e) => isLLMError(e) && e.type === 'quota_exceeded');
-    await expect(joiner).rejects.toSatisfy((e) => isLLMError(e) && e.type === 'quota_exceeded');
-    expect(create).not.toHaveBeenCalled();
+    await tick();
+    expect(create).toHaveBeenCalledTimes(1);
+
+    resolveGate(textResponse('answer'));
+    await expect(joiner).resolves.toBe('answer');
   });
 
   it('honors a top level signal and call.signal together', async () => {
