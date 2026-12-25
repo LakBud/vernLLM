@@ -1,6 +1,7 @@
 import { createMiddlewareRef, type CallResult, type VernLLMMiddleware } from 'vern-llm';
 
 import { createGuard } from './internal/guard.utils.js';
+import { createAttemptTracker } from './internal/middleware/attemptTracker.utils.js';
 import { createCallFinisher } from './internal/middleware/callFinisher.utils.js';
 import { createDecider } from './internal/middleware/createDecider.utils.js';
 import { previewContext } from './internal/middleware/previewContext.utils.js';
@@ -35,6 +36,7 @@ export function routerMiddleware(options: RouterOptions = {}): RouterMiddleware 
   const stats = config.stats ? new StatsCache(config.stats, config.statsTtlMs) : undefined;
   const computeDecision = createDecider({ config, guard, state, stats });
   const { reorders, finish } = createCallFinisher(config, guard);
+  const tracker = createAttemptTracker(state);
 
   return {
     name: 'router',
@@ -47,35 +49,38 @@ export function routerMiddleware(options: RouterOptions = {}): RouterMiddleware 
 
     // Counts attempts in flight per target. Always calls next() once and rethrows its exact error.
     dispatch: async (_request, next, ctx) => {
-      guard('attemptStarted', () => state.attemptStarted(ctx.requestedProvider), undefined);
+      const attempt = guard('attemptStarted', () => tracker.attempt(ctx), undefined);
       try {
         await next();
-      } finally {
-        guard(
-          'attemptEnded',
-          () => state.attemptEnded(ctx.requestedProvider, Date.now()),
-          undefined,
-        );
+      } catch (error) {
+        guard('attemptEnded', () => attempt?.failed(error), undefined);
+        throw error;
       }
+      guard('attemptEnded', () => attempt?.answered(), undefined);
     },
 
     // Static, with no `enabled`, so events arrive in order. Also sees breaker changes made
     // outside any call, such as a shared breaker another process opened.
-    onEvent: (event) => {
+    onEvent: (event, ctx) => {
+      if (event.kind === 'retry' || event.kind === 'fallback') {
+        guard('attemptEnded', () => tracker.movedOn(ctx.state, event.chain ?? 0), undefined);
+      }
       guard('trackEvent', () => trackEvent(state, event, Date.now(), config.holdBack), undefined);
     },
 
     wrap: async (request, next, ctx) => {
+      const followed = guard('followStreams', () => tracker.follow(ctx), undefined);
+      let result: CallResult | undefined;
       // Fail open: any problem deciding runs the call exactly as it would be without a router.
       const decision = guard('decide', () => computeDecision(request, ctx), undefined);
-      if (!decision) return next();
 
-      let result: CallResult | undefined;
       try {
-        result = reorders(decision, ctx) ? await next({ targets: decision.order }) : await next();
+        if (decision && reorders(decision, ctx)) result = await next({ targets: decision.order });
+        else result = await next();
         return result;
       } finally {
-        finish(ctx, decision, result);
+        guard('followStreams', () => followed?.(result), undefined);
+        if (decision) finish(ctx, decision, result);
       }
     },
   };

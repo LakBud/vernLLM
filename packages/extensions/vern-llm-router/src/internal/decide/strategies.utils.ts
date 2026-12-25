@@ -73,17 +73,23 @@ function leastBusy(
     )
   ] as number;
 
-  // Load per unit of weight; a weight of 0 can only win when the other is also 0.
+  // Load per unit of weight; a weight of 0 can only win when the other is also 0. Equal load goes
+  // to the first draw, which was made by weight.
   const load = (index: number): number => {
     const weight = weights[index] as number;
     return weight > 0 ? inFlight(names[index] as string) / weight : Number.POSITIVE_INFINITY;
   };
-  const winner = load(a) < load(b) ? a : load(b) < load(a) ? b : Math.min(a, b);
+  const winner = load(b) < load(a) ? b : a;
 
   const rest = names
     .map((name, index) => ({ name, index }))
     .filter((entry) => entry.index !== winner)
-    .sort((x, y) => inFlight(x.name) - inFlight(y.name) || x.index - y.index)
+    .sort(
+      (x, y) =>
+        Number(weights[x.index] === 0) - Number(weights[y.index] === 0) ||
+        inFlight(x.name) - inFlight(y.name) ||
+        x.index - y.index,
+    )
     .map((entry) => entry.name);
   return [names[winner] as string, ...rest];
 }

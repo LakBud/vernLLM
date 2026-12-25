@@ -50,9 +50,11 @@ export class TargetState {
     }
   }
 
-  attemptStarted(name: string): void {
+  /** `false` when the cap leaves no room, so the caller does not count this attempt out again. */
+  attemptStarted(name: string): boolean {
     const entry = this.entry(name);
     if (entry) entry.inFlight += 1;
+    return entry !== undefined;
   }
 
   attemptEnded(name: string, now: number): void {

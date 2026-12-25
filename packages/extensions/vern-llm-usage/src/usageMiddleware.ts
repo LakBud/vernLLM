@@ -3,6 +3,7 @@ import {
   createStateKey,
   isStreamResult,
   type CallResult,
+  type MiddlewareStateBag,
   type VernLLMMiddleware,
 } from 'vern-llm';
 
@@ -17,7 +18,7 @@ import { PriceTable } from './internal/pricing/priceTable.js';
 import { createSavedSpend } from './internal/pricing/savedSpend.utils.js';
 import { warnIfPricesStale } from './internal/pricing/stalePrices.utils.js';
 import { createUsagePricer } from './internal/pricing/usagePricer.utils.js';
-import { applyEvent } from './internal/recorder/applyEvent.utils.js';
+import { applyEvent, isFinalUsage } from './internal/recorder/applyEvent.utils.js';
 import { CallRecorder } from './internal/recorder/callRecorder.js';
 import { createStandalone } from './internal/standalone/holds.js';
 import { TotalsRegistry } from './internal/totals/totalsRegistry.js';
@@ -111,7 +112,16 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
   warnIfPricesStale(config, guard);
 
   // Created per factory call, so it can never collide with another instance or a user key.
-  const recorderKey = createStateKey<CallRecorder>('usage.recorder');
+  const recorderKey = createStateKey<Map<number, CallRecorder>>('usage.recorder');
+
+  // Chains share `state`, so each `wrap` keeps its own recorder. A chain started inside `wrap` has
+  // none, and nothing says which chain started it, so it may belong to any call still running.
+  const recordersFor = (state: MiddlewareStateBag, chain = 0): CallRecorder[] => {
+    const recorders = state.get(recorderKey);
+    if (!recorders) return [];
+    const own = recorders.get(chain);
+    return own ? [own] : [...recorders.values()].filter((recorder) => !recorder.done);
+  };
 
   // No `enabled` on purpose: a function `enabled` makes the core deliver `onEvent`
   // asynchronously, and the charge relies on `usage` landing before the call finishes.
@@ -123,12 +133,20 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
 
     wrap: async (request, next, ctx) => {
       const recorder = new CallRecorder();
-      guard('registerRecorder', () => ctx.state.set(recorderKey, recorder), undefined);
 
       // Throws `budget_exceeded` before any provider is contacted.
       const reservation: Reservation | undefined = gate.active
         ? await gate.reserve(request, ctx)
         : undefined;
+      // After the reserve, so a refused call is never reported to.
+      guard(
+        'registerRecorder',
+        () => {
+          const recorders = ctx.state.get(recorderKey) ?? new Map<number, CallRecorder>();
+          ctx.state.set(recorderKey, recorders.set(ctx.chain ?? 0, recorder));
+        },
+        undefined,
+      );
       // Before `next()`, so anything inside usage can see how full the call's budgets are.
       if (reservation && reservation.shares.length > 0) {
         guard('shareBudgets', () => ctx.state.set(usageBudgetKey, reservation.shares), undefined);
@@ -159,11 +177,31 @@ export function usageMiddleware(options: UsageMiddlewareOptions): UsageMiddlewar
       return result;
     },
 
+    // Runs once per provider request, after the limiter.
+    dispatch: (_request, next, ctx) => {
+      const recorders = guard('trackRequest', () => recordersFor(ctx.state, ctx.chain), []);
+      // An attempt already aborted sends nothing.
+      if (ctx.signal?.aborted) return next();
+      // Followed by every call it may belong to, so a cut off keeps each hold that may be billed.
+      return recorders.reduce(
+        (send, recorder) => () => recorder.track(send, ctx.streaming === true, ctx.chain),
+        next,
+      )();
+    },
+
     onEvent: (event, ctx) => {
       guard(
         'handleEvent',
         () => {
-          const recorder = ctx?.state.get(recorderKey);
+          if (!ctx) return;
+          const recorders = recordersFor(ctx.state, ctx.chain);
+          // Every call that followed the stream learns that its cost is known.
+          if (isFinalUsage(event)) {
+            for (const follower of recorders) follower.streamReported(ctx.chain);
+          }
+          // A cost is charged once: to the call that returned this chain, else the latest one.
+          const recorder =
+            recorders.find((candidate) => candidate.returned(ctx.chain)) ?? recorders.pop();
           if (recorder) applyEvent(recorder, event, priceUsage);
         },
         undefined,

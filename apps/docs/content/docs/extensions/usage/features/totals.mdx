@@ -27,7 +27,7 @@ current window (`'hour'`, `'day'` or `'month'`, default `'day'`). The filter tak
 | `bySource`                      | Charges by source: reported, priced from the table, or unpriced         |
 | `tokens`                        | `input` includes cache reads and writes, `reasoning` is inside `output` |
 | `cacheHits`, `joins`            | Calls served without a provider call                                    |
-| `unknownSpendCalls`             | Aborted streams, whose usage is never reported and which add no cost    |
+| `unknownSpendCalls`             | Calls cut off after a request was sent, whose cost is not fully known   |
 
 Spend is attributed to the target that produced each charge. When a call falls back, the primary's
 rejected attempt counts under the primary and the answer under the fallback, so `provider` and

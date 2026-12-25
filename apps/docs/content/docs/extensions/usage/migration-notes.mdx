@@ -1,0 +1,21 @@
+---
+title: Migration Notes
+description: Changes in vern-llm-usage that can change what your budgets count, and what to expect when upgrading.
+icon: TriangleAlert
+---
+
+## 0.3.0: Cut off calls count against budgets
+
+A call that was aborted or timed out after its request was sent used to free its budget hold, unless
+it was a stream. Now the hold stays as spend, see
+[aborts and timeouts](/docs/extensions/usage/features/budgets#aborts-and-timeouts). Budgets fill
+faster for callers that abort, use a short `deadlineMs`, or hedge requests. A hold is priced at the
+dearest allowed target and the full `max_tokens`, so set `maxTokens` close to what you need.
+
+## 0.3.0: Hourly windows under other spellings of UTC
+
+With `timeZone` set to another spelling of UTC, such as `'Etc/UTC'`, `'GMT'` or `'utc'`, hourly
+budgets were counted apart from `'UTC'`. They now share one counter. The hour that is running when
+you upgrade starts again from zero for those processes, so it can spend up to its limit a second
+time. Processes on the old and new version count that hour apart until all are upgraded. Daily and
+monthly budgets keep their spend.

@@ -4,7 +4,8 @@ description: How the router moves back targets with an open circuit breaker, a r
 ---
 
 Health is read from `health: () => llm`, a getter because the middleware is built before its
-`VernLLM`. Without it no target is demoted for health.
+`VernLLM`. Without it no target is demoted for health. With `isolateByModel`, the primary's circuit
+is read for the model the call would run.
 
 ## Order of demotion
 
@@ -24,7 +25,8 @@ as it is. A route with `health: false` skips the open and limited step.
 ## Rate limit cooldown
 
 A provider 429 starts a cooldown for the `Retry-After` it carried, 5 seconds without one and at
-most 60. A 429 reporting a billing limit (`provider_quota_exhausted`) starts none, since
+most 60. Every provider 429 starts one, also from the last target and after a stream's first
+content. A local limiter rejection does not. A 429 reporting a billing limit (`provider_quota_exhausted`) starts none, since
 waiting cannot fix it. The circuit breaker moves that target back once it opens.
 
 ## Hold back on events

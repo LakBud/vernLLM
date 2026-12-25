@@ -1,3 +1,4 @@
+import { createRollbacks } from './internal/rate-limit/rollbacks.utils.js';
 import { toRedisError } from './internal/shared/errors/redisError.utils.js';
 import { resolveKeyPrefix } from './internal/shared/errors/validate.utils.js';
 import { withScriptCache } from './internal/shared/redis/scriptCache.utils.js';
@@ -99,6 +100,10 @@ export function redisUsageStore(
   };
   /** Parser for scripts whose reply is not used. */
   const ignore = () => undefined;
+  /** Frees a hold, or marks an id not held yet so that a later reserve holds nothing. */
+  const free = (rkey: string, id: string) =>
+    redis.eval(SETTLE_SCRIPT, 2, expKey, rkey, id, '0', 0, 0);
+  const rollbacks = createRollbacks({ undo: free });
 
   return {
     async reserve(scopes, amount, ttlMs) {
@@ -126,7 +131,11 @@ export function redisUsageStore(
             ...args,
           ),
         parseReserve,
-      );
+      ).catch((error: unknown) => {
+        // The hold may be in, or still land, and no call will ever settle it.
+        void rollbacks.run(reservationKey(id), id, ttlMs);
+        throw error;
+      });
       if (reply.ok) return reply.used ? { ok: true, id, used: reply.used } : { ok: true, id };
       return { ok: false, scope: scopes[reply.index - 1]!, remaining: reply.remaining };
     },
@@ -151,11 +160,7 @@ export function redisUsageStore(
     },
 
     async release(id) {
-      await run(
-        'release',
-        () => redis.eval(SETTLE_SCRIPT, 2, expKey, reservationKey(id), id, '0', 0, 0),
-        ignore,
-      );
+      await run('release', () => free(reservationKey(id), id), ignore);
     },
 
     async read(scope) {
