@@ -109,6 +109,14 @@ describe('RateLimiter, limit validation', () => {
     }
   });
 
+  it('reports a bad estimateFraction before a bad aimd', () => {
+    const aimd = { increaseBy: 1, decreaseFactor: 0.5, minCapacity: 20, maxCapacity: 10 };
+
+    expect(() => new RateLimiter({ requestsPerMinute: 10, estimateFraction: 0, aimd })).toThrow(
+      invalidParams('estimateFraction'),
+    );
+  });
+
   it('accepts every limit left unset', () => {
     expect(() => new RateLimiter({})).not.toThrow();
   });

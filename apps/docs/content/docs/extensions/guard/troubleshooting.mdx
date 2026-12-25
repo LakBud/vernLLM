@@ -65,6 +65,11 @@ Put the check in `audit` and measure it over real samples before enforcing it ag
     That is the cost of `parallel`: the provider was already running. Use a check without `parallel`
     when the call must not be made.
   </Accordion>
+  <Accordion title="A schema rejects a correct answer">
+    A `schema` or `argumentsSchema` sees tokens, not the values a `redact` check replaced. Accept a
+    token in the rule and check the value after the call, see [What a schema
+    sees](/docs/extensions/guard/features/redaction#what-a-schema-sees).
+  </Accordion>
   <Accordion title="A token appears in the answer">
     The model changed it, so it stood for no value of this call. It is counted as `unrestored`. Keep
     the same `key` across processes when tokens travel between them.

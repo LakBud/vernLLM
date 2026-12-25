@@ -112,8 +112,9 @@ loggerMiddleware({
 
 <Callout type="info">
   A sink is called through a guard and never awaited. If `write` throws, or returns a promise that
-  rejects, the call is unaffected and the failure is logged once as `[VernLLM] logger: sink.write
-  failed`. A slow sink cannot add latency to the call it describes, at most it loses that entry.
+  rejects, the call is unaffected and the failure is logged once per logger as `[VernLLM] logger:
+  sink.write failed`. A slow sink cannot add latency to the call it describes, at most it loses that
+  entry.
 </Callout>
 
 Only entries at or above `level` reach the sink, see [Levels](/docs/extensions/logger/features/detection#levels).

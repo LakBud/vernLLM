@@ -21,7 +21,9 @@ export function dimensionsOf(
     streaming: String(record.streaming),
   };
   for (const [name, extractor] of extractors) {
-    const value = guard(`dimension.${name}`, () => extractor(record), undefined);
+    const operation = `dimension.${name}`;
+    const value: unknown = guard.once(operation, () => extractor(record), undefined);
+    guard.watch(operation, value);
     if (typeof value === 'string' && value !== '') {
       dimensions[name] = value.slice(0, MAX_DIMENSION_LENGTH);
     }

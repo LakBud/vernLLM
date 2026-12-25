@@ -168,7 +168,7 @@ describe('a misbehaving logger never changes the call', () => {
       }),
       1,
     ],
-    ['throws', thrown, 3],
+    ['throws', thrown, 1],
   ])('reports an onSummary that %s', async (_name, onSummary, reports) => {
     vi.useFakeTimers();
     const error = vi.fn();
