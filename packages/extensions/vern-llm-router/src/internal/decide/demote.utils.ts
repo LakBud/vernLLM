@@ -8,6 +8,8 @@ export interface DemoteInput {
   signals: ReadonlyMap<string, Signals>;
   /** Targets over a soft limit or past the deadline, with why. */
   over?: ReadonlyMap<string, OverReason>;
+  /** Targets with a weight of 0, which a warming target never hands its turn to. */
+  unweighted?: ReadonlySet<string>;
   /** Whether open breakers and exhausted limits move targets back. Soft limits and warming apply either way. */
   health: boolean;
   rng: () => number;
@@ -64,7 +66,7 @@ export function demote(input: DemoteInput): { order: string[]; demoted: DemotedT
   if (first !== undefined) {
     const factor = signalOf(signals, first).warmingFactor;
     const replacement = order.findIndex(
-      (name, index) => index > 0 && groups.get(name) === 'healthy',
+      (name, index) => index > 0 && groups.get(name) === 'healthy' && !input.unweighted?.has(name),
     );
     if (factor < 1 && replacement > 0 && rng() < 1 - factor) {
       const [moved] = order.splice(replacement, 1);

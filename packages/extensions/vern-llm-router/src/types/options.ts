@@ -77,8 +77,9 @@ export interface WeightedStrategy {
 
 /**
  * For several deployments of one model. Two targets are sampled, by `weights` when given, and the
- * one with fewer attempts in flight, divided by its weight, goes first. The rest follow by their
- * in flight count.
+ * one with fewer attempts in flight, divided by its weight, goes first. Equal load is broken by
+ * weight. A stream stays in flight until it ends or is cancelled. The rest follow by their in
+ * flight count, with a weight of `0` last.
  */
 export interface LeastBusyStrategy {
   type: 'least-busy';
@@ -97,7 +98,8 @@ export type RankMetric =
 /**
  * Scores every target on weighted metrics, each as how many times worse than the best target
  * (log scale, so units combine and an outlier only hurts itself), then picks first from the
- * targets within `tolerance` of the best, weighted by closeness.
+ * targets within `tolerance` of the best, weighted by closeness. A price of 0 ranks as one eighth
+ * of the cheapest price above 0 in the tier.
  *
  * `'latency'`, `'cost'` and `'balanced'` are shorthands: one weight of 1 on latency or cost, and
  * 0.5 on each for balanced.

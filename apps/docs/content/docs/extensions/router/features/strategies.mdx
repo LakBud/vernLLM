@@ -18,14 +18,17 @@ A route's `strategy` orders the targets inside each tier. The default is `ordere
 strategy: { type: 'weighted', weights: { primary: 8, canary: 1 }, stickyBy: 'userId' }
 ```
 
-A target missing from `weights` counts as 1, and 0 is picked first only when nothing else is left.
+A target missing from `weights` counts as 1, and 0 is picked first only when nothing else is left,
+even while another target warms up.
 With `stickyBy`, the context value is hashed instead of drawing at random, so a user keeps the same
 first target and the provider's prompt cache stays warm. A call without the key draws at random.
 
 ## Least busy
 
 For several deployments of one model. Two targets are sampled, by `weights` when given, and the one
-with fewer attempts in flight, divided by its weight, goes first.
+with fewer attempts in flight, divided by its weight, goes first. Equal load is broken by weight, or
+evenly without weights. A stream stays in flight until it ends or is cancelled. A weight of 0 works
+as it does for `weighted`.
 
 ## Rank
 
@@ -54,6 +57,8 @@ scale, so units combine and an outlier only hurts itself.
 
 A target within `tolerance` (default 0.2) of the best shares first place by closeness, and with
 chance `explore` (default 0.05) a random usable target goes first so every target keeps being
-measured. Targets with an unknown value score at the median of the known ones. `'latency'`, `'cost'`
+measured. Targets with an unknown value score at the median of the known ones. A price of 0 is known,
+and ranks as one eighth of the cheapest price above 0 in the tier. So a free target wins on `cost`,
+while failures or other metrics can still put a paid one first. `'latency'`, `'cost'`
 and `'balanced'` are shorthands. A strategy that needs `stats` or `cost` you did not pass fails at
 construction.

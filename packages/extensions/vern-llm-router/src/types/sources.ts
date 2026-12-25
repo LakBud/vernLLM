@@ -8,8 +8,16 @@ export type CircuitStateName = 'closed' | 'open' | 'half-open';
  * `health: () => llm` works without an adapter.
  */
 export interface HealthSource {
-  /** Every target's breaker state, in chain order. `state` is absent without a breaker. */
-  getCircuitStates(): readonly { provider: string; index: number; state?: CircuitStateName }[];
+  /**
+   * Every target's breaker state, in chain order. `state` is absent without a breaker. The router
+   * passes `model` to read the primary's circuit when its entry says `isolateByModel`.
+   */
+  getCircuitStates(model?: string): readonly {
+    provider: string;
+    index: number;
+    state?: CircuitStateName;
+    isolateByModel?: boolean;
+  }[];
   /** A target's local rate limit levels, when it has a limiter. */
   getRateLimitState?(target: {
     index: number;
