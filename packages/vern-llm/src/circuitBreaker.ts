@@ -15,12 +15,7 @@ import {
   UNLABELED_MODEL,
   type CircuitBucket,
 } from './internal/utils/circuit-breaker/circuitBucket.utils.js';
-import {
-  callHookSafely,
-  createSafeLogger,
-  logError,
-  logHookError,
-} from './internal/utils/logger.utils.js';
+import { callHookSafely, createSafeLogger, logHookError } from './internal/utils/logger.utils.js';
 import { validateMinCalls, validateRatio } from './internal/utils/validate.utils.js';
 import { ConsoleLogger, type Logger } from './logger.js';
 import { LLMError, type LLMErrorCode } from './types/errors.js';
@@ -510,8 +505,9 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     let computed: unknown;
     try {
       computed = this.cooldownBackoff(bucket.reopenCount, this.cooldownMs);
-    } catch (error) {
-      this.reportBadBackoff('threw', error);
+    } catch {
+      // The thrown value is left out: it can hold secrets, and the breaker has no redactor.
+      this.reportBadBackoff('threw');
       return this.cooldownMs;
     }
 
@@ -525,14 +521,12 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     return this.cooldownMs;
   }
 
-  private reportBadBackoff(problem: string, error?: unknown): void {
+  private reportBadBackoff(problem: string): void {
     if (this.warnedAboutBackoff) return;
     this.warnedAboutBackoff = true;
-    const message = `[VernLLM] circuitBreaker.cooldownBackoff ${problem}. Using cooldownMs (${this.cooldownMs}) instead.`;
-
-    // Logged like any other hook error, so a thrown object's body is never serialized.
-    if (error === undefined) this.logger.error(message);
-    else logError(this.logger, message, error);
+    this.logger.error(
+      `[VernLLM] circuitBreaker.cooldownBackoff ${problem}. Using cooldownMs (${this.cooldownMs}) instead.`,
+    );
   }
 
   private rememberOpen(model: string | undefined): void {
@@ -558,8 +552,15 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
 
   private resetTripping(model: string | undefined): void {
     const key = this.trippingKeyFor(model);
-    if (this.tryReset(key)) this.unresetKeys.delete(key);
-    else this.unresetKeys.add(key);
+    if (this.tryReset(key)) {
+      this.unresetKeys.delete(key);
+      return;
+    }
+    this.unresetKeys.add(key);
+    this.logger.error(
+      '[VernLLM] circuitBreaker closed without resetting its failure history. The reset is retried once before the next outcome.',
+      { model },
+    );
   }
 
   /**
@@ -567,7 +568,10 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
    * failures recorded since.
    */
   private retryFailedReset(key: string): void {
-    if (this.unresetKeys.delete(key)) this.tryReset(key);
+    if (!this.unresetKeys.delete(key) || this.tryReset(key)) return;
+    this.logger.error(
+      '[VernLLM] circuitBreaker.tripping.reset failed again. Failures from before the close may reopen the circuit.',
+    );
   }
 
   private tryReset(key: string): boolean {

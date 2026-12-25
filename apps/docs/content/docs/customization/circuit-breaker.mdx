@@ -411,8 +411,10 @@ or any other result, a promise included, is logged once and that open uses `cool
 `reopenCount` counts a trial that failed back to open, not the first open from a closed circuit,
 and resets to 0 on recovery, the same moments `TrippingPolicy.reset()` fires.
 
-If `reset()` throws, the circuit still closes and the error is logged. The reset is retried once,
-before the next outcome is recorded. If that also throws, the policy keeps its old failures.
+If `reset()` throws, the circuit still closes, and a second error says it closed without resetting
+its failure history. The state reads `'closed'` as usual. The reset is retried once, before the next
+outcome is recorded. If that also throws, this is logged too, and the old failures can reopen the
+circuit.
 
 <Callout type="warn">
   The `{ multiplier, maxMs }` shorthand applies full jitter to the growth above `cooldownMs`, so

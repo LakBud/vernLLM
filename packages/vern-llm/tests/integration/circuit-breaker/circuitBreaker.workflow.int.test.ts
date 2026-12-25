@@ -414,12 +414,16 @@ describe('a user callback that fails mid transition', () => {
     ).toHaveLength(1);
   });
 
-  it('never logs the body of an object thrown by cooldownBackoff', () => {
+  it.each<[string, unknown]>([
+    ['an object', { error: { apiKey: 'sk-secret' } }],
+    ['an Error', new Error('rejected key sk-secret')],
+    ['a string', 'sk-secret'],
+  ])('never logs %s thrown by cooldownBackoff', (_name, thrown) => {
     const logger = silentLogger();
     const breaker = new CircuitBreaker({
       threshold: 1,
       cooldownBackoff: () => {
-        throw { error: { apiKey: 'sk-secret' } };
+        throw thrown;
       },
     });
     breaker.setLogger(logger);
@@ -430,33 +434,63 @@ describe('a user callback that fails mid transition', () => {
     expect(JSON.stringify(logger.error.mock.calls)).not.toContain('sk-secret');
   });
 
-  it.each([
-    ['succeeds, so old failures are dropped', 1, 'closed'],
-    ['fails too, so old failures remain', 2, 'open'],
-  ])('retries a failed tripping.reset once: the retry %s', (_name, throws, expected) => {
-    let failures = 0;
-    let remainingThrows = throws;
-    const reset = vi.fn(() => {
-      if (remainingThrows-- > 0) throw new Error('store down');
-      failures = 0;
+  describe.each<[string, (breaker: CircuitBreaker) => void]>([
+    ['a manual close', (breaker) => breaker.close()],
+    [
+      'a half open trial',
+      (breaker) => {
+        vi.advanceTimersByTime(1000);
+        breaker.assertClosed();
+        breaker.recordSuccess();
+      },
+    ],
+  ])('a failed tripping.reset on %s', (_name, recover) => {
+    it.each([
+      ['succeeds, so old failures are dropped', 1, 'closed', 1],
+      ['fails too, so old failures remain', 2, 'open', 2],
+    ])('is logged and retried once: the retry %s', (_retry, throws, expected, degradedLogs) => {
+      vi.useFakeTimers();
+      let failures = 0;
+      let remainingThrows = throws;
+      const reset = vi.fn(() => {
+        if (remainingThrows-- > 0) throw new Error('store down');
+        failures = 0;
+      });
+      const tripping: TrippingPolicy = {
+        onSuccess() {},
+        onFailure: () => ++failures >= 2,
+        reset,
+      };
+      const logger = silentLogger();
+      const breaker = new CircuitBreaker({ tripping, cooldownMs: 1000 });
+      breaker.setLogger(logger);
+      const degraded = () =>
+        logger.error.mock.calls.filter(([message]) =>
+          /without resetting|failed again/.test(String(message)),
+        );
+
+      breaker.recordFailure();
+      breaker.recordFailure();
+      recover(breaker);
+      expect(breaker.getState()).toBe('closed');
+      expect(degraded()).toHaveLength(1);
+      breaker.recordFailure();
+
+      expect(breaker.getState()).toBe(expected);
+      expect(degraded()).toHaveLength(degradedLogs);
+      expect(reset).toHaveBeenCalledTimes(2);
     });
-    const tripping: TrippingPolicy = {
-      onSuccess() {},
-      onFailure: () => ++failures >= 2,
-      reset,
-    };
-    const breaker = new CircuitBreaker({ tripping });
-    breaker.setLogger(silentLogger());
+  });
 
-    breaker.recordFailure();
-    breaker.recordFailure();
+  it('a successful reset logs nothing', () => {
+    const logger = silentLogger();
+    const breaker = new CircuitBreaker();
+    breaker.setLogger(logger);
+
+    breaker.open();
     breaker.close();
-    breaker.recordFailure();
 
-    expect(breaker.getState()).toBe(expected);
-    breaker.recordSuccess();
-    breaker.recordFailure();
-    expect(reset).toHaveBeenCalledTimes(2);
+    expect(logger.error).not.toHaveBeenCalled();
   });
 
   it.each([
