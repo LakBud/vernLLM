@@ -146,15 +146,15 @@ export interface LLMRequestShape<
   model?: string;
 
   /**
-   * Reasoning effort for supported models. `null` skips `defaultReasoningEffort` for this call, as
-   * `temperature: null` does; `undefined` uses the default.
+   * Reasoning effort for supported models. A value replaces both reasoning defaults. `null` skips
+   * `defaultReasoningEffort` only, as `temperature: null` does; `undefined` uses the default.
    */
   reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high' | null;
 
   /**
    * Reasoning token budget, for providers with a numeric budget. Providers with only effort tiers
-   * get the nearest tier. With both set, each adapter uses the one it understands. `null` skips
-   * `defaultBudgetTokens`.
+   * get the nearest tier. A value replaces both reasoning defaults. With both set, each adapter uses
+   * the one it understands. `null` skips `defaultBudgetTokens` only.
    */
   budgetTokens?: number | null;
 

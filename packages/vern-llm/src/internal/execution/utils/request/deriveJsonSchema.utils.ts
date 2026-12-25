@@ -56,10 +56,20 @@ const FORMATS = new Set([
 ]);
 
 const DEFS_PREFIX = '#/$defs/';
+/** Where a schema keeps what it refers to. The second is the older spelling. */
+const DEFS_KEYS = ['$defs', 'definitions'];
 
 // `~1` is `/` and `~0` is `~`, in that order both ways. See RFC 6901.
 const unescapePointer = (token: string) => token.replaceAll('~1', '/').replaceAll('~0', '~');
 const escapePointer = (name: string) => name.replaceAll('~', '~0').replaceAll('/', '~1');
+
+function percentDecode(token: string): string {
+  try {
+    return decodeURIComponent(token);
+  } catch {
+    return token;
+  }
+}
 
 const OBJECT_ONLY = ['properties', 'required', 'additionalProperties', 'propertyNames'];
 const ARRAY_ONLY = ['items', 'prefixItems'];
@@ -102,10 +112,11 @@ function splitTypes({ type: _type, ...node }: JsonNode, types: unknown[]): JsonN
  * refused rather than sent, so a schema never means less than the caller wrote without a word.
  */
 class SchemaConformer {
-  private readonly source: JsonNode;
   private readonly defs = new Map<string, JsonNode>();
   /** Definitions being rewritten, to spot one that leads back to itself. */
   private readonly open = new Set<string>();
+  /** Which of `DEFS_KEYS` each name was taken from. */
+  private readonly origins = new Map<string, string>();
 
   /** What happens to each keyword. One that is missing here is refused. */
   private readonly rules = new Map<string, KeywordRule>([
@@ -121,16 +132,42 @@ class SchemaConformer {
     ['prefixItems', (_, path) => refuse(`${path} is a tuple`)],
   ]);
 
-  constructor(private readonly root: JsonNode) {
-    this.source = isNode(root.$defs) ? root.$defs : {};
-  }
+  constructor(private readonly source: JsonNode) {}
 
   run(): JsonNode {
-    const { $defs: _defs, ...root } = this.root;
+    const root = this.resolveRoot();
     if (root.type !== 'object') throw new Error('its root is not an object');
 
     const schema = this.node(root, 'the root');
     return this.defs.size > 0 ? { ...schema, $defs: Object.fromEntries(this.defs) } : schema;
+  }
+
+  /**
+   * The root with its `$ref` followed, since a root has to be an object itself. Zod writes one for
+   * a schema with an `id`. The names followed stay open, so a way back to the root is recursion.
+   */
+  private resolveRoot(): JsonNode {
+    let { $defs: _defs, definitions: _definitions, ...root } = this.source;
+
+    while (typeof root.$ref === 'string') {
+      const { $ref, ...beside } = root;
+      const { name, target } = this.lookup($ref as string, 'the root');
+      if (!isNode(target)) return refuse('its root refers to a schema that is not an object');
+      if (this.open.has(name)) return refuse('its root is recursive');
+      this.open.add(name);
+
+      // Both apply, and only the annotations can differ without one of them being lost.
+      const clash = Object.keys(beside).find(
+        (key) =>
+          !SHARED.includes(key) &&
+          Object.hasOwn(target, key) &&
+          JSON.stringify(beside[key]) !== JSON.stringify(target[key]),
+      );
+      if (clash !== undefined) return refuse(`its root has two different \`${clash}\``);
+
+      root = { ...target, ...beside };
+    }
+    return root;
   }
 
   private node(value: unknown, path: string): JsonNode {
@@ -194,15 +231,38 @@ class SchemaConformer {
     };
   }
 
-  private ref(ref: string, path: string): string {
-    if (!ref.startsWith(DEFS_PREFIX)) throw new Error(`${path} is recursive`);
+  /** The definition a `$ref` points at. */
+  private lookup(ref: string, path: string): { name: string; target: unknown } {
+    // A pointer at the root itself.
+    if (ref === '#') return refuse(`${path} is recursive`);
 
-    const name = unescapePointer(ref.slice(DEFS_PREFIX.length));
+    const key = DEFS_KEYS.find((candidate) => ref.startsWith(`#/${candidate}/`));
+    const container = key === undefined ? undefined : this.source[key];
+
+    if (key !== undefined && isNode(container)) {
+      const token = ref.slice(`#/${key}/`.length);
+      // As written first, since some validators don't percent encode the name.
+      const name = [token, percentDecode(token)]
+        .map(unescapePointer)
+        .find((candidate) => Object.hasOwn(container, candidate));
+
+      if (name !== undefined) {
+        // Both spellings are sent as `$defs`, where one name holds one schema.
+        if ((this.origins.get(name) ?? key) !== key) refuse(`${path} has two \`${name}\``);
+        this.origins.set(name, key);
+        return { name, target: container[name] };
+      }
+    }
+    return refuse(`${path} refers to \`${ref}\`, which it does not define`);
+  }
+
+  private ref(ref: string, path: string): string {
+    const { name, target } = this.lookup(ref, path);
     if (this.open.has(name)) throw new Error(`${path} is recursive`);
 
     if (!this.defs.has(name)) {
       this.open.add(name);
-      this.defs.set(name, this.node(this.source[name], path));
+      this.defs.set(name, this.node(target, path));
       this.open.delete(name);
     }
     // Escaped here, since some validators write the name as it is.

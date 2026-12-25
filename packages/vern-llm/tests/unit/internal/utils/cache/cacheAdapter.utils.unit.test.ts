@@ -39,9 +39,12 @@ describe('buildCache', () => {
 
   it('rejects an invalid maxSize before constructing the adapter', () => {
     expect(() => buildCache({ maxSize: Number.NaN })).toThrow(RangeError);
-    expect(() => buildCache({ maxSize: Infinity })).toThrow(RangeError);
     expect(() => buildCache({ maxSize: -1 })).toThrow(RangeError);
     expect(() => buildCache({ maxSize: 1.5 })).toThrow(RangeError);
+  });
+
+  it('accepts Infinity as no limit, like the constructor', () => {
+    expect(() => buildCache({ maxSize: Infinity })).not.toThrow();
   });
 
   it('accepts a valid maxSize, including the boundary case of 0', async () => {

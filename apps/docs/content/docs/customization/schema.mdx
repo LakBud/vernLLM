@@ -40,9 +40,14 @@ their own error shape rather than being forced into Zod's.
 
 <Callout type="warn">
   Anthropic and Bedrock need a JSON Schema. VernLLM makes one from Zod 4.2 and later, and from any
-  validator with a Standard JSON Schema output. For other validators, including the wrappers below,
-  pass `jsonSchema` next to `schema`, or the call throws `unsupported_capability`.
+  validator with a Standard JSON Schema output. For other validators, including the Valibot and
+  TypeBox wrappers below, pass `jsonSchema` next to `schema`, or the call throws
+  `unsupported_capability`.
 </Callout>
+
+A `schema` or a tool's `argumentsSchema` without a `safeParse` method throws
+`LLMError('invalid_params')` before anything is sent. A Standard JSON Schema output alone is not
+enough, since VernLLM checks the answer through `safeParse`.
 
 <Callout>
   See [Structured Output](/docs/core/structured-output) for provider-native JSON Schema mode
@@ -108,8 +113,31 @@ const schema = {
 const result = await llm.call({ systemPrompt, userContent, schema });
 ```
 
+### ArkType
+
+An ArkType type is a function that returns the data or its errors. Keeping its `~standard`
+property lets VernLLM still make the JSON Schema for Anthropic and Bedrock:
+
+```ts title="arktype-adapter.ts"
+import { type } from 'arktype';
+
+const Candidate = type({ name: 'string', yearsExperience: 'number' });
+
+const schema = {
+  safeParse: (data: unknown) => {
+    const result = Candidate(data);
+    return result instanceof type.errors
+      ? { success: false as const, error: result }
+      : { success: true as const, data: result };
+  },
+  '~standard': Candidate['~standard'],
+};
+
+const result = await llm.call({ systemPrompt, userContent, schema });
+```
+
 <Callout type="info">
-  In both cases, `.issues` on a thrown `LLMError('validation')` is whatever you put in `error`
-  above, Valibot's `issues` array or TypeBox's iterated `Errors`, not a Zod-shaped error object.
-  Shape your wrapper's `error` field however is most useful for your own error handling.
+  In each case, `.issues` on a thrown `LLMError('validation')` is whatever you put in `error` above,
+  Valibot's `issues` array or TypeBox's iterated `Errors`, not a Zod-shaped error object. Shape your
+  wrapper's `error` field however is most useful for your own error handling.
 </Callout>

@@ -4,7 +4,7 @@ import { fromAnthropic, type AnthropicClient } from '../../../src/adapters/claud
 import { fromGemini, type GeminiClient } from '../../../src/adapters/gemini/index.js';
 import { fromOpenAICompatible } from '../../../src/adapters/openai/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
-import { createMockClient, jsonResponse } from '../../helpers.js';
+import { createMockClient, FakeApiError, jsonResponse } from '../../helpers.js';
 
 describe('Reasoning budget integration', () => {
   it('OpenAI-compatible: budgetTokens converts to reasoning_effort on the wire, reasoningTokens comes back via onUsage', async () => {
@@ -286,5 +286,129 @@ describe('Reasoning budget integration', () => {
         issues: { capability: 'thinking_budget' },
       });
     });
+  });
+});
+
+describe('Which reasoning setting wins', () => {
+  type Effort = 'low' | 'high' | null | undefined;
+  type Setting = { reasoningEffort?: Effort; budgetTokens?: number | null };
+  type Defaults = { defaultReasoningEffort?: Effort; defaultBudgetTokens?: number | null };
+
+  const defaults = ({ reasoningEffort, budgetTokens }: Setting) =>
+    ({
+      defaultReasoningEffort: reasoningEffort,
+      defaultBudgetTokens: budgetTokens,
+    }) as Defaults as object;
+
+  async function wire(instance: Setting, call: Setting, fallback?: Setting) {
+    const first = createMockClient([fallback ? new FakeApiError('down', 503) : jsonResponse('ok')]);
+    const second = createMockClient([jsonResponse('ok')]);
+    const llm = new VernLLM({
+      client: first.client,
+      model: 'a',
+      logger: 'silent',
+      maxRetries: 0,
+      ...defaults(instance),
+      fallback: fallback && { client: second.client, model: 'b', ...defaults(fallback) },
+    });
+
+    await llm.call({ userContent: 'x', ...call });
+
+    const sent = (fallback ? second : first).calls[0]!;
+    return [sent.reasoning_effort, sent.budget_tokens];
+  }
+
+  const both: Setting = { reasoningEffort: 'high', budgetTokens: 30000 };
+
+  it.each<[string, Setting, Setting, unknown[]]>([
+    [
+      'effort over a default budget',
+      { budgetTokens: 30000 },
+      { reasoningEffort: 'low' },
+      ['low', undefined],
+    ],
+    [
+      'budget over a default effort',
+      { reasoningEffort: 'high' },
+      { budgetTokens: 2000 },
+      [undefined, 2000],
+    ],
+    [
+      'a budget of 0 over a default effort',
+      { reasoningEffort: 'high' },
+      { budgetTokens: 0 },
+      [undefined, 0],
+    ],
+    ['effort over both defaults', both, { reasoningEffort: 'low' }, ['low', undefined]],
+    ['both set on the call', both, { reasoningEffort: 'low', budgetTokens: 2000 }, ['low', 2000]],
+    ['neither set on the call', both, {}, ['high', 30000]],
+    [
+      'a `null` effort clears its own default only',
+      both,
+      { reasoningEffort: null },
+      [undefined, 30000],
+    ],
+    [
+      'a `null` budget clears its own default only',
+      both,
+      { budgetTokens: null },
+      ['high', undefined],
+    ],
+    ['both `null`', both, { reasoningEffort: null, budgetTokens: null }, [undefined, undefined]],
+    [
+      'effort next to a `null` budget',
+      both,
+      { reasoningEffort: 'low', budgetTokens: null },
+      ['low', undefined],
+    ],
+    [
+      'budget next to a `null` effort',
+      both,
+      { reasoningEffort: null, budgetTokens: 2000 },
+      [undefined, 2000],
+    ],
+  ])('%s', async (_label, instance, call, expected) => {
+    expect(await wire(instance, call)).toEqual(expected);
+  });
+
+  it.each<[string, Setting, Setting, Setting, unknown[]]>([
+    [
+      'its effort over an inherited budget',
+      { budgetTokens: 30000 },
+      {},
+      { reasoningEffort: 'low' },
+      ['low', undefined],
+    ],
+    [
+      'its budget over an inherited effort',
+      { reasoningEffort: 'high' },
+      {},
+      { budgetTokens: 2000 },
+      [undefined, 2000],
+    ],
+    [
+      'its `null` budget over an inherited one',
+      both,
+      {},
+      { budgetTokens: null },
+      ['high', undefined],
+    ],
+    [
+      'its `null` effort over an inherited one',
+      both,
+      {},
+      { reasoningEffort: null },
+      [undefined, 30000],
+    ],
+    ['nothing of its own', both, {}, {}, ['high', 30000]],
+    [
+      'the call over its own',
+      {},
+      { budgetTokens: 2000 },
+      { reasoningEffort: 'low' },
+      [undefined, 2000],
+    ],
+  ])('on a fallback: %s', async (_label, instance, call, fallback, expected) => {
+    expect(await wire(instance, call, fallback)).toEqual(expected);
   });
 });
