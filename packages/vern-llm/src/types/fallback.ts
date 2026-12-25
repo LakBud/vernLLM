@@ -159,6 +159,9 @@ export const defaultFallbackOn: (
   error: LLMError,
   context: Pick<FallbackOnContext, 'isLastTarget'>,
 ) => 'next' | 'stop' = (error) => {
+  // The provider itself could not match the schema, unlike an answer that turned out wrong.
+  if (error.code === 'schema_enforcement_failed') return 'next';
+
   if (error.type === 'parse' || error.type === 'validation' || error.type === 'aborted') {
     return 'stop';
   }

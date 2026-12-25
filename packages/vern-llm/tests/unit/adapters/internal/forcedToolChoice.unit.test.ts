@@ -37,7 +37,16 @@ describe('rejectsForcedToolChoice, built in rule', () => {
     ['claude-fable-5-1', true],
     ['claude-fable-5.2', true],
     ['claude-sonnet-5', false],
-    ['claude-sonnet-5-9', false],
+    ['claude-sonnet-5-4', false],
+    ['claude-sonnet-5-5', true],
+    ['claude-sonnet-5-6-20261221', true],
+    ['claude-sonnet-5-20260630', false],
+    ['claude-mythos-5', false],
+    ['claude-mythos-5-1', true],
+    ['claude-mythos-5-2', true],
+    ['claude-mythos-preview', false],
+    ['claude-haiku-5-5', false],
+    ['claude-constructor-5-5', false],
     ['claude-haiku-4-5-20251001', false],
     ['claude-sonnet-6', true],
     ['claude-haiku-6-0', true],
@@ -54,6 +63,7 @@ describe('rejectsForcedToolChoice, built in rule', () => {
     ['eu.anthropic.claude-opus-5-4-v1:0', false],
     ['arn:aws:bedrock:us-east-1:123:inference-profile/us.anthropic.claude-sonnet-6-v1:0', true],
     ['anthropic.claude-sonnet-5-v1:0', false],
+    ['us.anthropic.claude-sonnet-5-5-v1:0', true],
   ])('matches the Bedrock id %s -> %s', (model, expected) => {
     expect(rejectsForcedToolChoice(model)).toBe(expected);
   });

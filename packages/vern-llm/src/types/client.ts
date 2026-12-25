@@ -139,9 +139,16 @@ export interface LLMClient {
           /**
            * Why generation stopped, in OpenAI's terms. Reported as `CallMeta.finishReason`, and
            * `'length'` also turns output that fails to parse into the retryable
-           * `response_truncated`. Optional.
+           * `response_truncated`. `'schema_enforcement_failed'` fails the call with that code,
+           * whatever came back. Optional.
            */
           finish_reason?: string | null;
+          /**
+           * Set when structured output was cut off, which the content alone can't show. The call
+           * fails before anything is parsed: as a `parse` error with content, or as the retryable
+           * `response_truncated` with none.
+           */
+          incomplete?: boolean;
         }>;
         usage?: {
           prompt_tokens?: number;
