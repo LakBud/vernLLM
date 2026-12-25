@@ -281,17 +281,23 @@ const llm = new VernLLM({
   model: 'gpt-4o',
   rateLimit: {
     requestsPerMinute: 500,
-    aimd: { increaseBy: 10, decreaseFactor: 0.5, minCapacity: 50, maxCapacity: 1000 },
+    aimd: { increaseBy: 50, decreaseFactor: 0.5, minCapacity: 50, maxCapacity: 1000 },
   },
 });
 ```
 
-`increaseBy` is added to the ceiling on every clean release. `decreaseFactor` is multiplied in on
-a rate-limit signal, bounded to `[minCapacity, maxCapacity]`. Requires `requestsPerMinute`, and
-throws without it.
+`increaseBy` is how much the ceiling rises over one minute of calls at that ceiling: each clean
+release adds `increaseBy` divided by the ceiling, so the ceiling can be fractional.
+`decreaseFactor` is multiplied in on a rate-limit signal. The ceiling stays inside
+`[minCapacity, maxCapacity]`. Requires `requestsPerMinute`, and throws without it.
+
+Start `increaseBy` at about a tenth of the limit you expect from the provider. With
+`decreaseFactor: 0.5` and steady traffic, a halved ceiling is then back in about five minutes. A much
+smaller value recovers slowly, and one near the limit itself overshoots and draws many more 429s.
+Traffic below the ceiling raises it more slowly: at a tenth of the ceiling, a tenth as fast.
 
 `requestsPerMinute` is where the ceiling starts. A value above `maxCapacity` starts at
-`maxCapacity`. In the in memory limiter, a value below `minCapacity` starts at `minCapacity`.
+`maxCapacity`, and a value below `minCapacity` starts at `minCapacity`.
 
 **Reactive**, on a real 429, works for every adapter with no configuration beyond `aimd` itself:
 the ceiling shrinks by `decreaseFactor` before the retry/`Retry-After` handling above runs.
@@ -310,7 +316,7 @@ const llm = new VernLLM({
   rateLimit: {
     requestsPerMinute: 500,
     aimd: {
-      increaseBy: 10,
+      increaseBy: 50,
       decreaseFactor: 0.5,
       minCapacity: 50,
       maxCapacity: 1000,
@@ -336,7 +342,7 @@ real 429 regardless, since that only needs the response status, not header acces
 
 | AIMD option      | Default   | Notes                                                                                                               |
 | ---------------- | --------- | ------------------------------------------------------------------------------------------------------------------- |
-| `increaseBy`     | required  | Added to the ceiling on every clean release. A negative value is clamped to `0`.                                    |
+| `increaseBy`     | required  | Rise in the ceiling over a minute of calls at that ceiling. A negative value is clamped to `0`.                     |
 | `decreaseFactor` | required  | Multiplied against the ceiling on a rate-limit signal. Must be greater than `0` and at most `1`; clamped otherwise. |
 | `minCapacity`    | required  | Floor the ceiling never shrinks below. At least `1`, since every call takes one request.                            |
 | `maxCapacity`    | required  | Ceiling the bucket never grows above. At least `1` and not below `minCapacity`.                                     |

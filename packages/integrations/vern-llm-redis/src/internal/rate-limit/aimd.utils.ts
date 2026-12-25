@@ -4,7 +4,10 @@ import { LLMError } from 'vern-llm';
 export const AIMD_SHRINK_WINDOW_MS = 60_000;
 
 export interface AimdOptions {
-  /** Added to the ceiling on each successful release. */
+  /**
+   * How much the ceiling rises over one minute of calls at that ceiling, across every process. Each
+   * successful release adds `increaseBy` divided by the ceiling.
+   */
   increaseBy: number;
   /** Multiplies the ceiling on a rate limit signal, in (0, 1]. */
   decreaseFactor: number;

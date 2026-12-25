@@ -114,7 +114,7 @@ adapter using it is disposed.
 const limiter = redisRateLimit(client, {
   requestsPerMinute: 500,
   aimd: {
-    increaseBy: 10,
+    increaseBy: 50,
     decreaseFactor: 0.5,
     minCapacity: 50,
     maxCapacity: 500,
@@ -122,8 +122,9 @@ const limiter = redisRateLimit(client, {
 });
 ```
 
-`aimd` requires `requestsPerMinute` to be set, it's the ceiling AIMD adjusts. `increaseBy` is added
-on every recorded successful release; `decreaseFactor` (greater than 0, at most 1) is multiplied
+`aimd` requires `requestsPerMinute` to be set, it's the ceiling AIMD adjusts. `increaseBy` is how much
+the ceiling rises over one minute of calls at that ceiling, counted across every process: each
+recorded successful release adds `increaseBy` divided by the ceiling; `decreaseFactor` (greater than 0, at most 1) is multiplied
 against the ceiling on a rate-limit signal; `minCapacity`/`maxCapacity` bound how far it can shrink
 or grow. Set `proactiveFloor` to shrink ahead of a hard limit once a provider hint reports
 `remainingRequests` at or below that number.

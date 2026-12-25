@@ -32,35 +32,44 @@ describe('RateLimiter, AIMD', () => {
     return !settled;
   }
 
-  it('grows the requests bucket ceiling by increaseBy on every clean release, confirmed via a full-window refill', async () => {
+  /** The ceiling, read back as what a full minute of refill leaves available. */
+  async function ceilingAfterRefill(limiter: RateLimiter): Promise<number> {
+    await vi.advanceTimersByTimeAsync(60_000);
+    return limiter.getState().requestsRemaining as number;
+  }
+
+  it.each([
+    { start: 4, increaseBy: 2, expected: 4.5 },
+    { start: 2, increaseBy: 10, expected: 7 },
+    { start: 1, increaseBy: 500, expected: 501 },
+  ])(
+    'a success at a ceiling of $start adds increaseBy $increaseBy divided by the ceiling',
+    async ({ start, increaseBy, expected }) => {
+      vi.useFakeTimers();
+
+      const limiter = new RateLimiter({
+        requestsPerMinute: start,
+        aimd: { increaseBy, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 1000 },
+      });
+      (await limiter.acquire(0)).release(undefined, true);
+
+      expect(await ceilingAfterRefill(limiter)).toBe(expected);
+    },
+  );
+
+  it('a minute of calls at the ceiling raises it by about increaseBy in total', async () => {
     vi.useFakeTimers();
 
     const limiter = new RateLimiter({
-      requestsPerMinute: 2,
-      aimd: { increaseBy: 1, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 100 },
+      requestsPerMinute: 100,
+      aimd: { increaseBy: 10, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 1000 },
     });
 
-    // Drain the starting capacity of 2, then release both as confirmed
-    // successes, each release growing the ceiling by 1: 2 -> 3 -> 4.
-    const first = await limiter.acquire(0);
-    const second = await limiter.acquire(0);
-    first.release(undefined, true);
-    second.release(undefined, true);
+    for (let i = 0; i < 100; i++) (await limiter.acquire(0)).release(undefined, true);
+    const ceiling = await ceilingAfterRefill(limiter);
 
-    // Advance a full minute so the (now higher) ceiling is fully
-    // refilled, isolating "did the ceiling grow" from "has it refilled
-    // yet", which are two different questions.
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    const held = [];
-    for (let i = 0; i < 4; i++) {
-      held.push(await limiter.acquire(0));
-    }
-
-    const fifth = limiter.acquire(0);
-    expect(await isPending(fifth)).toBe(true);
-
-    for (const h of held) h.release();
+    expect(ceiling).toBeGreaterThan(109);
+    expect(ceiling).toBeLessThanOrEqual(110);
   });
 
   it('growth is capped at maxCapacity, never exceeding it', async () => {
