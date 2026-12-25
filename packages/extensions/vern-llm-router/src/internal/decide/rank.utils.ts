@@ -26,6 +26,11 @@ const QUALITY_FLOOR = 0.01;
 /** The most failures `effectiveCost` charges for, so one broken target is not infinitely dear. */
 const MAX_QUALITY_FAILURE = 0.9;
 const EPSILON = 1e-9;
+/**
+ * A price of 0 is ranked as the cheapest other price divided by this. `effectiveCost` charges at
+ * most 10 times for failures, so a free target that always fails ends dearer than a paid one.
+ */
+const FREE_DISCOUNT = 8;
 
 const positive = (value: number | undefined): value is number =>
   value !== undefined && Number.isFinite(value) && value > 0;
@@ -73,6 +78,20 @@ function metricScores(values: readonly (number | undefined)[]): number[] | undef
   return scores.map((score) => score ?? fill);
 }
 
+/** Signals with a price of 0 replaced, since a log ratio to 0 is infinite. */
+function priceFree(
+  names: readonly string[],
+  signalOf: (name: string) => Signals,
+): (name: string) => Signals {
+  const prices = names.map((name) => signalOf(name).costUsd).filter(positive);
+  // With nothing above 0 every free target gets the same price, whatever it is.
+  const free = prices.length > 0 ? Math.min(...prices) / FREE_DISCOUNT : 1;
+  return (name) => {
+    const signal = signalOf(name);
+    return signal.costUsd === 0 ? { ...signal, costUsd: free } : signal;
+  };
+}
+
 const finiteNumber = (value: number | undefined): value is number =>
   value !== undefined && Number.isFinite(value);
 
@@ -104,9 +123,10 @@ function scoreColumns(
     if (raw) return { columns: [{ weight: 1, scores: raw }], rawMode: true };
   }
 
+  const priced = priceFree(names, signalOf);
   const columns: Column[] = [];
   for (const [metric, weight] of strategy.weights) {
-    const scores = metricScores(names.map((name) => rawValue(metric, signalOf(name))));
+    const scores = metricScores(names.map((name) => rawValue(metric, priced(name))));
     if (scores) columns.push({ weight, scores });
   }
   return { columns, rawMode: false };

@@ -174,6 +174,13 @@ export function gather(input: GatherInput): Map<string, Signals> {
   const read = createRead(input.guard);
   const source = read('health', () => input.health?.());
   const circuits = source ? read('getCircuitStates', () => source.getCircuitStates()) : undefined;
+  // A per call `model` applies to the primary only, and `isolateByModel` keeps a circuit per model.
+  const primary = input.targets.find((target) => target.index === 0);
+  const isolated = circuits?.find((entry) => entry.index === 0)?.isolateByModel === true;
+  const ofModel =
+    primary && isolated
+      ? read('getCircuitStates', () => source?.getCircuitStates(primary.model))
+      : undefined;
   const env: Env = {
     input,
     read,
@@ -184,7 +191,8 @@ export function gather(input: GatherInput): Map<string, Signals> {
   const signals = new Map<string, Signals>();
   for (const target of input.targets) {
     const reading = input.state.read(target.name, input.now);
-    const circuit = circuits?.find((entry) => entry.index === target.index)?.state;
+    const states = target.index === 0 ? (ofModel ?? circuits) : circuits;
+    const circuit = states?.find((entry) => entry.index === target.index)?.state;
 
     const signal: TargetSignals = {
       ...(circuit ? { circuit } : {}),

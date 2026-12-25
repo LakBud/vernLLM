@@ -22,7 +22,10 @@ function holdBackFor(
   }
 }
 
-/** A provider 429 cools a target down; a breaker closing after being open starts warming. */
+/**
+ * A named custom event holds a target back; a breaker closing after being open starts warming.
+ * A provider 429 is read in `dispatch`, which sees the ones that no event reports.
+ */
 export function trackEvent(
   state: TargetState,
   event: VernLLMEvent,
@@ -31,10 +34,6 @@ export function trackEvent(
 ): void {
   if (event.kind === 'custom') {
     holdBackFor(state, event, now, holdBack);
-  } else if (event.kind === 'retry' && event.error.code === 'provider_rate_limited') {
-    state.rateLimited(event.provider, event.error.retryAfterMs, now);
-  } else if (event.kind === 'fallback' && event.error.code === 'provider_rate_limited') {
-    state.rateLimited(event.from, event.error.retryAfterMs, now);
   } else if (event.kind === 'circuit_state' && event.to === 'closed' && event.from !== 'closed') {
     state.recovered(event.provider, now);
   }

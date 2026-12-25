@@ -4,33 +4,17 @@ import { describe, expect, it } from 'vitest';
 import { TargetState } from '../../../src/internal/targetState.js';
 import { trackEvent } from '../../../src/internal/trackEvent.utils.js';
 
-const limited = (retryAfterMs?: number) =>
-  new LLMError('429', 'rate_limited', { code: 'provider_rate_limited', retryAfterMs });
-const other = () => new LLMError('500', 'api', { code: 'provider_server_error' as never });
+const limited = () => new LLMError('429', 'rate_limited', { code: 'provider_rate_limited' });
 
 describe('trackEvent', () => {
-  it('cools the provider down on a rate limited retry, for its Retry-After', () => {
+  it('leaves a provider 429 to dispatch, which sees every one once', () => {
     const state = new TargetState(1000);
-    trackEvent(state, { kind: 'retry', provider: 'a', error: limited(2_000) } as VernLLMEvent, 0);
-    expect(state.read('a', 1_999).cooling).toBe(true);
-    expect(state.read('a', 2_000).cooling).toBe(false);
-  });
-
-  it('cools down the target a rate limited fallback came from', () => {
-    const state = new TargetState(1000);
+    trackEvent(state, { kind: 'retry', provider: 'a', error: limited() } as VernLLMEvent, 0);
     trackEvent(
       state,
       { kind: 'fallback', from: 'a', to: 'b', error: limited() } as VernLLMEvent,
       0,
     );
-    expect(state.read('a', 0).cooling).toBe(true);
-    expect(state.read('b', 0).cooling).toBe(false);
-  });
-
-  it('ignores errors that are not rate limits', () => {
-    const state = new TargetState(1000);
-    trackEvent(state, { kind: 'retry', provider: 'a', error: other() } as VernLLMEvent, 0);
-    trackEvent(state, { kind: 'fallback', from: 'a', to: 'b', error: other() } as VernLLMEvent, 0);
     expect(state.size).toBe(0);
   });
 

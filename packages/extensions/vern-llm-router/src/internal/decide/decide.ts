@@ -3,6 +3,7 @@ import {
   type Decision,
   type ExcludedTarget,
   type ResolvedRoute,
+  type ResolvedStrategy,
   type TargetCapabilities,
 } from '../../types/index.js';
 import { demote } from './demote.utils.js';
@@ -78,6 +79,7 @@ export function decide(input: DecideInput): Decision {
     signals,
     over,
     health: route?.health ?? true,
+    unweighted: unweightedOf(strategy),
     rng,
   });
 
@@ -90,6 +92,13 @@ export function decide(input: DecideInput): Decision {
     ...(Object.keys(scores).length > 0 ? { scores } : {}),
     explored: order[0] !== undefined && explored.has(order[0]),
   };
+}
+
+/** Names a strategy gives a weight of 0. */
+function unweightedOf(strategy: ResolvedStrategy): ReadonlySet<string> {
+  const weights =
+    strategy.type === 'weighted' || strategy.type === 'least-busy' ? strategy.weights : undefined;
+  return new Set([...(weights ?? [])].filter(([, weight]) => weight === 0).map(([name]) => name));
 }
 
 /** The decision for a call whose caller chose the order by hand: left exactly as given. */
