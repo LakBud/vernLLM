@@ -706,6 +706,176 @@ describe('cachedCall storing an answer around a deleteCache', () => {
       vi.useRealTimers();
     }
   });
+
+  describe('when a delete finishes after it is no longer waited on', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    /** Stores 'first' past a delete that still runs, 10 seconds after the delete began. */
+    async function storedPastDelete(ttl = 60, extra: Partial<CacheAdapter> = {}) {
+      const store = slowDelete();
+      const { llm, create } = build({ ...store.cache, ...extra });
+      const call = () => llm.cachedCall({ ...params(), ttl });
+      void llm.deleteCache('k');
+      await vi.advanceTimersByTimeAsync(0);
+      await call();
+      await vi.advanceTimersByTimeAsync(10_000);
+      return { ...store, llm, create, call };
+    }
+
+    it('keeps the replacement, for no longer than its own ttl', async () => {
+      const { inner, deletes, create, call } = await storedPastDelete();
+      await expect(inner.get('k')).resolves.toMatchObject({ value: 'first' });
+
+      await deletes[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+
+      await expect(inner.get('k')).resolves.toMatchObject({ value: 'first' });
+      await expect(call()).resolves.toBe('first');
+      expect(create).toHaveBeenCalledTimes(1);
+
+      // Written 5 seconds in, so its minute is over 65 seconds in.
+      await vi.advanceTimersByTimeAsync(55_000);
+      await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+    });
+
+    it('serves the replacement once erased, before the delete has answered', async () => {
+      const { inner, create, call } = await storedPastDelete();
+      await inner.delete('k');
+
+      await expect(call()).resolves.toBe('first');
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
+    it('serves it to a read that saw it erased and returns once it is stored again', async () => {
+      let answerRead: (() => void) | undefined;
+      let slow = false;
+      const inner = new InMemoryCacheAdapter();
+      const { deletes, create, call } = await storedPastDelete(60, {
+        set: (key, value, ttl) => inner.set(key, value, ttl),
+        get: async (key) => {
+          if (!slow) return inner.get(key);
+          await new Promise<void>((resolve) => (answerRead = resolve));
+          return { hit: false, value: null };
+        },
+      });
+      slow = true;
+      const reading = call();
+      await vi.advanceTimersByTimeAsync(0);
+      await deletes[0]!();
+      await vi.advanceTimersByTimeAsync(6_000);
+      answerRead!();
+
+      await expect(reading).resolves.toBe('first');
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the replacement through two late deletes', async () => {
+      const { inner, cache, deletes } = slowDelete();
+      const { llm, create } = build(cache);
+      void llm.deleteCache('k');
+      void llm.deleteCache('k');
+      await vi.advanceTimersByTimeAsync(0);
+      await llm.cachedCall(params());
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      for (const finish of deletes) {
+        await finish();
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(inner.get('k')).resolves.toMatchObject({ value: 'first' });
+      }
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not bring the replacement back once the key is deleted again', async () => {
+      const { inner, deletes, llm, call } = await storedPastDelete();
+      const second = llm.deleteCache('k');
+      await vi.advanceTimersByTimeAsync(0);
+      await deletes[1]!();
+      await second;
+      await deletes[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+
+      await expect(inner.get('k')).resolves.toMatchObject({ hit: false });
+      await expect(call()).resolves.toBe('second');
+    });
+
+    it('does not serve the replacement to a read that the key was deleted during', async () => {
+      let answerRead: (() => void) | undefined;
+      let slow = false;
+      const { llm, call } = await storedPastDelete(60, {
+        get: async () => {
+          if (slow) await new Promise<void>((resolve) => (answerRead = resolve));
+          return { hit: false, value: null };
+        },
+      });
+      slow = true;
+      const reading = call();
+      await vi.advanceTimersByTimeAsync(0);
+      void llm.deleteCache('k');
+      answerRead!();
+
+      await expect(reading).resolves.toBe('second');
+    });
+
+    it('does not store a replacement that has expired again', async () => {
+      const { inner, deletes } = await storedPastDelete(2);
+      const set = vi.spyOn(inner, 'set');
+      await deletes[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(set).not.toHaveBeenCalled();
+    });
+
+    it('does not keep a replacement the cache failed to store', async () => {
+      const set = vi.fn(async () => Promise.reject(new Error('down')));
+      const { deletes, call } = await storedPastDelete(60, { set });
+      await deletes[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(set).toHaveBeenCalledTimes(1);
+      await expect(call()).resolves.toBe('second');
+    });
+
+    it('stores a write that was running once more, and never over a newer one', async () => {
+      const { inner, cache, writes } = manualStore();
+      const { deletes, cache: deleting } = slowDelete();
+      const { client } = createMockClient([textResponse('first'), textResponse('second')]);
+      const llm = new VernLLM({
+        client,
+        model: 'test',
+        cache: { ...cache, delete: deleting.delete! },
+        logger: 'silent',
+      });
+      void llm.deleteCache('k');
+      await vi.advanceTimersByTimeAsync(0);
+      await llm.cachedCall({ ...params(), ttl: 60 });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(writes.map((write) => write.value)).toEqual(['first']);
+
+      // Its 5 seconds of being served are over, so this runs the call and queues a newer answer.
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(llm.cachedCall(params())).resolves.toBe('second');
+      await deletes[0]!();
+      await writes[0]!.land();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes.map((write) => write.value)).toEqual(['first', 'second']);
+      await writes[1]!.land();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes).toHaveLength(2);
+      await expect(inner.get('k')).resolves.toMatchObject({ value: 'second' });
+    });
+
+    it('stores a write again that was still running when the delete finished', async () => {
+      const { cache, writes } = manualStore();
+      const { deletes } = await storedPastDelete(60, { set: cache.set });
+      // The write began 5 seconds in and is no longer waited on 10 seconds in, but still runs.
+      await deletes[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(writes.map((write) => write.value)).toEqual(['first', 'first']);
+    });
+  });
 });
 
 /** A store whose writes land only when told to, in whatever order the test picks. */
