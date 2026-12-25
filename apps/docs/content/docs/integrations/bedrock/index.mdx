@@ -100,7 +100,7 @@ can't be checked and gets no warning, even if it still retries.
 | ----------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `nativeStructuredOutputModels`      | none                                                     | Models that send `jsonSchema` as `outputConfig.textFormat`, see [Combining tools with jsonSchema](#combining-tools-with-jsonschema) |
 | `toolUseSupportedModels`            | none, no preflight                                       | Models known to support tool use, see [Preflighting tool-use support](#preflighting-tool-use-support)                               |
-| `forcedToolChoiceUnsupportedModels` | Fable 5.1+, Opus 5.5+, Claude 6+                         | Models that reject a forced `tool_choice`, see [below](#models-that-reject-a-forced-tool_choice)                                    |
+| `forcedToolChoiceUnsupportedModels` | Fable/Mythos 5.1+, Opus/Sonnet 5.5+, Claude 6+           | Models that reject a forced `tool_choice`, see [below](#models-that-reject-a-forced-tool_choice)                                    |
 | `adaptiveOnlyModels`                | Claude 4.7+, any family                                  | Adds models that only accept adaptive thinking, see [Reasoning](#reasoning)                                                         |
 | `temperatureUnsupportedModels`      | Claude 4.7+                                              | Models that reject `temperature`, which is then left out, see [Reasoning](#reasoning)                                               |
 | `reasoningEffortTokens`             | `minimal` 1024, `low` 4096, `medium` 16000, `high` 32000 | Token count each `reasoningEffort` tier maps onto                                                                                   |
@@ -288,8 +288,8 @@ Claude's reasoning on `thinking`, sent back as `reasoningContent`. See
 
 ## Models that reject a forced tool_choice
 
-Claude Fable 5.1 and later, Opus 5.5 and later, and every Claude major 6 and later reject a
-`tool_choice` that forces tool use. On those models `fromBedrock`:
+Claude Fable and Mythos 5.1 and later, Opus and Sonnet 5.5 and later, and every Claude major 6
+and later reject a `tool_choice` that forces tool use. On those models `fromBedrock`:
 
 | Request                                | Result                                                                                      |
 | -------------------------------------- | ------------------------------------------------------------------------------------------- |
@@ -368,6 +368,23 @@ needs `vern-llm` 3.1.0 or later. A guardrail that returns its canned message as 
 ordinary answer, and is returned as it is. So is a stop reason that arrives after text, on a stream
 or not, with `meta.current.finishReason` set to `guardrail`, `content_filter` or `refusal`. See
 [Error Handling](/docs/core/error-handling) and [Why the answer stopped](/docs/core/provider-fallback#why-the-answer-stopped).
+
+## Structured output that fails
+
+Without streaming, Amazon Bedrock answers HTTP 400 when Claude can't match the schema, which is
+not retried and does fall back. Anthropic says a Bedrock stream ends with an error instead, and may
+not give the reason. If Converse returns the `schema_enforcement_failed` stop reason, the call fails
+with [that code](/docs/core/error-handling#error-codes).
+
+With `jsonSchema`, two more stop reasons can fail the call:
+
+- `max_tokens`: a partial answer fails with the retryable `response_truncated`.
+- `model_context_window_exceeded`: a partial answer fails with a `parse` error that is not retried,
+  since the same request would fill the window again.
+
+A cut off answer where the forced tool never started is an empty response, which is retried and
+falls back. Where the schema is sent as a forced tool, a call without streaming treats JSON that
+happens to be complete as partial, since the response can't show that it is.
 
 ## Multimodal input
 

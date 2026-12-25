@@ -90,6 +90,9 @@ interface StreamState {
   refused: boolean;
   /** The stop event was seen, so the answer is complete. */
   finished: boolean;
+  finish: ReturnType<typeof bedrockFinishReason>;
+  /** The answer was cut off by the token limit or the context window. */
+  cutOff: boolean;
 }
 
 function* onBlockStart(state: StreamState, event: BlockStart): Generator<WireStreamChunk> {
@@ -188,6 +191,8 @@ export async function* toWireStreamChunks(
     sawJsonTool: false,
     refused: false,
     finished: false,
+    finish: undefined,
+    cutOff: false,
   };
 
   // Events are narrowed one member at a time. Anything else, such as the
@@ -209,8 +214,9 @@ export async function* toWireStreamChunks(
         yield { type: 'refusal' };
       }
 
-      const finish = bedrockFinishReason(stopReason);
-      if (finish) yield { type: 'finish', reason: finish };
+      state.finish = bedrockFinishReason(stopReason);
+      if (state.finish) yield { type: 'finish', reason: state.finish };
+      state.cutOff = state.finish === 'length' || stopReason === 'model_context_window_exceeded';
     } else if (event.metadata?.usage) yield usageChunk(event.metadata.usage);
   }
 
@@ -222,6 +228,10 @@ export async function* toWireStreamChunks(
     });
   }
 
-  // A refusal never calls the tool; core fails it as model_refused.
-  if (toolName && !state.sawJsonTool && !state.refused) throwMissingForcedJsonSchemaTool(toolName);
+  // Core fails a refusal, a schema failure or a cut off answer itself, so a missing tool is no news.
+  const explained = state.refused || state.finish === 'schema_enforcement_failed' || state.cutOff;
+
+  if (toolName && !state.sawJsonTool && !explained) {
+    throwMissingForcedJsonSchemaTool(toolName);
+  }
 }
