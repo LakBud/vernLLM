@@ -1,33 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { keywords, patterns, type Check, type GuardOptions } from '../../src/index.js';
+import { keywords, patterns, type Check } from '../../src/index.js';
 import { quoteEnd } from '../../src/internal/tokens/jsonEscapes.utils.js';
-import { createStreamClient, harness, textDeltas, tokenIn, type Responder } from '../helpers.js';
+import { harness, tokenIn, type Responder } from '../helpers.js';
+import { card, redact, stream } from '../reviewStream.js';
 
 const mail = 'jane@example.com';
-const kinds = patterns(['secrets', 'email', 'card', 'phone']);
-const redact: Check = { id: 'pii', detect: kinds, action: 'redact', on: 'output' };
 const block: Check = { ...redact, action: 'block' };
-const card = '4111 1111 1111 1111';
 const pad = 'pad '.repeat(100);
-
-async function stream(json: string, size = 9, checks = [redact], holdChars = 32) {
-  const sizes = Array<number>(Math.floor(json.length / size)).fill(size);
-  const { client } = createStreamClient(textDeltas(json, ...sizes));
-  const options: Pick<GuardOptions, 'checks' | 'stream'> = { checks, stream: { holdChars } };
-  const { llm } = harness(options, { client });
-  const result = (await llm.call({
-    userContent: 'q',
-    jsonMode: true,
-    stream: true,
-  })) as unknown as {
-    chunks: AsyncIterable<{ delta?: string }>;
-    finalResult: Promise<unknown>;
-  };
-  let text = '';
-  for await (const chunk of result.chunks) text += chunk.delta ?? '';
-  return { text, final: await result.finalResult };
-}
 
 describe('a streamed string that only looks like JSON', () => {
   it.each([
@@ -204,48 +184,6 @@ describe('a card number after any group of digits', () => {
       expect(found!.end).toBe(text.length);
     }
   });
-});
-
-describe('streamed JSON held in a string', () => {
-  const nested = (count: number) =>
-    JSON.stringify({
-      data: JSON.stringify({
-        items: Array.from({ length: count }, (_, at) => ({
-          note: `say "hi" to user${at}@corp.com or card ${card} "x"`,
-        })),
-      }),
-    });
-
-  it('is not blocked wherever the window is trimmed', async () => {
-    const json = nested(12);
-    for (let holdChars = 64; holdChars < 128; holdChars++) {
-      const { text, final } = await stream(json, 7, [redact], holdChars);
-      expect(JSON.parse(text)).toEqual(final);
-    }
-  });
-
-  it('is read while the text so far ends in half an escape', async () => {
-    const key = 'AKIAIOSFODNN7EXAMPLE';
-    for (let length = 80; length <= 140; length++) {
-      const inner = JSON.stringify({ a: `x\n${key} ${'y'.repeat(length)}`, next: 'z'.repeat(200) });
-      const json = JSON.stringify({ data: inner });
-      const { text } = await stream(json, 1, [redact], 128);
-      expect(text).not.toContain(key);
-    }
-  }, 30_000);
-});
-
-describe('a secret three strings deep', () => {
-  it('is read after the window has cut into the outer strings', async () => {
-    const key = 'AKIAIOSFODNN7EXAMPLE';
-    for (let length = 60; length <= 75; length++) {
-      const names = Object.fromEntries(Array.from({ length: 30 }, (_, at) => [`n${at}`, at]));
-      const deepest = JSON.stringify({ ...names, c: `${'y '.repeat(length)}\n${key}` });
-      const json = JSON.stringify({ a: JSON.stringify({ b: deepest }) });
-      const { text } = await stream(json, 1, [redact], 64);
-      expect(text).not.toContain(key);
-    }
-  }, 60_000);
 });
 
 describe('a huge string full of escapes', () => {

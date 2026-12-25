@@ -244,10 +244,14 @@ describe('a late outcome from before an outage', () => {
     it('both chains of a hedged call are ignored', async () => {
       vi.useFakeTimers();
       const slow = [held(), held()];
+      let hedges = 0;
+      // Only the first call hedges. A hedged recovery call would refuse its own second chain and
+      // cancel the trial before it was sent.
       const bothChains: VernLLMMiddleware = {
         name: 'both',
         reruns: true,
-        wrap: async (_request, next) => (await Promise.all([next(), next.again!()]))[0],
+        wrap: async (_request, next) =>
+          hedges++ ? next() : (await Promise.all([next(), next.again!()]))[0],
       };
       const { llm, call, create } = build([slow[0]!.step, slow[1]!.step, textResponse('ok')], {
         middleware: [bothChains],
@@ -259,6 +263,7 @@ describe('a late outcome from before an outage', () => {
       llm.openCircuit();
       vi.advanceTimersByTime(1000);
       await call();
+      expect(llm.getCircuitState()).toBe('closed');
       slow[0]!.fail();
       slow[1]!.fail();
       await hedged;
@@ -409,6 +414,51 @@ describe('a user callback that fails mid transition', () => {
     ).toHaveLength(1);
   });
 
+  it('never logs the body of an object thrown by cooldownBackoff', () => {
+    const logger = silentLogger();
+    const breaker = new CircuitBreaker({
+      threshold: 1,
+      cooldownBackoff: () => {
+        throw { error: { apiKey: 'sk-secret' } };
+      },
+    });
+    breaker.setLogger(logger);
+
+    breaker.recordFailure();
+
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logger.error.mock.calls)).not.toContain('sk-secret');
+  });
+
+  it.each([
+    ['succeeds, so old failures are dropped', 1, 'closed'],
+    ['fails too, so old failures remain', 2, 'open'],
+  ])('retries a failed tripping.reset once: the retry %s', (_name, throws, expected) => {
+    let failures = 0;
+    let remainingThrows = throws;
+    const reset = vi.fn(() => {
+      if (remainingThrows-- > 0) throw new Error('store down');
+      failures = 0;
+    });
+    const tripping: TrippingPolicy = {
+      onSuccess() {},
+      onFailure: () => ++failures >= 2,
+      reset,
+    };
+    const breaker = new CircuitBreaker({ tripping });
+    breaker.setLogger(silentLogger());
+
+    breaker.recordFailure();
+    breaker.recordFailure();
+    breaker.close();
+    breaker.recordFailure();
+
+    expect(breaker.getState()).toBe(expected);
+    breaker.recordSuccess();
+    breaker.recordFailure();
+    expect(reset).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     [
       'throws',
@@ -521,6 +571,17 @@ describe('invalid breaker options', () => {
     ['multiplier', { cooldownBackoff: {} }, 'multiplier (undefined)'],
     ['maxMs', { cooldownBackoff: { multiplier: 2, maxMs: -1 } }, 'maxMs (-1)'],
     ['maxMs', { cooldownBackoff: { multiplier: 2, maxMs: null } }, 'maxMs (null)'],
+    ...[
+      ['threshold', { threshold: Object.create(null) }],
+      ['cooldownMs', { cooldownMs: Object.create(null) }],
+      ['tripping.threshold', { tripping: { kind: 'consecutive', threshold: Object.create(null) } }],
+      ['cooldownBackoff.multiplier', { cooldownBackoff: { multiplier: Object.create(null) } }],
+      ['cooldownBackoff.maxMs', { cooldownBackoff: { multiplier: 2, maxMs: Object.create(null) } }],
+    ].map(([name, options]): [string, unknown, string] => [
+      name as string,
+      options,
+      `${name} (unprintable value)`,
+    ]),
   ])('rejects a bad %s', (_name, options, shown) => {
     expect(() => build(options)).toThrow(
       expect.objectContaining({

@@ -57,12 +57,11 @@ export async function reliableCall(
     throw error;
   }
 
+  let answer;
   try {
-    const answer = await callYourProvider(request);
+    answer = await callYourProvider(request);
     breaker.recordSuccess(model, context);
     slot.release(answer.totalTokens, true);
-    await cache.set(prompt, answer.text, 300);
-    return answer.text;
   } catch (error) {
     // An abort says nothing about the provider, so it gives the trial slot back instead.
     if (error instanceof Error && error.name === 'AbortError') {
@@ -73,6 +72,10 @@ export async function reliableCall(
     slot.release(undefined, false);
     throw error;
   }
+
+  // Outside the try, so a cache error is never recorded as a provider failure.
+  await cache.set(prompt, answer.text, 300);
+  return answer.text;
 }
 ```
 

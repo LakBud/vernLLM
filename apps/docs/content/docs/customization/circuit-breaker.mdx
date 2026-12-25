@@ -411,6 +411,9 @@ or any other result, a promise included, is logged once and that open uses `cool
 `reopenCount` counts a trial that failed back to open, not the first open from a closed circuit,
 and resets to 0 on recovery, the same moments `TrippingPolicy.reset()` fires.
 
+If `reset()` throws, the circuit still closes and the error is logged. The reset is retried once,
+before the next outcome is recorded. If that also throws, the policy keeps its old failures.
+
 <Callout type="warn">
   The `{ multiplier, maxMs }` shorthand applies full jitter to the growth above `cooldownMs`, so
   several client instances don't reopen in lockstep but none waits less than `cooldownMs`. A custom `CooldownBackoff` function is never jittered automatically, apply your own if

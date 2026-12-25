@@ -1,4 +1,3 @@
-import { describeError } from './internal/execution/utils/errors.utils.js';
 import { RollingRatio } from './internal/rollingRatio.js';
 import {
   assertValidBreakerOptions,
@@ -16,7 +15,12 @@ import {
   UNLABELED_MODEL,
   type CircuitBucket,
 } from './internal/utils/circuit-breaker/circuitBucket.utils.js';
-import { callHookSafely, createSafeLogger, logHookError } from './internal/utils/logger.utils.js';
+import {
+  callHookSafely,
+  createSafeLogger,
+  logError,
+  logHookError,
+} from './internal/utils/logger.utils.js';
 import { validateMinCalls, validateRatio } from './internal/utils/validate.utils.js';
 import { ConsoleLogger, type Logger } from './logger.js';
 import { LLMError, type LLMErrorCode } from './types/errors.js';
@@ -277,6 +281,8 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
    * outcomes all count.
    */
   private readonly lastOpened = new Map<string, number>();
+  /** Keys whose `tripping.reset` threw, so may still hold failures from before the close. */
+  private readonly unresetKeys = new Set<string>();
   private logger: Logger = createSafeLogger(new ConsoleLogger(false));
   private warnedAboutBackoff = false;
 
@@ -379,7 +385,9 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     if (bucket.state === 'open') return;
 
     resetBucket(bucket);
-    this.callTripping('onSuccess', () => this.tripping.onSuccess(this.trippingKeyFor(model)));
+    const key = this.trippingKeyFor(model);
+    this.retryFailedReset(key);
+    this.callTripping('onSuccess', () => this.tripping.onSuccess(key));
     this.transition(bucket, 'closed', model, context);
 
     // Drop only the idle bucket. The tripping state stays, since a rolling
@@ -414,9 +422,9 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     bucket.consecutiveFailures += 1;
     attributeFailure(bucket, code);
 
-    const trips = this.callTripping('onFailure', () =>
-      this.tripping.onFailure(this.trippingKeyFor(model)),
-    );
+    const key = this.trippingKeyFor(model);
+    this.retryFailedReset(key);
+    const trips = this.callTripping('onFailure', () => this.tripping.onFailure(key));
     if (trips) {
       this.openBucket(bucket, model, context);
     }
@@ -503,7 +511,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     try {
       computed = this.cooldownBackoff(bucket.reopenCount, this.cooldownMs);
     } catch (error) {
-      this.reportBadBackoff(`threw: ${describeError(error)}`);
+      this.reportBadBackoff('threw', error);
       return this.cooldownMs;
     }
 
@@ -517,12 +525,14 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     return this.cooldownMs;
   }
 
-  private reportBadBackoff(problem: string): void {
+  private reportBadBackoff(problem: string, error?: unknown): void {
     if (this.warnedAboutBackoff) return;
     this.warnedAboutBackoff = true;
-    this.logger.error(
-      `[VernLLM] circuitBreaker.cooldownBackoff ${problem}. Using cooldownMs (${this.cooldownMs}) instead.`,
-    );
+    const message = `[VernLLM] circuitBreaker.cooldownBackoff ${problem}. Using cooldownMs (${this.cooldownMs}) instead.`;
+
+    // Logged like any other hook error, so a thrown object's body is never serialized.
+    if (error === undefined) this.logger.error(message);
+    else logError(this.logger, message, error);
   }
 
   private rememberOpen(model: string | undefined): void {
@@ -547,7 +557,25 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   }
 
   private resetTripping(model: string | undefined): void {
-    this.callTripping('reset', () => this.tripping.reset(this.trippingKeyFor(model)));
+    const key = this.trippingKeyFor(model);
+    if (this.tryReset(key)) this.unresetKeys.delete(key);
+    else this.unresetKeys.add(key);
+  }
+
+  /**
+   * Retries a failed reset once, before the first outcome after the close, so it can't erase
+   * failures recorded since.
+   */
+  private retryFailedReset(key: string): void {
+    if (this.unresetKeys.delete(key)) this.tryReset(key);
+  }
+
+  private tryReset(key: string): boolean {
+    const done = this.callTripping('reset', () => {
+      this.tripping.reset(key);
+      return true;
+    });
+    return done === true;
   }
 
   private markAdmitted(context: CircuitBreakerCallContext | undefined): void {

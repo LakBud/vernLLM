@@ -8,13 +8,22 @@ export function toNumber(value: unknown): number {
   return typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
 }
 
+/** `value` as shown in an error message. Some values, such as `Object.create(null)`, can't convert. */
+function describeValue(value: unknown): string {
+  if (typeof value === 'string') return `'${value}'`;
+  try {
+    return String(value);
+  } catch {
+    return 'unprintable value';
+  }
+}
+
 /** Throws unless `value` is a number, or numeric string, of 0 or more. `Infinity` is allowed. */
 function assertNonNegativeNumber(name: string, value: unknown): void {
   if (toNumber(value) >= 0) return;
 
-  const shown = typeof value === 'string' ? `'${value}'` : String(value);
   throw new LLMError(
-    `circuitBreaker ${name} (${shown}) must be a number of 0 or more.`,
+    `circuitBreaker ${name} (${describeValue(value)}) must be a number of 0 or more.`,
     'invalid_params',
   );
 }

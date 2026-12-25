@@ -16,6 +16,8 @@ import { eventProbe, heldClient, lastUserText, settle, targetChain, waitFor } fr
 
 const call = { userContent: 'hi', jsonMode: false as const };
 
+const minMs = 250;
+
 function setup() {
   const primary = heldClient('primary');
   const chain = targetChain({ primary: primary.client });
@@ -29,7 +31,8 @@ function setup() {
   });
   const hedge = hedgeMiddleware({
     stats: logger.stats,
-    delay: { quantile: 0.95, minMs: 25 },
+    // Far above how long `answeredAfter` takes on a busy machine, so only a silent target is hedged.
+    delay: { quantile: 0.95, minMs },
     budget: { ratio: 1, burst: 1 },
     statsTtlMs: 0,
     logger: 'silent',
@@ -82,7 +85,7 @@ describe('with the logger', () => {
     expect(records()[1]).toMatchObject({ fields: { hedge: 'not_needed' } });
     expect(
       (records()[1] as { fields: Record<string, number> }).fields.hedge_delay_ms,
-    ).toBeGreaterThanOrEqual(25);
+    ).toBeGreaterThanOrEqual(minMs);
   });
 
   it('records a hedged call once, from the chain that answered', async () => {

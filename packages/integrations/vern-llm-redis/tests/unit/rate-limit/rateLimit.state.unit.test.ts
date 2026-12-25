@@ -141,13 +141,16 @@ describe('redisRateLimit getState (synchronous)', () => {
 
   const oneSlot = { fairQueue: false, maxConcurrent: 2, logger: 'silent' as const };
 
-  it('a readState reply older than a release does not put the call back in flight', async () => {
+  it.each([
+    ['after it', 10],
+    ['in the same microsecond', 5],
+  ])('a release Redis runs %s survives an older readState reply', async (_, releasedAt) => {
     const redis = fakeRedisClient();
     redis.eval.mockResolvedValueOnce(take(1, 2));
     const limiter = redisRateLimit(redis, oneSlot);
     const held = await limiter.acquire(1);
     const read = later();
-    redis.eval.mockReturnValueOnce(read.reply).mockResolvedValue(10);
+    redis.eval.mockReturnValueOnce(read.reply).mockResolvedValue(releasedAt);
 
     const reading = limiter.readState();
     held.release();

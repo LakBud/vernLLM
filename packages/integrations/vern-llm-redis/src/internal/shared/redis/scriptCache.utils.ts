@@ -18,20 +18,6 @@ export function withScriptCache(redis: RedisClient): RedisClient {
   /** SHA1 per script Redis has run, still hashing for the first call after it ran. */
   const loaded = new Map<string, Promise<string>>();
 
-  async function evalAndMark(
-    script: string,
-    numKeys: number,
-    args: (string | number)[],
-  ): Promise<unknown> {
-    // Hashed alongside the EVAL, but the reply never waits on the digest: replies must reach
-    // callers in the order Redis ran them, or a cold script's records land behind later reads.
-    const hashing = sha1(script);
-    hashing.catch(() => {});
-    const result = await redis.eval(script, numKeys, ...args);
-    loaded.set(script, hashing);
-    return result;
-  }
-
   // Looked up per call, so a later wrapper or spy sees every call.
   return {
     get: (key) => redis.get(key),
@@ -40,18 +26,27 @@ export function withScriptCache(redis: RedisClient): RedisClient {
     scan: redis.scan && ((...args) => redis.scan!(...args)),
     evalsha: (sha, numKeys, ...args) => redis.evalsha!(sha, numKeys, ...args),
 
+    // One function for both ways of sending, so every reply reaches its caller after the same number
+    // of promise steps: replies must arrive in the order Redis ran them.
     async eval(script, numKeys, ...args) {
-      const hashing = loaded.get(script);
-      if (hashing === undefined) return evalAndMark(script, numKeys, args);
-      const sha = await hashing;
+      const known = loaded.get(script);
+      if (known !== undefined) {
+        const sha = await known;
 
-      try {
-        return await redis.evalsha!(sha, numKeys, ...args);
-      } catch (error) {
-        // Only a cache miss is worth resending the source for.
-        if (!isNoScript(error)) throw error;
-        return evalAndMark(script, numKeys, args);
+        try {
+          return await redis.evalsha!(sha, numKeys, ...args);
+        } catch (error) {
+          // Only a cache miss is worth resending the source for.
+          if (!isNoScript(error)) throw error;
+        }
       }
+
+      // Hashed alongside the EVAL, so the reply never waits on the digest.
+      const hashing = sha1(script);
+      hashing.catch(() => {});
+      const result = await redis.eval(script, numKeys, ...args);
+      loaded.set(script, hashing);
+      return result;
     },
   };
 }
