@@ -7,6 +7,15 @@ icon: TriangleAlert
 This page tracks breaking changes in `vern-llm-redis`. For `vern-llm` itself, see
 [Migration Notes](/docs/migration-notes).
 
+## 0.4.2: AIMD bounds win over the stored ceiling
+
+With `aimd`, `redisRateLimit` now holds the ceiling inside `minCapacity` and `maxCapacity`, whatever
+is stored in Redis. Lowering `maxCapacity` takes effect at once, and no key needs deleting.
+
+A `requestsPerMinute` below `minCapacity` now starts at `minCapacity`. Lower `minCapacity` if
+`requestsPerMinute` is the most you want to send. During a rolling deploy, processes still on an
+older version keep using the stored ceiling as it is.
+
 ## 0.4.0: `keyPrefix` is validated
 
 `redisCircuitBreaker`, `redisRateLimit` and `redisCache` throw `LLMError('invalid_params')` at

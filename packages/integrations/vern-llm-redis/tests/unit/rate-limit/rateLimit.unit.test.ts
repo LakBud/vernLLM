@@ -307,10 +307,10 @@ describe('redisRateLimit', () => {
       '{vernllm:rl:rpm}:aimd',
       'grow',
       1,
-      1,
-      20,
       10,
       60_000,
+      1,
+      20,
     );
   });
 
@@ -348,10 +348,10 @@ describe('redisRateLimit', () => {
       '{vernllm:rl:rpm}:aimd',
       'shrink',
       0.5,
-      1,
-      20,
       10,
       60_000,
+      1,
+      20,
     );
   });
 
@@ -387,10 +387,10 @@ describe('redisRateLimit', () => {
       '{vernllm:rl:rpm}:aimd',
       'shrink',
       0.5,
-      1,
-      20,
       10,
       60_000,
+      1,
+      20,
     );
   });
 
@@ -896,7 +896,8 @@ describe('redisRateLimit rollbacks while Redis is down', () => {
     redis.eval.mockResolvedValue(1);
     await vi.advanceTimersByTimeAsync(1000);
 
-    const undone = redis.eval.mock.calls.map((call) => call[4]);
+    // Each rollback is followed by a read of its bucket.
+    const undone = redis.eval.mock.calls.filter((call) => call[3] !== 'permin').map((c) => c[4]);
     expect(new Set(undone).size).toBe(2);
     expect(vi.getTimerCount()).toBe(0);
   });

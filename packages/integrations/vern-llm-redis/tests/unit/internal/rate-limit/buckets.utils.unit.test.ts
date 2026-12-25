@@ -126,7 +126,7 @@ describe('the AIMD ceiling key', () => {
       keyPrefix: 'p',
       requestsPerMinute: 10,
       tokensPerMinute: 100,
-      aimd: { maxCapacity: 50 },
+      aimd: { minCapacity: 1, maxCapacity: 50 },
     });
 
     expect(plain.buckets.every((b) => b.capKey === undefined)).toBe(true);
@@ -134,14 +134,30 @@ describe('the AIMD ceiling key', () => {
     expect(withAimd.buckets.find((b) => b.reason === 'tpm')?.capKey).toBeUndefined();
   });
 
+  it('starts no lower than minCapacity, and carries both bounds', () => {
+    const { rpmBucket } = buildBuckets({
+      keyPrefix: 'p',
+      requestsPerMinute: 5,
+      aimd: { minCapacity: 20, maxCapacity: 50 },
+    });
+
+    expect(rpmBucket).toMatchObject({ initialCapacity: 20, bounds: [20, 50] });
+  });
+
   it('clamps the starting ceiling to maxCapacity', () => {
     expect(
-      buildBuckets({ keyPrefix: 'p', requestsPerMinute: 80, aimd: { maxCapacity: 50 } }).rpmBucket
-        ?.initialCapacity,
+      buildBuckets({
+        keyPrefix: 'p',
+        requestsPerMinute: 80,
+        aimd: { minCapacity: 1, maxCapacity: 50 },
+      }).rpmBucket?.initialCapacity,
     ).toBe(50);
     expect(
-      buildBuckets({ keyPrefix: 'p', requestsPerMinute: 30, aimd: { maxCapacity: 50 } }).rpmBucket
-        ?.initialCapacity,
+      buildBuckets({
+        keyPrefix: 'p',
+        requestsPerMinute: 30,
+        aimd: { minCapacity: 1, maxCapacity: 50 },
+      }).rpmBucket?.initialCapacity,
     ).toBe(30);
   });
 
@@ -150,7 +166,7 @@ describe('the AIMD ceiling key', () => {
       keyPrefix: 'p',
       maxConcurrent: 1,
       requestsPerMinute: 10,
-      aimd: { maxCapacity: 50 },
+      aimd: { minCapacity: 1, maxCapacity: 50 },
     });
 
     expect(buckets.map(keysFor)).toEqual([['p:concurrency'], ['p:rpm', '{p:rpm}:aimd']]);

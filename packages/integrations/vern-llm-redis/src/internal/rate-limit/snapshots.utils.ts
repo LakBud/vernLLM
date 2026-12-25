@@ -15,7 +15,11 @@ export function setStateField(
 
 /** What this process last saw of each bucket, for the synchronous `getState`. */
 export interface Snapshots {
-  observe(bucket: Bucket, avail: number, cap: number): void;
+  /**
+   * Call as a command reading `bucket` is sent, and pass its reply to the result. A reply older
+   * than one already applied is dropped, and local changes made since it was sent are kept.
+   */
+  sending(bucket: Bucket): (avail: number, cap: number) => void;
   /** Applies this process's own change before the next take. */
   adjust(bucket: Bucket, delta: number): void;
   /** Every bucket, per minute ones refilled forward to now. */
@@ -24,20 +28,32 @@ export interface Snapshots {
 
 export function createSnapshots(buckets: Bucket[]): Snapshots {
   // Seeded full, for a process that has made no call yet.
-  const snapshots = new Map<string, { avail: number; cap: number; at: number }>(
-    buckets.map((bucket) => [
-      bucket.key,
-      { avail: bucket.initialCapacity, cap: bucket.initialCapacity, at: performance.now() },
+  const snapshots = new Map(
+    buckets.map(({ key, initialCapacity: cap }) => [
+      key,
+      { avail: cap, cap, at: performance.now(), seq: 0, adjusted: 0 },
     ]),
   );
+  let sent = 0;
 
   return {
-    observe(bucket, avail, cap) {
-      snapshots.set(bucket.key, { avail, cap, at: performance.now() });
+    sending(bucket) {
+      const snap = snapshots.get(bucket.key)!;
+      const seq = ++sent;
+      const { adjusted } = snap;
+
+      return (avail, cap) => {
+        if (seq < snap.seq) return;
+        snap.seq = seq;
+        snap.avail = Math.min(cap, avail + snap.adjusted - adjusted);
+        snap.cap = cap;
+        snap.at = performance.now();
+      };
     },
 
     adjust(bucket, delta) {
       const snap = snapshots.get(bucket.key)!;
+      snap.adjusted += delta;
       snap.avail = Math.min(snap.cap, snap.avail + delta);
     },
 

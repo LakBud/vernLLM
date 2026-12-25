@@ -26,7 +26,7 @@ const limiter = redisRateLimit(client, {
 
 | Option               | Default                 | Notes                                                                                                                                                    |
 | -------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `requestsPerMinute`  | unlimited               | `0` or at least 1. Also the AIMD ceiling's starting value when `aimd` is set, capped at `aimd.maxCapacity`.                                              |
+| `requestsPerMinute`  | unlimited               | `0` or at least 1. Also the AIMD ceiling's start when `aimd` is set, kept within its two capacities.                                                     |
 | `tokensPerMinute`    | unlimited               | `0` or at least 1. Checked against a pre-flight estimate from `estimateTokens`.                                                                          |
 | `maxConcurrent`      | unlimited               | A whole number. Max requests in flight at once, shared across every process using this key.                                                              |
 | `maxQueueMs`         | `30000`                 | Max time a call may wait for capacity before throwing. `0` waits indefinitely, at most `2147483647`.                                                     |
@@ -54,6 +54,11 @@ combination of them, a call waits on whichever bucket it hits first.
   only clears via an external release though, so without `subscriber` it falls back to polling every
   `pollIntervalMs`; with one, it wakes within a few ms of the release that freed a slot.
 </Callout>
+
+A call reports a wait, and `vern-llm` emits `rate_limited`, only when a limit had no room or it had
+to queue behind others. Time spent on Redis round trips alone is not a wait. A call that only queued
+does not know which limit held the line, so it names the first one configured, in the order
+`concurrency`, `rpm`, `tpm`.
 
 <Callout type="warn">
   As with the circuit breaker, `subscriber` must be a separate connection from `client`, wrapped
@@ -90,8 +95,13 @@ call joins it only when `maxQueueSize` is set, just to be counted.
 
 `getState()` is synchronous, as the adapter contract requires, so it cannot ask Redis. It reports
 what this process last saw, refilled forward by the time since, and it applies this process's own
-releases and refunds immediately. Other processes' activity is invisible to it, and before this
-process has made a call it reports every bucket as untouched. Use `await limiter.readState()`, or `await llm.readRateLimitState()` from `VernLLM`, for a
+releases, refunds and rollbacks immediately. Other processes' activity shows only as of the last
+reply from Redis, so a slot another process let lapse stays counted until then. Before this process
+has made a call it reports every bucket as untouched.
+
+When a take never got a reply, the bucket is read once after it is handed back, since this process
+can't work out what was granted. `getState()` is a best effort view: if that read fails, or a release
+or refund never reaches Redis, it can differ from `readState()` until the next reply. Use `await limiter.readState()`, or `await llm.readRateLimitState()` from `VernLLM`, for a
 live read across every process, which also refreshes what `getState()` reports.
 
 `limiter.dispose()` stops the lease renewals and detaches from the subscriber, call it before closing
@@ -120,10 +130,14 @@ or grow. Set `proactiveFloor` to shrink ahead of a hard limit once a provider hi
 
 The ceiling lives in its own Redis key, `{keyPrefix:rpm}:aimd`, so a shrink or growth triggered by one
 process is respected by every other process on their next take. That key never expires, so an idle
-limiter keeps what it learned. It starts at `requestsPerMinute`, or `maxCapacity` if that is lower,
-and shares the bucket's cluster hash slot. Like core, the ceiling shrinks at most once a minute, and
+limiter keeps what it learned. It starts at `requestsPerMinute`, moved inside
+`[minCapacity, maxCapacity]`, and shares the bucket's cluster hash slot. Like core, the ceiling shrinks at most once a minute, and
 that minute is kept in Redis, so a burst of 429s across every process shrinks it once. See [Rate Limiting → AIMD](/docs/core/rate-limiting#aimd) for how the increase or decrease
 curve itself works, that math is identical to the in-process limiter.
+
+Each process holds the stored ceiling inside its own `minCapacity` and `maxCapacity`, so a changed
+bound takes effect without deleting the key. While a deploy runs old and new bounds side by side,
+each process follows its own.
 
 ## Errors
 

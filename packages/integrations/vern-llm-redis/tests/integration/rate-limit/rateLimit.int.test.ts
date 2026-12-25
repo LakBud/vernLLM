@@ -84,6 +84,61 @@ describe.concurrent('redisRateLimit, real Redis, single process', () => {
     expect(second.reason).toBe('concurrency');
   });
 
+  it('reports no wait for calls that found room, however long Redis took', async ({
+    makeLimiter,
+  }) => {
+    const limiter = makeLimiter({ maxConcurrent: 100, keyPrefix: uniquePrefix('rl') });
+    const waits = new Set<unknown>();
+
+    for (let i = 0; i < 50; i++) {
+      const { waitedMs, reason, release } = await limiter.acquire(1);
+      waits.add(waitedMs).add(reason);
+      release();
+    }
+
+    expect([...waits]).toEqual([0, undefined]);
+  });
+
+  it('a call that only queued behind others reports its wait and a configured limit', async ({
+    redis,
+    makeLimiter,
+  }) => {
+    const keyPrefix = uniquePrefix('rl');
+    const limiter = makeLimiter({ tokensPerMinute: 1000, pollIntervalMs: 20, keyPrefix });
+    await limiter.acquire(1000); // drains the bucket
+    const queued = (count: number) =>
+      waitForRedisValue(
+        () => redis.hlen(`${keyPrefix}:queue`),
+        (length) => length >= count,
+      );
+    const controller = new AbortController();
+    const head = limiter.acquire(1000, controller.signal).catch(() => {});
+    await queued(2);
+    const second = limiter.acquire(0); // needs no tokens, so only the line holds it
+    await queued(3);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    controller.abort();
+    await head;
+
+    const behind = await second;
+    expect(behind.reason).toBe('tpm');
+    expect(behind.waitedMs).toBeGreaterThanOrEqual(40);
+  });
+
+  it('a rolled back call is not reported in flight', async ({ makeLimiter }) => {
+    const limiter = makeLimiter({
+      maxConcurrent: 5,
+      requestsPerMinute: 1,
+      maxQueueMs: 100,
+      keyPrefix: uniquePrefix('rl'),
+    });
+    (await limiter.acquire(1)).release();
+
+    await expect(limiter.acquire(1)).rejects.toMatchObject({ code: 'rate_limit_queue_timeout' });
+
+    expect(limiter.getState?.().concurrentInFlight).toBe(0);
+  });
+
   it('tokens/min blocks a call whose estimate exceeds remaining budget, then admits it once it refills', async ({
     makeLimiter,
   }) => {
@@ -262,6 +317,55 @@ describe.concurrent('redisRateLimit, real Redis, AIMD shared across two processe
     expect((await limiter.readState()).requestsRemaining).toBe(5);
     expect(await redis.pttl(`{${keyPrefix}:rpm}:aimd`)).toBe(-1);
   });
+
+  const bounded = (minCapacity: number, maxCapacity: number) => ({
+    increaseBy: 10,
+    decreaseFactor: 0.5,
+    minCapacity,
+    maxCapacity,
+  });
+
+  it('a lowered maxCapacity binds every read, take, grow and shrink, beside an older config', async ({
+    redis,
+    makeLimiter,
+  }) => {
+    const keyPrefix = uniquePrefix('rl');
+    const capKey = `{${keyPrefix}:rpm}:aimd`;
+    const old = makeLimiter({ requestsPerMinute: 1000, aimd: bounded(10, 1000), keyPrefix });
+    const lowered = makeLimiter({ requestsPerMinute: 20, aimd: bounded(10, 20), keyPrefix });
+    const storedCap = async () => Number(await redis.hget(capKey, 'cap'));
+
+    (await old.acquire(0)).release(undefined, true);
+    await waitUntil(async () => (await storedCap()) === 1000);
+
+    expect((await lowered.readState()).requestsRemaining).toBe(20);
+    const taken = await lowered.acquire(0);
+    expect(lowered.getState?.().requestsRemaining).toBeLessThan(20);
+
+    taken.release(undefined, true);
+    await waitUntil(async () => (await storedCap()) === 20);
+    await redis.hset(capKey, 'cap', 1000); // the older process grows it again
+    lowered.signalRateLimit();
+    await waitUntil(async () => (await storedCap()) === 10);
+  });
+
+  it.for([
+    ['a start', undefined],
+    ['a stored ceiling', 5],
+  ] as const)(
+    '%s below minCapacity is raised to it, so a rate limit signal never raises the ceiling',
+    async ([, stored], { redis, makeLimiter }) => {
+      const keyPrefix = uniquePrefix('rl');
+      const capKey = `{${keyPrefix}:rpm}:aimd`;
+      if (stored) await redis.hset(capKey, 'cap', stored);
+      const limiter = makeLimiter({ requestsPerMinute: 5, aimd: bounded(20, 100), keyPrefix });
+
+      expect(limiter.getState?.().requestsRemaining).toBe(20);
+      expect((await limiter.readState()).requestsRemaining).toBe(20);
+      limiter.signalRateLimit();
+      await waitUntil(async () => Number(await redis.hget(capKey, 'cap')) === 20);
+    },
+  );
 
   it('starts the AIMD ceiling no higher than maxCapacity', async ({ makeLimiter }) => {
     const limiter = makeLimiter({

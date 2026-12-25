@@ -91,6 +91,8 @@ export function createAcquirer(
     const call = {
       lastReason: undefined as Bucket['reason'] | undefined,
       inLine: false,
+      /** When a bucket, or the line, first had no room. Redis round trips are not a wait. */
+      blockedAt: undefined as number | undefined,
     };
 
     // No Redis reply is waited for past the caller's signal, or long past `maxQueueMs`.
@@ -141,6 +143,7 @@ export function createAcquirer(
             const { isHead } = await queueOp('check');
 
             if (!isHead) {
+              call.blockedAt ??= Date.now();
               const wait = Math.min(pollIntervalMs, maxSleepMs);
               if (deps.hasSubscriber) {
                 await waitForWakeOrPoll(deps.waiterRegistry, queueKey, wait, giveUp.signal);
@@ -166,14 +169,17 @@ export function createAcquirer(
           const concurrency = buckets.find((b) => b.reason === 'concurrency');
           const stopHeartbeat = concurrency ? deps.startHeartbeat(concurrency, leaseId) : undefined;
 
+          const { blockedAt, lastReason } = call;
           return {
             release: deps.makeRelease(estimatedTokens, leaseId, stopHeartbeat),
-            waitedMs: Date.now() - startedAt,
-            reason: call.lastReason,
+            waitedMs: blockedAt === undefined ? 0 : Date.now() - blockedAt,
+            // A call that only waited behind others saw no bucket, so it names the first one.
+            reason: lastReason ?? (blockedAt === undefined ? undefined : buckets[0]?.reason),
           };
         }
 
         call.lastReason = attempt.bucket.reason;
+        call.blockedAt ??= Date.now();
 
         // Only a waiting call joins the line, and without fairQueue only to be counted.
         if (!call.inLine && (fairQueue || maxQueueSize > 0)) {

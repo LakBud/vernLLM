@@ -28,10 +28,9 @@ export function createResizer(deps: {
       rpmBucket.capKey!,
       op,
       op === 'grow' ? aimd.increaseBy : aimd.decreaseFactor,
-      aimd.minCapacity,
-      aimd.maxCapacity,
       rpmBucket.initialCapacity,
       AIMD_SHRINK_WINDOW_MS,
+      ...rpmBucket.bounds!,
     );
   }
 
