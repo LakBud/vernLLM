@@ -65,6 +65,7 @@ function scriptArgs(
     0,
     0,
     overrides.code ?? '',
+    0, // admitted, unknown
   ];
 }
 

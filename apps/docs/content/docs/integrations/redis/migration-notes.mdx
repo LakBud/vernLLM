@@ -16,6 +16,16 @@ A `requestsPerMinute` below `minCapacity` now starts at `minCapacity`. Lower `mi
 `requestsPerMinute` is the most you want to send. During a rolling deploy, processes still on an
 older version keep using the stored ceiling as it is.
 
+## 0.5.0: Circuit breaker keys last longer
+
+`redisCircuitBreaker` keys used to expire after two minutes of silence with the default options. A
+key with failures, or whose circuit has ever opened, now lasts at least a day past its
+cooldown, see [How long state is kept](/docs/integrations/redis/features/circuit-breaker#how-long-state-is-kept).
+Failures you expected to be forgotten now add up until a success resets them.
+
+Old and new processes can share keys during a rolling deploy. Until every process is upgraded, an old
+one can still shorten a key's expiry and count a late outcome.
+
 ## 0.4.0: `keyPrefix` is validated
 
 `redisCircuitBreaker`, `redisRateLimit` and `redisCache` throw `LLMError('invalid_params')` at

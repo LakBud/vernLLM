@@ -5,6 +5,7 @@ import { redisCircuitBreaker } from '../../src/circuitBreaker.js';
 import { fromNodeRedis, fromNodeRedisSubscriber } from '../../src/clients/nodeRedis.js';
 import { redisRateLimit } from '../../src/rateLimit.js';
 import { redisRetryBudget } from '../../src/retryBudget.js';
+import { callContext } from '../breakerHelpers.js';
 import {
   connect,
   connectNodeRedis,
@@ -32,6 +33,28 @@ describe('fromNodeRedis, real Redis', () => {
 
   afterEach(async () => {
     await client.quit();
+  });
+
+  it('redisCircuitBreaker ignores a failure from before the circuit last opened', async () => {
+    const keyPrefix = uniquePrefix('cb');
+    const breaker = redisCircuitBreaker(fromNodeRedis(client), {
+      threshold: 1,
+      pollIntervalMs: 0,
+      keyPrefix,
+    });
+    const context = callContext();
+    breaker.assertClosed('m', context);
+    // Lets the check answer, which dates the admission.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    breaker.open!('m');
+    breaker.close!('m');
+    breaker.recordFailure('m', context);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(await breaker.readState!('m')).toBe('closed');
+    breaker.dispose();
+    await client.del(keyPrefix);
   });
 
   it('redisCache stores and retrieves a value round trip through the translated set/get calls', async () => {

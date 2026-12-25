@@ -20,6 +20,10 @@ export interface TransitionOptions {
   code?: string;
   /** Whether a 'check' may win a half-open trial slot. Default true. */
   grant?: boolean;
+  /** The version at the call's admission, for an outcome. */
+  admitted?: number;
+  /** Told the reply's version, before any user callback runs. */
+  seen?: (version: number) => void;
 }
 
 /** Told after every transition whether Redis answered with a usable reply, and when one stalls. */
@@ -95,6 +99,7 @@ export function createTransitionRunner(deps: {
             grant: opts.grant !== false,
             code: opts.code ?? '',
             rand: Math.random(),
+            admitted: opts.admitted ?? 0,
           }),
         ),
       );
@@ -106,6 +111,7 @@ export function createTransitionRunner(deps: {
       clearTimeout(stall);
     }
     reachability.up();
+    opts.seen?.(result.version);
 
     return applyObservation(local, key, {
       from: result.from,
