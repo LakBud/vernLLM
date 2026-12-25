@@ -190,19 +190,21 @@ function streaming(
   return { llm, read, limited };
 }
 
-/** Starts the call again on `b` while the first chain runs, and keeps the second. */
-const rerunOnB: VernLLMMiddleware = {
+/** Starts the call again on `b` once `ready` resolves, while the first chain runs, and keeps it. */
+const rerunOnBAfter = (ready: () => Promise<unknown>): VernLLMMiddleware => ({
   reruns: true,
   position: 10,
   wrap: async (_request, next) => {
     const main = next();
-    await tick();
-    const second = await next.again!({ targets: ['b'] });
     void main.catch(() => undefined);
+    await ready();
+    const second = await next.again!({ targets: ['b'] });
     await tick();
     return second;
   },
-};
+});
+
+const rerunOnB = rerunOnBAfter(tick);
 
 describe('leastBusy with streams', () => {
   it('counts a stream until it finishes, read or not', async () => {
@@ -296,6 +298,48 @@ describe('leastBusy with streams', () => {
       await expect(joiner.finalResult).rejects.toThrow();
       await tick();
       expect(read()).toMatchObject({ primary: 0 });
+    },
+  );
+
+  it.each(['finishes', 'fails'])(
+    'counts a rerun out when its stream %s, while a joiner keeps the shared request open',
+    async (how) => {
+      const shared = heldStream();
+      const rerun = heldStream();
+      let joined: () => void = () => undefined;
+      const hasJoined = new Promise<void>((resolve) => (joined = resolve));
+      // Only the caller that asks for it reruns, so the joiner just waits on the shared request.
+      const middleware: VernLLMMiddleware = {
+        ...rerunOnBAfter(() => hasJoined),
+        enabled: (ctx) => ctx.context?.['rerun'] === true,
+      };
+      const { llm, read } = streaming([shared.open], { middleware: [middleware], b: rerun.open });
+      const cached = { cacheKey: `rerun-${how}`, ttl: 1000, call: streamCall };
+
+      const trigger = llm.cachedCall({
+        ...cached,
+        call: { ...streamCall, context: { rerun: true } },
+      });
+      await tick();
+      const joiner = await llm.cachedCall(cached);
+      joined();
+      const result = await trigger;
+      expect(read()).toMatchObject({ primary: 1, b: 1 });
+
+      if (how === 'finishes') {
+        rerun.finish();
+        await result.finalResult;
+      } else {
+        rerun.fail(new Error('cut'));
+        await expect(result.finalResult).rejects.toThrow();
+      }
+      await tick();
+      expect(read()).toMatchObject({ primary: 1, b: 0 });
+
+      shared.finish();
+      await joiner.finalResult;
+      await tick();
+      expect(read()).toMatchObject({ primary: 0, b: 0 });
     },
   );
 

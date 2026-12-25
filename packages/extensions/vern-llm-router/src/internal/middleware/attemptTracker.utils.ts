@@ -127,12 +127,14 @@ export function createAttemptTracker(state: TargetState) {
         const value = result?.value;
         if (!isStreamResult(value)) return settled();
 
-        void value.finalResult.then(settled, (error: unknown) => {
-          // A 429 after the first content reaches neither `dispatch` nor an event. It ended the
-          // stream, so ending it here keeps `sharedCall` from counting it again.
-          if (isRateLimit(error)) endChain(streams, result?.meta?.chain ?? 0, error);
+        const chain = result?.meta?.chain ?? 0;
+        const over = (error?: unknown): void => {
+          // A rerun is never shared, so its stream is over even while `sharedCall` still runs. A 429
+          // after the first content reaches neither `dispatch` nor an event, so it is read here.
+          if (chain > 0 || isRateLimit(error)) endChain(streams, chain, error);
           settled();
-        });
+        };
+        void value.finalResult.then(() => over(), over);
       };
     },
   };
