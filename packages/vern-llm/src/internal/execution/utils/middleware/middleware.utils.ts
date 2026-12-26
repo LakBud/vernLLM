@@ -106,6 +106,18 @@ function ownerChain(state: MiddlewareStateBag, chain: number, entry: VernLLMMidd
   return current;
 }
 
+/** The chains `chain` was started from, nearest first. Empty for one with no recorded start. */
+function parentsOf(state: MiddlewareStateBag, chain: number): readonly number[] {
+  const starts = chainTables.get(state)?.starts;
+  const parents: number[] = [];
+
+  for (let start = starts?.get(chain); start; start = starts!.get(start.parent)) {
+    parents.push(start.parent);
+  }
+
+  return Object.freeze(parents);
+}
+
 /**
  * `ctx` with `own` set to this middleware's scratch object for the call and chain, and `emit` bound
  * to its `label` so a custom event says who reported it. The same `own` object is returned for every
@@ -141,6 +153,7 @@ export function withOwn<C extends MiddlewareContext>(
 
   return {
     ...ctx,
+    ...(ctx.chain ? { chainParents: parentsOf(ctx.state, ctx.chain) } : {}),
     own,
     // A bag made outside a call, like a manual `openCircuit()`'s, has no scope to report to.
     emit: (name, data) => callScopeFor(ctx.state)?.emitCustom(name, data, label, ctx),

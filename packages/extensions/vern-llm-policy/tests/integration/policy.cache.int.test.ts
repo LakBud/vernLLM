@@ -231,6 +231,142 @@ describe('cachedCall and policy', () => {
     });
   });
 
+  describe('a streamed join that lands before there is anything to report', () => {
+    /** `primary` holds back its stream, or its plain answer, so a join finds no `meta`. */
+    async function joinUnopened(
+      shared: 'stream' | 'plain',
+      outcome: 'answers' | 'fails' = 'answers',
+      signal?: AbortSignal,
+    ) {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const answer = async () => {
+        await held;
+        if (outcome === 'fails') throw serverError();
+      };
+      const client: LLMClient = {
+        chat: {
+          completions: {
+            create: async () => {
+              await answer();
+              return { choices: [{ message: { content: 'from primary' } }] };
+            },
+            createStream: () =>
+              (async function* () {
+                await answer();
+                yield { type: 'text-delta' as const, delta: 'from primary' };
+              })(),
+          },
+        },
+      };
+      const events: string[] = [];
+      const metas: unknown[] = [];
+      const llm = new VernLLM({
+        client,
+        name: 'primary',
+        model: 'm',
+        maxRetries: 0,
+        logger: 'silent',
+        cache: new InMemoryCacheAdapter(),
+        // Something the rule leaves the joiner, so it is not refused outright.
+        fallback: [{ client, name: 'b', model: 'm' }],
+        middleware: [
+          policyMiddleware({ logger: 'silent', rules: [euRule] }),
+          // Copies the result, as a middleware that rewrites the answer does.
+          {
+            position: 1,
+            wrap: async (_request, next) => {
+              const result = await next();
+              if (result.cache === 'join') metas.push(result.meta);
+              return { ...result };
+            },
+          },
+        ],
+        onEvent: (event) => {
+          if (event.kind === 'custom' && event.name === 'policy.cross_join')
+            events.push(event.name);
+        },
+      });
+      const first =
+        shared === 'stream'
+          ? llm
+              .cachedCall({
+                cacheKey: 'k',
+                ttl: 60_000,
+                call: { ...call, stream: true as const, context: { region: 'us' } },
+              })
+              .then((result) => result.finalResult)
+          : llm.cachedCall({
+              cacheKey: 'k',
+              ttl: 60_000,
+              call: { ...call, context: { region: 'us' } },
+            });
+      void swallow(first);
+      const joiner = await llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 60_000,
+        call: { ...call, stream: true as const, context: { region: 'eu' }, signal },
+      });
+      void swallow(joiner.finalResult);
+      expect(metas).toEqual([undefined]);
+      return { events, release, first, joiner };
+    }
+
+    it.each(['stream', 'plain'] as const)(
+      'is reported once when the shared %s call answers, whatever reads the chunks',
+      async (shared) => {
+        const { events, release, first, joiner } = await joinUnopened(shared);
+
+        release();
+        await first;
+        await joiner.finalResult;
+
+        expect(events).toEqual(['policy.cross_join']);
+      },
+    );
+
+    it('is reported once to a joiner that stops reading early', async () => {
+      const { events, release, joiner } = await joinUnopened('stream');
+
+      release();
+      for await (const chunk of joiner.chunks) {
+        expect(chunk).toBeDefined();
+        break;
+      }
+      await joiner.finalResult;
+
+      expect(events).toEqual(['policy.cross_join']);
+    });
+
+    it('says nothing to a joiner that left before any answer reached it', async () => {
+      const controller = new AbortController();
+      const { events, release, first, joiner } = await joinUnopened(
+        'stream',
+        'answers',
+        controller.signal,
+      );
+
+      controller.abort();
+      await expect(joiner.finalResult).rejects.toMatchObject({ type: 'aborted' });
+      release();
+      await first;
+
+      expect(events).toEqual([]);
+    });
+
+    it('says nothing when the shared stream fails, since no answer was handed over', async () => {
+      const { events, release, first, joiner } = await joinUnopened('stream', 'fails');
+
+      release();
+      await swallow(first);
+      await expect(joiner.finalResult).rejects.toBeDefined();
+
+      expect(events).toEqual([]);
+    });
+  });
+
   describe('a call that shared nothing', () => {
     it('is not reported on a miss, even when its rules removed the answering target of another', async () => {
       const { llm, events } = harness({ rules: [euRule] });

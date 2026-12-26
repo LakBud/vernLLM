@@ -1,4 +1,11 @@
-import { createStateKey, VernLLM, type VernLLMMiddleware, type WireStreamChunk } from 'vern-llm';
+import {
+  createStateKey,
+  LLMError,
+  VernLLM,
+  type AttemptContext,
+  type VernLLMMiddleware,
+  type WireStreamChunk,
+} from 'vern-llm';
 import { describe, expect, it, vi } from 'vitest';
 
 import { usageMiddleware } from '../../src/index.js';
@@ -634,5 +641,193 @@ describe('streams a middleware inside usage starts but does not return', () => {
 
     await vi.waitFor(() => expect(spy.open()).toBe(0));
     expect(await budget()).toMatchObject({ spent: 3 * SPEND, reserved: 0 });
+  });
+});
+
+describe('a request still on its way to the client', () => {
+  const nothing = { spent: 0, reserved: 0 };
+
+  /** Waits before `next()`, as a rate limit of your own does. */
+  const queue = (ms: number): VernLLMMiddleware => ({
+    name: 'queue',
+    dispatch: async (_request, next) => {
+      await tick(ms);
+      await next();
+    },
+  });
+
+  const never = () => {
+    const create = createMockClient([silent]);
+    const streaming = createMockStreamingClient(() => stalled());
+    return { create, streaming };
+  };
+
+  it.each([
+    ['aborted', false],
+    ['aborted', true],
+    ['out of time', false],
+    ['out of time', true],
+  ])('frees the hold when %s before it left (stream: %s)', async (how, stream) => {
+    const mocks = never();
+    const { llm, budget, usage } = setup({
+      client: stream ? mocks.streaming.client : mocks.create.client,
+      middleware: [queue(30)],
+    });
+    const controller = new AbortController();
+    if (how === 'aborted') setTimeout(() => controller.abort(), 5);
+    const limit = how === 'aborted' ? { signal: controller.signal } : { deadlineMs: 5 };
+
+    await expect(llm.call({ ...call, ...limit, stream } as never)).rejects.toMatchObject({
+      type: 'aborted',
+    });
+
+    expect(await budget()).toMatchObject(nothing);
+    expect(usage.totals().unknownSpendCalls).toBe(0);
+  });
+
+  it('keeps the hold without `requestSent`, since the request may have left', async () => {
+    const usage = usageMiddleware({
+      prices: { m: { input: 1, output: 1 } },
+      pricesAsOf: daysAgo(1),
+      logger: 'silent',
+    });
+    // As a core without the field builds the context.
+    const older: VernLLMMiddleware = {
+      ...usage,
+      dispatch: (request, next, ctx) =>
+        usage.dispatch!(request, next, { ...ctx, requestSent: undefined } as AttemptContext),
+    };
+    const llm = new VernLLM({
+      client: createMockClient([silent]).client,
+      model: 'm',
+      maxRetries: 0,
+      logger: 'silent',
+      middleware: [older, queue(30)],
+    });
+
+    await expect(llm.call({ ...call, deadlineMs: 5 })).rejects.toMatchObject({ type: 'aborted' });
+
+    expect(usage.totals().unknownSpendCalls).toBe(1);
+  });
+
+  it('keeps the hold for one still waiting, and not cancelled, when the call ends', async () => {
+    const { llm, budget, hold } = setup({
+      client: createMockClient([textResponse('a', tokens)]).client,
+      middleware: [
+        {
+          name: 'early',
+          wrap: async (_request, next) => {
+            next().catch(() => {});
+            // Long enough for the attempt to reach `dispatch`.
+            await tick();
+            return { value: 'canned' };
+          },
+        },
+        queue(30),
+      ],
+    });
+
+    await expect(llm.call(call)).resolves.toBe('canned');
+
+    expect(await budget()).toMatchObject({ spent: hold(), reserved: 0 });
+  });
+
+  it.each([
+    [
+      'the transform throws',
+      {
+        transform: () => {
+          throw new Error('no');
+        },
+      },
+    ],
+    [
+      'a hook times out before `next()`',
+      {
+        dispatch: async () => {
+          throw new LLMError('slow', 'timeout');
+        },
+      },
+    ],
+  ])('frees the hold when %s', async (_label, hooks) => {
+    const mock = createMockClient([silent]);
+    const { llm, budget } = setup({ client: mock.client, middleware: [{ name: 'x', ...hooks }] });
+
+    await expect(llm.call(call)).rejects.toBeDefined();
+
+    expect(mock.calls).toHaveLength(0);
+    expect(await budget()).toMatchObject(nothing);
+  });
+
+  it('keeps the hold when a hook throws after `next()` sent it', async () => {
+    const { llm, budget, hold } = setup({
+      client: createMockClient([silent]).client,
+      middleware: [
+        {
+          name: 'late',
+          dispatch: async (_request, next) => {
+            await next().catch(() => {});
+            throw new Error('no');
+          },
+        },
+      ],
+    });
+
+    await expect(llm.call({ ...call, deadlineMs: 10 })).rejects.toBeDefined();
+
+    expect(await budget()).toMatchObject({ spent: hold(), reserved: 0 });
+  });
+
+  it('judges each attempt of a retry on its own', async () => {
+    let attempts = 0;
+    const mock = createMockClient([failed, silent]);
+    const { llm, budget } = setup({
+      client: mock.client,
+      maxRetries: 1,
+      middleware: [
+        {
+          name: 'second-waits',
+          dispatch: async (_request, next) => {
+            if (++attempts === 2) await tick(40);
+            await next();
+          },
+        },
+      ],
+    });
+
+    await expect(llm.call({ ...call, deadlineMs: 20 })).rejects.toBeDefined();
+
+    expect(mock.calls).toHaveLength(1);
+    expect(await budget()).toMatchObject(nothing);
+  });
+
+  it('charges only the answer when a hedging loser never left', async () => {
+    let attempts = 0;
+    const { llm, budget } = setup({
+      client: createMockClient([textResponse('a', tokens)]).client,
+      middleware: [
+        {
+          name: 'hedge',
+          reruns: true,
+          wrap: async (_request, next) => {
+            const loser = next();
+            loser.catch(() => {});
+            await tick();
+            return next.again!();
+          },
+        },
+        {
+          name: 'first-waits',
+          dispatch: async (_request, next) => {
+            if (++attempts === 1) await tick(40);
+            await next();
+          },
+        },
+      ],
+    });
+
+    await llm.call(call);
+
+    expect(await budget()).toMatchObject({ spent: SPEND, reserved: 0 });
   });
 });

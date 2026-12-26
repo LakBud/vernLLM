@@ -35,7 +35,7 @@ export interface TextPiece {
 }
 
 /**
- * Redacts and then budgets one piece of text. `undefined` means the piece must be left out:
+ * Tokenizes, redacts and then budgets one piece of text. `undefined` means the piece must be left out:
  * a redactor that throws or returns something other than a string never lets the original
  * text through.
  */
@@ -46,23 +46,20 @@ export function createTextPiece(
   redacted: Map<string, unknown> = new Map(),
 ): TextPiece {
   const budget = createBudget(maxLength);
-  const { redact } = capture;
+  const { redact, tokenize } = capture;
 
   const piece = (text: string): string | undefined => {
-    let value = text;
-
-    if (redact) {
-      // Shared across rebuilds of one attribute, so the redactor runs once per piece of text.
-      let result = redacted.get(text);
-      if (!redacted.has(text)) {
-        result = guard<unknown>('captureContent.redact', () => redact(text), undefined);
-        redacted.set(text, result);
-      }
-      if (typeof result !== 'string') return undefined;
-      value = result;
+    // Shared across rebuilds of one attribute, so both run once per piece of text.
+    let result = redacted.get(text);
+    if (!redacted.has(text)) {
+      const shown = tokenize ? tokenize(text) : text;
+      result = redact
+        ? guard<unknown>('captureContent.redact', () => redact(shown), undefined)
+        : shown;
+      redacted.set(text, result);
     }
 
-    return budget.take(value);
+    return typeof result === 'string' ? budget.take(result) : undefined;
   };
   return Object.assign(piece, { exhausted: () => budget.exhausted() });
 }

@@ -3,7 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { type LLMError } from '../../../src/types/errors.js';
 import { type AttemptContext, type VernLLMMiddleware } from '../../../src/types/index.js';
 import { VernLLM } from '../../../src/vernLLM.js';
-import { createMockClient, FakeApiError, textResponse } from '../../helpers.js';
+import {
+  createMockClient,
+  createMockStreamingClient,
+  FakeApiError,
+  textResponse,
+} from '../../helpers.js';
 import { CALL } from './middleware.int.helpers.js';
 
 describe('middleware dispatch', () => {
@@ -98,5 +103,58 @@ describe('middleware dispatch', () => {
     expect(create).not.toHaveBeenCalled();
     expect(fallbackCreate).not.toHaveBeenCalled();
     expect(llm.getCircuitState()).toBe('closed');
+  });
+});
+
+describe('ctx.requestSent', () => {
+  const run = async (stream: boolean, abort: boolean) => {
+    const seen: (boolean | undefined)[] = [];
+    const elsewhere: unknown[] = [];
+    const controller = new AbortController();
+    const { client } = createMockClient([textResponse('ok')]);
+    const streaming = createMockStreamingClient([
+      () =>
+        (async function* () {
+          yield { type: 'text-delta' as const, delta: 'ok' };
+        })(),
+    ]);
+    const probe: VernLLMMiddleware = {
+      name: 'probe',
+      transform: (_request, ctx) => {
+        elsewhere.push(ctx.requestSent);
+        return {};
+      },
+      dispatch: async (_request, next, ctx) => {
+        seen.push(ctx.requestSent!());
+        if (abort) controller.abort();
+        try {
+          await next();
+        } finally {
+          seen.push(ctx.requestSent!());
+        }
+      },
+    };
+    const llm = new VernLLM({
+      client: stream ? streaming.client : client,
+      model: 'm',
+      maxRetries: 0,
+      logger: 'silent',
+      middleware: [probe],
+    });
+    const made = await llm
+      .call({ ...CALL, stream, signal: controller.signal } as never)
+      .catch((error: unknown) => error);
+    if (abort) expect(made).toMatchObject({ type: 'aborted' });
+    else expect(made).not.toBeInstanceOf(Error);
+    expect(elsewhere).toEqual([undefined]);
+    return seen;
+  };
+
+  it.each([false, true])('turns true once the client has the request (stream: %s)', async (s) => {
+    expect(await run(s, false)).toEqual([false, true]);
+  });
+
+  it.each([false, true])('stays false when aborted before that (stream: %s)', async (s) => {
+    expect(await run(s, true)).toEqual([false, false]);
   });
 });

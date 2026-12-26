@@ -4,6 +4,7 @@ import {
   createStateKey,
   stateEntry,
   type CallMeta,
+  type CallResult,
   type VernLLMEvent,
   type VernLLMMiddleware,
 } from '../../../src/types/index.js';
@@ -666,5 +667,49 @@ describe('ctx.sharedCall', () => {
       expect(signals[0]!.aborted).toBe(false);
     }
     expect(seen).toHaveLength(1);
+  });
+});
+
+describe('CallResult.sharedMeta', () => {
+  it('gives a streamed join the meta that was not known when it joined', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { client } = createMockStreamingClient([
+      () =>
+        (async function* () {
+          await held;
+          yield { type: 'text-delta' as const, delta: 'a' };
+        })(),
+    ]);
+    const results: CallResult[] = [];
+    const llm = new VernLLM({
+      client,
+      model: 'm',
+      name: 'one',
+      middleware: [
+        {
+          wrap: async (_request, next) => {
+            const result = await next();
+            results.push(result);
+            return result;
+          },
+        },
+      ],
+    });
+    const params = { cacheKey: 'k', ttl: 1000, call: { ...CALL, stream: true as const } };
+
+    const first = llm.cachedCall(params);
+    const joined = await llm.cachedCall(params);
+    const join = results.find((result) => result.cache === 'join')!;
+    expect(join.meta).toBeUndefined();
+    expect(join.sharedMeta!()).toBeUndefined();
+
+    release();
+    await Promise.all([(await first).finalResult, joined.finalResult]);
+
+    expect(join.sharedMeta!()).toMatchObject({ provider: 'one' });
+    expect(results.filter((result) => 'sharedMeta' in result)).toEqual([join]);
   });
 });

@@ -53,7 +53,8 @@ span, not the call span.
    written as `tool_call` for a tool call result, and as `stop` for a plain structured answer.
    `guardrail` is written as `content_filter`. When the provider reports none, it is `tool_call`
    for a tool call result and `stop` otherwise.
-6. A cache hit has no attempt, so nothing is captured whatever you configure.
+6. A cache hit or join records no output, even when a rerun inside this middleware made an
+   attempt before it was returned.
 
 ## Length limits
 
@@ -67,7 +68,8 @@ into your exporter and backend retention settings, so prefer a finite cap unless
 want to keep the unbounded payload.
 
 Tool definitions step down instead of being cut: the full definitions, then names only, then
-nothing, so the attribute is always valid JSON.
+nothing, so the attribute is always valid JSON. They are recorded as written, so neither `redact`
+nor `vern-llm-guard` changes them.
 
 ## Redaction
 
@@ -89,23 +91,12 @@ To capture what other middleware has already redacted, order this entry after it
 
 ### With `vern-llm-guard`
 
-The guard puts its redacted values back into the answer before this entry reads it, in any
-middleware order. Captured input shows the guard's tokens, but captured output shows the real
-values. Pass the guard's `redactText` to mask them:
+Values the guard redacts are recorded as its tokens, in messages, system instructions, tool
+arguments and results, in any middleware order. That holds for a target where `redactFor` returned `false` too, although the
+provider got the real value. The caller's answer is unchanged.
 
-```ts title="otel-capture-guard.ts"
-import { guardMiddleware, patterns } from 'vern-llm-guard';
-
-const guard = guardMiddleware({
-  version: '1',
-  checks: [{ id: 'pii', detect: patterns(['email']), action: 'redact' }],
-});
-
-otelMiddleware({ captureContent: { redact: (text) => guard.redactText(text) } });
-```
-
-`redactText` runs only synchronous checks, so what an async detector finds stays in the output. Set
-`output: false` when that is not enough.
+Only values the guard found are swapped. One the model writes itself, or spells differently, is
+recorded as written. Add `redact` for those.
 
 ## Per call gating
 
