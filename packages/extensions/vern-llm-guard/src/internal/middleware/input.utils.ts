@@ -7,6 +7,7 @@ import { requestSegments } from '../segments/requestSegments.utils.js';
 import { hasMarkable, markerFor } from '../spotlight/spotlight.js';
 import { redactionsOf } from '../tokens/redactions.utils.js';
 import { createTokenMap } from '../tokens/tokens.js';
+import { failedOpen } from './cacheScope.utils.js';
 import { STATE, type CallState } from './state.js';
 
 import type { GuardResult, Segment } from '../../types/index.js';
@@ -82,6 +83,7 @@ export async function scanRequest(
       redacted: 0,
       masked: 0,
       refused: false,
+      exposed: failedOpen(compiled, scanned.report.errors),
     };
     ctx.own[STATE] = state;
 

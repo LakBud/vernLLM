@@ -136,6 +136,7 @@ export {
   type MiddlewareStateKey,
   createStateKey,
   captureTokenizerKey,
+  cacheScopeKey,
   type MiddlewareRef,
   createMiddlewareRef,
   type RequiredMiddlewareRef,

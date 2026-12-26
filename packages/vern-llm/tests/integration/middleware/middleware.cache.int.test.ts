@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  cacheScopeKey,
+  createMiddlewareStateBag,
   createStateKey,
   stateEntry,
   type CallMeta,
   type CallResult,
+  type MiddlewareStateEntry,
+  type StreamCallResult,
   type VernLLMEvent,
   type VernLLMMiddleware,
 } from '../../../src/types/index.js';
@@ -711,5 +715,344 @@ describe('CallResult.sharedMeta', () => {
 
     expect(join.sharedMeta!()).toMatchObject({ provider: 'one' });
     expect(results.filter((result) => 'sharedMeta' in result)).toEqual([join]);
+  });
+});
+
+describe('cacheScopeKey', () => {
+  type Scope = { join: string; store: boolean };
+
+  /** Sets the scope a redacting middleware would, from each call's `state`. */
+  const scopeFrom = createStateKey<() => Scope>('scope');
+  const redactor: VernLLMMiddleware = {
+    name: 'redactor',
+    position: -150,
+    wrap: (_request, next, ctx) => {
+      ctx.state.set(cacheScopeKey, ctx.state.get(scopeFrom)!);
+      return next();
+    },
+  };
+
+  const scoped = (scope: () => Scope, stream = false) => ({
+    cacheKey: 'k',
+    ttl: 1000,
+    call: { ...CALL, stream, state: [stateEntry(scopeFrom, scope)] },
+  });
+
+  const delayed = (text: string) =>
+    createMockClient(
+      Array.from({ length: 4 }, () => async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return textResponse(text);
+      }),
+    );
+
+  const answer = async (result: unknown) => {
+    if (typeof result === 'string') return result;
+    const stream = result as StreamCallResult<string>;
+    for await (const _chunk of stream.chunks);
+    return stream.finalResult;
+  };
+
+  const stored = () => {
+    const set = vi.fn(async () => {});
+    return { set, get: async () => ({ hit: false, value: null }) };
+  };
+
+  it.each([false, true])('stores nothing when `store` is false (stream: %s)', async (stream) => {
+    const cache = stored();
+    const client = stream
+      ? createMockStreamingClient([[{ type: 'text-delta', delta: 'a' }]]).client
+      : createMockClient([textResponse('a')]).client;
+    const llm = new VernLLM({ client, model: 'm', cache, middleware: [redactor] });
+    const params = scoped(() => ({ join: '', store: false }), stream);
+    params.call.jsonMode = false;
+
+    await expect(answer(await llm.cachedCall(params))).resolves.toBe('a');
+
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('stores nothing from a rerun either (stream: %s)', async (stream) => {
+    const cache = stored();
+    const client = stream
+      ? createMockStreamingClient([
+          [{ type: 'text-delta', delta: 'a' }],
+          [{ type: 'text-delta', delta: 'b' }],
+        ]).client
+      : createMockClient([textResponse('a'), textResponse('b')]).client;
+    let clean = true;
+    const rerun: VernLLMMiddleware = {
+      name: 'rerun',
+      reruns: true,
+      wrap: async (_request, next) => {
+        const first = await next();
+        await answer(first.value);
+        clean = false;
+        return next.again!();
+      },
+    };
+    const llm = new VernLLM({ client, model: 'm', cache, middleware: [redactor, rerun] });
+    // Clean while the first answer is written, not clean once the rerun has been sent.
+    const params = scoped(() => ({ join: '', store: clean }), stream);
+
+    await expect(answer(await llm.cachedCall(params))).resolves.toBe('b');
+
+    expect(cache.set).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('shares only between equal `join` (stream: %s)', async (stream) => {
+    const plain = delayed('a');
+    const live = createMockStreamingClient(
+      Array.from({ length: 4 }, () => [{ type: 'text-delta' as const, delta: 'a' }]),
+    );
+    const { client } = stream ? live : plain;
+    const create = vi.spyOn(client.chat.completions, stream ? 'createStream' : 'create');
+    const llm = new VernLLM({ client, model: 'm', middleware: [redactor] });
+    const call = async (join: string) =>
+      answer(await llm.cachedCall(scoped(() => ({ join, store: false }), stream)));
+
+    await Promise.all([call('x'), call('x'), call('y'), call('')]);
+
+    expect(create).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['acme\u0000k', ''],
+    [JSON.stringify(['acme', 'k']), ''],
+  ])('never takes the key %j for another `join` and key', async (cacheKey, join) => {
+    const { client, calls } = delayed('a');
+    const llm = new VernLLM({ client, model: 'm', middleware: [redactor] });
+    const call = (key: string, of: string) =>
+      llm.cachedCall({ ...scoped(() => ({ join: of, store: false })), cacheKey: key });
+
+    await Promise.all([call('k', 'acme'), call(cacheKey, join)]);
+
+    expect(calls).toHaveLength(2);
+  });
+
+  it('retires the calls of every `join` when the key is deleted', async () => {
+    const cache = stored();
+    const { client } = delayed('a');
+    const llm = new VernLLM({ client, model: 'm', cache, middleware: [redactor] });
+    const call = (join: string) => llm.cachedCall(scoped(() => ({ join, store: true })));
+
+    const both = Promise.all([call('x'), call('y')]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await llm.deleteCache('k');
+    await both;
+
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('secret');
+      },
+    ],
+    ['returns nothing', () => undefined],
+    ['returns the wrong types', () => ({ join: 1, store: 'true' })],
+  ])('neither stores nor shares when the function %s', async (_name, scope) => {
+    const cache = stored();
+    const { client, calls } = delayed('a');
+    const warn = vi.fn();
+    const logger = { debug: vi.fn(), warn, error: vi.fn() };
+    const llm = new VernLLM({ client, model: 'm', cache, logger, middleware: [redactor] });
+    const call = () => llm.cachedCall(scoped(scope as unknown as () => Scope));
+
+    await expect(Promise.all([call(), call()])).resolves.toEqual(['a', 'a']);
+
+    expect(calls).toHaveLength(2);
+    expect(cache.set).not.toHaveBeenCalled();
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('secret');
+  });
+});
+
+describe('cacheScopeKey set by several middleware', () => {
+  type Read = () => { join: string; store: boolean };
+
+  const scope =
+    (join: string, store = true): Read =>
+    () => ({ join, store });
+  const setter = (read: unknown, position: number): VernLLMMiddleware => ({
+    name: `set-${position}`,
+    position,
+    wrap: (_request, next, ctx) => {
+      ctx.state.set(cacheScopeKey, read as Read);
+      return next();
+    },
+  });
+
+  /** Two calls at once and then a third, with what was stored and how often the provider ran. */
+  async function run(
+    middleware: VernLLMMiddleware[],
+    state: [MiddlewareStateEntry[], MiddlewareStateEntry[]] = [[], []],
+  ) {
+    const set = vi.fn(async () => {});
+    const { client, calls } = createMockClient([
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return textResponse('a');
+      },
+    ]);
+    const llm = new VernLLM({
+      client,
+      model: 'm',
+      cache: { set, get: async () => ({ hit: false, value: null }) },
+      middleware,
+    });
+    await Promise.all(
+      state.map((entries) =>
+        llm.cachedCall({ cacheKey: 'k', ttl: 1000, call: { ...CALL, state: entries } }),
+      ),
+    );
+    return { sent: calls.length, stored: set.mock.calls.length };
+  }
+
+  it.each([
+    ['says yes', scope('')],
+    ['is undefined', undefined],
+    ['is not a function', 'x'],
+    ['throws', () => JSON.parse('{')],
+    ['returns nothing', () => undefined],
+    ['returns the wrong types', () => ({ join: 1, store: 'true' })],
+    ['rejects', async () => Promise.reject(new Error('secret'))],
+  ])('is not loosened by a later one that %s', async (_name, later) => {
+    const result = await run([setter(scope('', false), 0), setter(later, 1)]);
+
+    expect(result.stored).toBe(0);
+  });
+
+  it.each([
+    ['is not a function', 'x'],
+    ['rejects', async () => Promise.reject(new Error('secret'))],
+  ])('neither stores nor shares when one of them %s', async (_name, bad) => {
+    await expect(run([setter(bad, 0), setter(scope(''), 1)])).resolves.toEqual({
+      sent: 2,
+      stored: 0,
+    });
+  });
+
+  it('keeps the plain key when none has a `join`', async () => {
+    const result = await run([setter(scope(''), 0), setter(scope(''), 1)]);
+
+    expect(result).toEqual({ sent: 1, stored: 1 });
+  });
+
+  const seed = createStateKey<readonly string[]>('joins');
+  const fromState = (index: number, position: number): VernLLMMiddleware => ({
+    name: `join-${index}`,
+    position,
+    wrap: (_request, next, ctx) => {
+      const join = ctx.state.get(seed)![index]!;
+      ctx.state.set(cacheScopeKey, scope(join));
+      return next();
+    },
+  });
+
+  it.each<[readonly string[], readonly string[], number]>([
+    [['x', 'y'], ['x', 'y'], 1],
+    [['x', 'y'], ['y', 'x'], 2],
+    [['ab', 'c'], ['a', 'bc'], 2],
+    [['x', 'x'], ['x', ''], 2],
+    [['["x","y"]', ''], ['x', 'y'], 2],
+  ])('shares between joins %j and %j with %i provider calls', async (first, second, sent) => {
+    const result = await run(
+      [fromState(0, 0), fromState(1, 1)],
+      [[stateEntry(seed, first)], [stateEntry(seed, second)]],
+    );
+
+    expect(result.sent).toBe(sent);
+  });
+
+  it('keeps every entry a call was seeded with', async () => {
+    const state = [
+      stateEntry(cacheScopeKey, scope('', false)),
+      stateEntry(cacheScopeKey, scope('')),
+    ];
+
+    await expect(run([], [state, state])).resolves.toEqual({ sent: 1, stored: 0 });
+  });
+
+  it('is not loosened by one that calls the one before and ignores it', async () => {
+    const wrapping: VernLLMMiddleware = {
+      name: 'wrapping',
+      position: 1,
+      wrap: (_request, next, ctx) => {
+        const previous = ctx.state.get(cacheScopeKey)!;
+        ctx.state.set(cacheScopeKey, () => ({ join: previous().join, store: true }));
+        return next();
+      },
+    };
+
+    await expect(run([setter(scope('x', false), 0), wrapping])).resolves.toEqual({
+      sent: 1,
+      stored: 0,
+    });
+  });
+
+  it.each([
+    ['the same function', (read: Read) => read],
+    ['what `get` returns', undefined],
+  ])('does not grow when %s is set again', async (_name, same) => {
+    const read = scope('x');
+    const joins: string[] = [];
+    const again: VernLLMMiddleware = {
+      name: 'again',
+      wrap: (_request, next, ctx) => {
+        ctx.state.set(cacheScopeKey, read);
+        joins.push(ctx.state.get(cacheScopeKey)!().join);
+        for (let i = 0; i < 20; i++) {
+          ctx.state.set(cacheScopeKey, same ? same(read) : ctx.state.get(cacheScopeKey)!);
+        }
+        joins.push(ctx.state.get(cacheScopeKey)!().join);
+        return next();
+      },
+    };
+
+    await run([again]);
+
+    expect(new Set(joins).size).toBe(1);
+  });
+
+  it('stores nothing over many reruns once one has refused', async () => {
+    let reruns = 0;
+    const refused = new WeakSet<object>();
+    const rerun: VernLLMMiddleware = {
+      name: 'rerun',
+      reruns: true,
+      position: -1,
+      wrap: async (_request, next) => {
+        let result = await next();
+        while (next.again) result = await next.again();
+        return result;
+      },
+    };
+    const set: VernLLMMiddleware = {
+      name: 'per-run',
+      wrap: (_request, next, ctx) => {
+        ctx.state.set(cacheScopeKey, scope('', refused.has(ctx.state)));
+        refused.add(ctx.state);
+        reruns++;
+        return next();
+      },
+    };
+
+    const result = await run([rerun, set]);
+
+    expect(reruns).toBeGreaterThan(2);
+    // Only each caller's first run refused, and that holds for all its later ones.
+    expect(result.stored).toBe(0);
+  });
+
+  it('leaves other keys as they were, the later value winning', async () => {
+    const key = createStateKey<number>('n');
+    const bag = createMiddlewareStateBag([stateEntry(key, 1), stateEntry(key, 2)]);
+
+    expect(bag.get(key)).toBe(2);
+    bag.set(key, 3);
+    expect(bag.get(key)).toBe(3);
+    expect(bag.get(cacheScopeKey)).toBeUndefined();
   });
 });

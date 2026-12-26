@@ -59,6 +59,8 @@ type OpenedStream<T> = { chunks: AsyncIterable<StreamChunk>; finalResult: Promis
  */
 export class CacheOrchestrator {
   private readonly inFlight = createInFlightRegistry<unknown>();
+  /** Running work with a `join`, apart, so no `cacheKey` can be taken for one. */
+  private readonly scopedInFlight = createInFlightRegistry<unknown>();
   /** The flight behind each in-flight promise. */
   private readonly flights = new WeakMap<Promise<unknown>, Flight<unknown>>();
   private readonly writes = createPendingWrites({
@@ -151,13 +153,21 @@ export class CacheOrchestrator {
     return raceAbort(this.getCached(key).then(check), signal);
   }
 
+  /** Where running work for a key and `join` is found. */
+  private flightAt({ cacheKey, join }: { cacheKey: string; join?: string }) {
+    return join
+      ? { registry: this.scopedInFlight, key: JSON.stringify([join, cacheKey]) }
+      : { registry: this.inFlight, key: cacheKey };
+  }
+
   /**
    * Returns the flight for `key` a new caller can still join, or `undefined`. One that was cancelled
    * is doomed, and one running when its key was deleted has an outdated answer, so the caller starts
    * fresh work instead.
    */
-  private joinable<T>(key: string): Flight<T> | undefined {
-    const promise = this.inFlight.get(key);
+  private joinable<T>(params: { cacheKey: string; join?: string }): Flight<T> | undefined {
+    const { registry, key } = this.flightAt(params);
+    const promise = registry.get(key);
     const flight = promise && (this.flights.get(promise) as Flight<T>);
     if (!flight || flight.shared.signal.aborted || flight.claim.retired) return undefined;
 
@@ -168,7 +178,7 @@ export class CacheOrchestrator {
    * Creates and registers a flight synchronously, so a concurrent caller always sees it in time to
    * join. Whoever creates it leads it.
    */
-  private createFlight<T>(key: string): Flight<T> {
+  private createFlight<T>(params: { cacheKey: string; join?: string }): Flight<T> {
     const shared = createSharedAbort();
     const { promise, resolve, reject } = createDeferred<T>();
 
@@ -177,7 +187,7 @@ export class CacheOrchestrator {
       resolve,
       reject,
       shared,
-      claim: this.writes.claim(key),
+      claim: this.writes.claim(params.cacheKey),
       meta: {},
       started: false,
       succeeded: false,
@@ -201,7 +211,8 @@ export class CacheOrchestrator {
       },
     );
     this.flights.set(promise, flight as Flight<unknown>);
-    this.inFlight.track(key, promise);
+    const { registry, key } = this.flightAt(params);
+    registry.track(key, promise);
 
     return flight;
   }
@@ -398,7 +409,7 @@ export class CacheOrchestrator {
       return cached.value as T;
     }
 
-    const existing = this.joinable<T>(params.cacheKey);
+    const existing = this.joinable<T>(params);
 
     if (existing) {
       const { role, release } = await this.enter(existing, params);
@@ -409,7 +420,7 @@ export class CacheOrchestrator {
     }
 
     params.assertCanRun?.();
-    const flight = this.createFlight<T>(params.cacheKey);
+    const flight = this.createFlight<T>(params);
     params.onShared?.(flight.meta);
     return this.lead(flight, params, flight.shared.join());
   }
@@ -441,22 +452,22 @@ export class CacheOrchestrator {
     work: { shared: { signal: AbortSignal }; claim: CallClaim; meta: MetaHolder },
   ): Promise<T> {
     const result = await params.fn(work.shared.signal, work.meta);
-    this.writeCache(params.cacheKey, result, params.ttl, work);
+    this.writeCache(params, result, work);
     return result;
   }
 
   /**
    * Writes to the cache without holding back the answer, logging instead of throwing on adapter
    * failure. Call it before handing `value` to a caller, who may change it. Skips an answer that
-   * was cut off, and one whose key was deleted while it was made.
+   * was cut off, one whose key was deleted while it was made, and one `mayStore` refuses.
    */
   private writeCache(
-    key: string,
+    { cacheKey, ttl, mayStore }: { cacheKey: string; ttl: number; mayStore?: () => boolean },
     value: unknown,
-    ttl: number,
     { claim, meta }: { claim: CallClaim; meta: MetaHolder },
   ): void {
     if (claim.retired || meta.current?.finishReason === 'length') return;
+    if (mayStore && !mayStore()) return;
 
     // Never handed to the adapter: a custom one could turn a NaN expiry into
     // an entry that is never evicted. The warning is the only sign the
@@ -468,7 +479,7 @@ export class CacheOrchestrator {
       return;
     }
 
-    this.writes.track(key, value, ttl);
+    this.writes.track(cacheKey, value, ttl);
   }
 
   /**
@@ -490,7 +501,7 @@ export class CacheOrchestrator {
       return { chunks: buildReplayChunks(value, hasTools), finalResult: Promise.resolve(value) };
     }
 
-    const existing = this.joinable<T>(params.cacheKey);
+    const existing = this.joinable<T>(params);
 
     if (existing) {
       const { role, release } = await this.enter(existing, params);
@@ -511,7 +522,7 @@ export class CacheOrchestrator {
     }
 
     params.assertCanRun?.();
-    const flight = this.createFlight<T>(params.cacheKey);
+    const flight = this.createFlight<T>(params);
     params.onShared?.(flight.meta);
     return this.leadStream(flight, params, flight.shared.join());
   }
@@ -535,7 +546,7 @@ export class CacheOrchestrator {
           const opened = await params.openStream(signal, solo.meta);
           const finalResult = opened.finalResult.then((value) => {
             // Failed calls aren't cached, matching `runAndCache`.
-            this.writeCache(params.cacheKey, value, params.ttl, solo);
+            this.writeCache(params, value, solo);
             return value;
           });
 
@@ -572,7 +583,7 @@ export class CacheOrchestrator {
         });
       const finalResult = opened.finalResult.then((value) => {
         // Failed calls aren't cached, matching `runAndCache`.
-        this.writeCache(params.cacheKey, value, params.ttl, flight);
+        this.writeCache(params, value, flight);
         return value;
       });
       // Before any caller reacts, so none of them sees the stream as still running.

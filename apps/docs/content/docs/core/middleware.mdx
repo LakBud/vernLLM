@@ -358,7 +358,7 @@ wrap: async (request, next, ctx) => {
 ```
 
 Raw `[key, value]` pairs also work, without the type check. A later entry wins over an earlier one
-with the same key. Each call starts from its own seed, and middleware writes never reach the
+with the same key, except for [`cacheScopeKey`](#cachescopekey), where all of them count. Each call starts from its own seed, and middleware writes never reach the
 caller's array or the next call. `state` is never sent to the provider and never reported on events
 or usage. Anything that isn't an array of `[key, value]` pairs, with keys made by `createStateKey`,
 throws `invalid_params` before any hook runs. It is not part of the `cachedCall` cache key.
@@ -398,6 +398,25 @@ For a stream, pass it what `finalResult` resolves to.
   See [Middleware](/docs/customization/middleware) for `createStateKey`, `createMiddleware`, and
   writing your own middleware.
 </Callout>
+
+### `cacheScopeKey`
+
+A middleware under which one `cachedCall` answer must not reach every caller sets a function here
+from `wrap`, before `next()`. `vern-llm-guard` does, when a target may be given a real value:
+
+```ts title="cache-scope.ts"
+import { cacheScopeKey } from 'vern-llm';
+
+wrap: (_request, next, ctx) => {
+  ctx.state.set(cacheScopeKey, () => ({ join: tenantOf(ctx), store: !sawSecret }));
+  return next();
+};
+```
+
+- Callers share a running request only when their `join` is equal. `''` shares as usual
+- The answer is stored only when `store` is `true`. It is asked again before each write
+- If one throws or returns anything else, the answer is neither stored nor shared
+- Every function set is kept: the answer is stored only if all allow it, and every `join` must match
 
 ## `ctx.context`
 

@@ -2,6 +2,7 @@ import { isLLMError, captureTokenizerKey, type CallResult } from 'vern-llm';
 
 import { guardLabelsKey } from '../../labels.js';
 import { captureTokenizer } from '../tokens/captureTokenizer.utils.js';
+import { closeScope, openScope } from './cacheScope.utils.js';
 import { refuseClassifierCall } from './classifierCall.js';
 import { createFinish } from './finish.utils.js';
 import { refuseStart, scanRequest } from './input.utils.js';
@@ -23,7 +24,10 @@ export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wr
     const started = await scanRequest(live, request, ctx);
     if ('error' in started) {
       guard.report('input scan', started.error);
-      if (!compiled.failClosed) return next();
+      if (!compiled.failClosed) {
+        closeScope(ctx.state);
+        return next();
+      }
       throw refuseStart(live, ctx, started.error);
     }
 
@@ -38,6 +42,8 @@ export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wr
     // For a middleware that records content, such as the answer with the values put back.
     const previous = ctx.state.get(captureTokenizerKey);
     ctx.state.set(captureTokenizerKey, captureTokenizer(state.tokens, previous));
+
+    openScope(ctx.state, state, live.key);
 
     // Unknown labels are never stored: an absent key is what policy reads as unknown.
     if (state.labels !== undefined) ctx.state.set(guardLabelsKey, Object.freeze([...state.labels]));

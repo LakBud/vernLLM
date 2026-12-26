@@ -4,6 +4,7 @@ import { applyReplacements } from '../segments/applyReplacements.utils.js';
 import { requestSegments } from '../segments/requestSegments.utils.js';
 import { hasMarkable, spotlight } from '../spotlight/spotlight.js';
 import { redactionsOf } from '../tokens/redactions.utils.js';
+import { failedOpen } from './cacheScope.utils.js';
 import { STATE, redactsFor, type CallState } from './state.js';
 
 import type { GuardMiddleware } from '../../types/index.js';
@@ -39,6 +40,8 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
         only: state.compiled.serial,
       });
 
+      if (failedOpen(state.compiled, scanned.report.errors)) state.exposed = true;
+
       // Whatever is found here was added after policy decided, so it cannot change the labels.
       state.input.late += scanned.fresh;
       state.ms += scanned.ms;
@@ -65,7 +68,11 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
         state.tokens,
         key,
         state.compiled.mask,
-        (check) => redactsFor(check, ctx),
+        (check) => {
+          const redacts = redactsFor(check, ctx);
+          if (!redacts) state.exposed = true;
+          return redacts;
+        },
       );
 
       let messages = request.messages;
@@ -84,7 +91,10 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
       if (state.refused) throw error;
 
       guard.report('transform', error);
-      if (!state.compiled.failClosed) return {};
+      if (!state.compiled.failClosed) {
+        state.exposed = true;
+        return {};
+      }
 
       state.refused = true;
       throw contentBlocked(state.compiled.version, 'input', undefined, [], true);

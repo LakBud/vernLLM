@@ -22,6 +22,10 @@ export interface InternalCacheParams<T> extends UsageHooks {
   ttl: number;
   fn: (sharedSignal: AbortSignal, meta: MetaHolder) => Promise<T>;
   signal?: AbortSignal;
+  /** Only callers with an equal `join` share running work. Empty or omitted: everyone on the key. */
+  join?: string;
+  /** Asked before this caller's own answer is written. Omitted: it is. See `cacheScopeKey`. */
+  mayStore?: () => boolean;
   /** Told when this caller is bound to shared work, with the holder its `CallMeta` goes to. */
   onShared?: (meta: MetaHolder) => void;
   /** Told once, before any value is returned, when this caller ran no call of its own. */
@@ -47,6 +51,10 @@ export interface InternalCacheStreamParams<T> extends UsageHooks {
     meta: MetaHolder,
   ) => Promise<{ chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> }>;
   signal?: AbortSignal;
+  /** Only callers with an equal `join` share running work. Empty or omitted: everyone on the key. */
+  join?: string;
+  /** Asked before this caller's own answer is written. Omitted: it is. See `cacheScopeKey`. */
+  mayStore?: () => boolean;
   /** Told when this caller is bound to shared work, with the holder its `CallMeta` goes to. */
   onShared?: (meta: MetaHolder) => void;
   /** Told once, before the stream is returned, when this caller ran no call of its own. */

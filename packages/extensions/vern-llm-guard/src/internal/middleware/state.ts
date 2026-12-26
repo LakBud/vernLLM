@@ -30,6 +30,8 @@ export interface CallState {
   masked: number;
   /** Set when this guard refused the call from `transform`. */
   refused: boolean;
+  /** A target was given a guarded value, or may have been. */
+  exposed: boolean;
 }
 
 export function redactsFor(check: CompiledCheck, ctx: AttemptContext): boolean {
