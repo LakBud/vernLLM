@@ -1,15 +1,29 @@
 import { canonical } from './jsonEscapes.utils.js';
 import { maskedInside, tokenizeKnown, type TokenMap } from './tokens.js';
 
-/** `map`, also knowing a restored value as it is shown when a masked value is inside it. */
-function asShown(map: TokenMap): TokenMap {
+/**
+ * `map` for recording. A restored value with a masked one inside it is searched for the way masked
+ * ones are, in the whole text and before any part of it is replaced, so none of it is left. It is
+ * also known as it is shown, with the mask or the token in place of the inner value.
+ */
+function forRecording(map: TokenMap): TokenMap {
+  const entries = new Map(map.entries);
   const values = new Map(map.values);
   for (const [value, token] of map.values) {
+    const key = token.toLowerCase();
+    const entry = map.entries.get(key)!;
     // A masked value is shown as its mask, which gives nothing away.
-    if (map.entries.get(token.toLowerCase())!.mask !== undefined) continue;
-    values.set(maskedInside(value, map), token);
+    if (entry.mask !== undefined) continue;
+
+    const shown = maskedInside(value, map);
+    if (shown === value) continue;
+
+    // Any mask puts it with the masked values. Its text is not used here.
+    entries.set(key, { ...entry, mask: shown });
+    values.set(shown, token);
+    values.set(tokenizeKnown(value, map), token);
   }
-  return { ...map, values, echo: undefined };
+  return { ...map, entries, values, echo: undefined };
 }
 
 /** JSON inside the string is read first, so a value is found however deep it was escaped. */
@@ -55,6 +69,6 @@ export function captureTokenizer(
 
     // `undefined` for a value JSON cannot hold at all, which records nothing.
     const json = JSON.stringify(given) as string | undefined;
-    return json === undefined ? undefined : walk(JSON.parse(json), asShown(tokens));
+    return json === undefined ? undefined : walk(JSON.parse(json), forRecording(tokens));
   };
 }

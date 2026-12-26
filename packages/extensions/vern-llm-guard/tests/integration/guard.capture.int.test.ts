@@ -271,7 +271,20 @@ describe('the recorded form of an answer', () => {
         },
       ],
     });
-    const { tokenize } = await tokenizerFor(`contact ${EMAIL} and ask Jane at ${EMAIL}`, both);
-    expect(JSON.stringify(tokenize('Jane at [EMAIL]'))).not.toContain('Jane at');
+    const { tokenize, sent } = await tokenizerFor(
+      `contact ${EMAIL} and ask Jane at ${EMAIL}`,
+      both,
+    );
+    const [, emailToken, whoToken] = /^contact (\S+) and ask (\S+)$/.exec(sent)!;
+
+    expect(tokenize('Jane at [EMAIL]')).toBe(whoToken);
+    expect(tokenize(`Jane at ${EMAIL}`)).toBe(whoToken);
+    expect(tokenize(`Jane at ${emailToken}`)).toBe(whoToken);
+    expect(tokenize(`ask Jane at ${EMAIL}, not ${EMAIL}`)).toBe(
+      `ask ${whoToken}, not ${emailToken}`,
+    );
+    expect(tokenize(JSON.stringify({ to: `Jane at ${EMAIL}` }))).toBe(
+      JSON.stringify({ to: whoToken }),
+    );
   });
 });
