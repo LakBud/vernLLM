@@ -1,10 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { redisCircuitBreaker } from '../../../src/circuitBreaker.js';
 import { fromIoredis, fromIoredisSubscriber } from '../../../src/clients/ioredis.js';
+import { callContext, claimTrials } from '../../breakerHelpers.js';
 import {
   connect,
+  repliesApplied,
   spyOnScripts,
+  trackReplies,
   uniquePrefix,
   waitForSubscribers,
   waitUntil,
@@ -50,7 +53,8 @@ describe('redisCircuitBreaker, real Redis, single process', () => {
   });
 
   it('a success in between failures resets the consecutive failure count', async () => {
-    const breaker = redisCircuitBreaker(fromIoredis(redis), {
+    const tracked = trackReplies(fromIoredis(redis));
+    const breaker = redisCircuitBreaker(tracked.client, {
       threshold: 2,
       cooldownMs: 500,
       keyPrefix: uniquePrefix('cb'),
@@ -60,7 +64,7 @@ describe('redisCircuitBreaker, real Redis, single process', () => {
     breaker.recordSuccess('m');
     breaker.recordFailure('m');
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await tracked.replied();
 
     // Only one consecutive failure since the reset, still under threshold.
     expect(() => breaker.assertClosed('m')).not.toThrow();
@@ -249,8 +253,10 @@ describe('redisCircuitBreaker, real Redis, two processes sharing state', () => {
     const eventsB: string[] = [];
     const subscriberA = redisA.duplicate();
     const subscriberB = redisB.duplicate();
-    const make = (redis: Redis, subscriber: Redis, events: string[]) =>
-      redisCircuitBreaker(fromIoredis(redis), {
+    const trackedA = trackReplies(fromIoredis(redisA));
+    const trackedB = trackReplies(fromIoredis(redisB));
+    const make = ({ client }: typeof trackedA, subscriber: Redis, events: string[]) =>
+      redisCircuitBreaker(client, {
         threshold: 1,
         cooldownMs: 10_000,
         keyPrefix,
@@ -259,8 +265,8 @@ describe('redisCircuitBreaker, real Redis, two processes sharing state', () => {
         subscriber: fromIoredisSubscriber(subscriber),
         onStateChange: (from, to) => events.push(`${from}->${to}`),
       });
-    const breakerA = make(redisA, subscriberA, eventsA);
-    const breakerB = make(redisB, subscriberB, eventsB);
+    const breakerA = make(trackedA, subscriberA, eventsA);
+    const breakerB = make(trackedB, subscriberB, eventsB);
     await waitForSubscribers(redisA, `${keyPrefix}:events`, 2);
 
     breakerA.recordFailure('m');
@@ -277,7 +283,11 @@ describe('redisCircuitBreaker, real Redis, two processes sharing state', () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     await waitUntil(() => eventsA.length > 0 && eventsB.length > 0);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await trackedA.replied();
+    await trackedB.replied();
+    // Anything published before a PING reaches its subscriber ahead of the answer.
+    await subscriberA.ping();
+    await subscriberB.ping();
 
     expect(eventsA).toEqual(['closed->open']);
     expect(eventsB).toEqual(['closed->open']);
@@ -286,5 +296,700 @@ describe('redisCircuitBreaker, real Redis, two processes sharing state', () => {
     breakerB.dispose();
     await subscriberA.quit();
     await subscriberB.quit();
+  });
+});
+
+const DAY_MS = 86_400_000;
+
+const added: string[] = [];
+/** A prefix whose keys `dropKeys` removes, since some are kept for over a day. */
+const ownPrefix = () => {
+  const prefix = uniquePrefix('cb');
+  added.push(prefix);
+  return prefix;
+};
+async function dropKeys(redis: Redis) {
+  for (const prefix of added.splice(0)) {
+    const keys = await redis.keys(`${prefix}*`);
+    if (keys.length > 0) await redis.del(...keys);
+  }
+}
+
+const ROLLING = { kind: 'rolling', windowMs: 60_000, minCalls: 1, failureRatio: 0.5 } as const;
+
+type Breaker = ReturnType<typeof redisCircuitBreaker>;
+
+describe('redisCircuitBreaker, late outcomes', () => {
+  let redisA: Redis;
+  let redisB: Redis;
+  let trackedA: ReturnType<typeof trackReplies>;
+  let trackedB: ReturnType<typeof trackReplies>;
+
+  beforeEach(() => {
+    redisA = connect();
+    redisB = connect();
+    trackedA = trackReplies(fromIoredis(redisA));
+    trackedB = trackReplies(fromIoredis(redisB));
+  });
+
+  afterEach(async () => {
+    await dropKeys(redisA);
+    await redisA.quit();
+    await redisB.quit();
+  });
+
+  const make = (redis: Redis, keyPrefix: string, options: object = {}) =>
+    redisCircuitBreaker((redis === redisA ? trackedA : trackedB).client, {
+      threshold: 1,
+      cooldownMs: 50,
+      pollIntervalMs: 0,
+      keyPrefix,
+      logger: 'silent',
+      ...options,
+    });
+
+  /** Waits for everything sent so far to be answered and applied, checks included. */
+  const answered = async () => {
+    await trackedA.replied();
+    await trackedB.replied();
+  };
+
+  /** Admits one call and returns its context, as `VernLLM` would. */
+  const admit = (breaker: Breaker, model = 'm') => {
+    const context = callContext();
+    breaker.assertClosed(model, context);
+    return context;
+  };
+
+  /** Opens the circuit and closes it again through a successful trial. */
+  async function openAndRecover(breaker: Breaker, model = 'm') {
+    breaker.recordFailure(model, admit(breaker, model));
+    await waitUntil(async () => (await breaker.readState!(model)) === 'half-open');
+    await breaker.prepare!(model);
+    breaker.recordSuccess(model, admit(breaker, model));
+    await waitUntil(async () => (await breaker.readState!(model)) === 'closed');
+  }
+
+  it.each([
+    ['consecutive', false, {}],
+    ['consecutive by model', true, {}],
+    ['rolling', false, { tripping: ROLLING }],
+    ['rolling by model', true, { tripping: ROLLING }],
+  ])(
+    'ignores a failure of a call that another process saw the circuit open after, %s',
+    async (_name, isolateByModel, options) => {
+      const keyPrefix = ownPrefix();
+      const slow = make(redisA, keyPrefix, { ...options, isolateByModel });
+      const other = make(redisB, keyPrefix, { ...options, isolateByModel });
+      const late = admit(slow);
+      await trackedA.replied();
+
+      await openAndRecover(other);
+      slow.recordFailure('m', late, 'connection_failed');
+      await answered();
+
+      expect(await slow.readState!('m')).toBe('closed');
+      expect(slow.getFailureBreakdown!('m')).toEqual({});
+      expect(await redisA.hget(isolateByModel ? `${keyPrefix}:m` : keyPrefix, 'failures')).toBe(
+        '0',
+      );
+
+      // A call admitted since still counts.
+      const since = admit(slow);
+      await trackedA.replied();
+      slow.recordFailure('m', since);
+      await waitUntil(async () => (await slow.readState!('m')) !== 'closed');
+    },
+  );
+
+  it('ignores a failure of a call admitted on stale state while open, once trials close', async () => {
+    const keyPrefix = ownPrefix();
+    const stale = make(redisA, keyPrefix);
+    const other = make(redisB, keyPrefix);
+    await answered();
+    other.recordFailure('m');
+    await other.readState!('m');
+    const late = admit(stale);
+    await trackedA.replied();
+
+    await waitUntil(async () => (await other.readState!('m')) === 'half-open');
+    await other.prepare!('m');
+    other.recordSuccess('m', admit(other));
+    await waitUntil(async () => (await other.readState!('m')) === 'closed');
+    stale.recordFailure('m', late);
+    await answered();
+
+    expect(await other.readState!('m')).toBe('closed');
+  });
+
+  it('ignores a late failure while the circuit is still open', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(redisA, keyPrefix, { cooldownMs: 10_000 });
+    const late = admit(breaker);
+    const opener = admit(breaker);
+    await answered();
+
+    breaker.recordFailure('m', opener, 'connection_failed');
+    breaker.recordFailure('m', late, 'connection_failed');
+    await answered();
+    await breaker.readState!('m');
+
+    expect(await redisA.hget(keyPrefix, 'failures')).toBe('1');
+  });
+
+  it('keeps newer failures when a call from before a manual open and close succeeds', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(redisA, keyPrefix, { threshold: 3 });
+    const late = admit(breaker);
+
+    breaker.open!('m');
+    breaker.close!('m');
+    const newer = admit(breaker);
+    await answered();
+    breaker.recordFailure('m', newer);
+    breaker.recordSuccess('m', late);
+    await answered();
+
+    expect(await redisA.hget(keyPrefix, 'failures')).toBe('1');
+  });
+
+  it.each([
+    ['a close()', (breaker: Breaker) => breaker.close!('m'), 'closed'],
+    ['a readState()', () => {}, 'open'],
+  ])('sends an outcome ahead of %s issued after it', async (_name, next, state) => {
+    const breaker = make(redisA, ownPrefix(), { cooldownMs: 10_000 });
+    // Loads the read script, so it is sent as directly as the outcome.
+    await breaker.readState!('m');
+    const context = admit(breaker);
+    await answered();
+
+    breaker.recordFailure('m', context);
+    next(breaker);
+
+    expect(await breaker.readState!('m')).toBe(state);
+  });
+
+  it('dates an admission even when its check reports a change to a throwing onStateChange', async () => {
+    const keyPrefix = ownPrefix();
+    const onStateChange = () => {
+      throw new Error('boom');
+    };
+    const slow = make(redisA, keyPrefix, { onStateChange });
+    const other = make(redisB, keyPrefix);
+    await answered();
+    other.recordFailure('m');
+    await other.readState!('m');
+    // Admitted on stale state, so its own check is what reports the open.
+    const late = admit(slow);
+    await answered();
+
+    await waitUntil(async () => (await other.readState!('m')) === 'half-open');
+    await other.prepare!('m');
+    other.recordSuccess('m', admit(other));
+    await waitUntil(async () => (await other.readState!('m')) === 'closed');
+    slow.recordFailure('m', late);
+    await answered();
+    expect(await other.readState!('m')).toBe('closed');
+  });
+
+  it('counts a trial that fails after a manual close(), as core does', async () => {
+    const breaker = make(redisA, ownPrefix());
+    breaker.recordFailure('m');
+    await waitUntil(async () => (await breaker.readState!('m')) === 'half-open');
+    await breaker.prepare!('m');
+    const trial = admit(breaker);
+    await answered();
+
+    breaker.close!('m');
+    breaker.recordFailure('m', trial);
+
+    expect(await breaker.readState!('m')).not.toBe('closed');
+  });
+
+  it('counts an outcome for a model its context was not admitted to', async () => {
+    const breaker = make(redisA, ownPrefix(), { isolateByModel: true });
+    const context = admit(breaker, 'a');
+    await answered();
+    await openAndRecover(breaker, 'b');
+
+    breaker.recordFailure('b', context);
+
+    expect(await breaker.readState!('b')).not.toBe('closed');
+  });
+
+  it('counts a failure once when the transition that opened the circuit is sent again', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(redisA, keyPrefix, { cooldownMs: 10_000 });
+    const scripts = spyOnScripts(redisA);
+    // As ioredis does after a reconnect that lost the reply.
+    scripts.mockImplementation(async (command, ...args) => {
+      if (args[3] === 'failure') await scripts.real(command, ...args);
+      return scripts.real(command, ...args);
+    });
+
+    const context = admit(breaker);
+    await answered();
+    breaker.recordFailure('m', context);
+    await waitUntil(() => breaker.getState!('m') === 'open');
+
+    expect(await redisA.hget(keyPrefix, 'failures')).toBe('1');
+    scripts.restore();
+  });
+
+  it('counts a late outcome when Redis lost the key, and for a key from an older version', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(redisA, keyPrefix, { threshold: 5 });
+
+    const lost = admit(breaker);
+    await answered();
+    await redisA.del(keyPrefix);
+    breaker.recordFailure('m', lost);
+    await waitUntil(async () => (await redisA.hget(keyPrefix, 'failures')) === '1');
+
+    // What an older version leaves: no record of when the circuit last changed.
+    await redisA.hset(keyPrefix, 'state', 'closed', 'failures', '1', 'ver', '1');
+    const old = admit(breaker);
+    await answered();
+    breaker.recordFailure('m', old);
+    await waitUntil(async () => (await redisA.hget(keyPrefix, 'failures')) === '2');
+  });
+
+  it('counts an outcome whose admission check failed', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(redisA, keyPrefix, { threshold: 5 });
+    const scripts = spyOnScripts(redisA);
+    scripts.mockRejectedValueOnce(new Error('lost'));
+
+    const context = admit(breaker);
+    // The check has failed, not merely still pending, when the outcome is reported.
+    await answered();
+    breaker.recordFailure('m', context);
+    await waitUntil(async () => (await redisB.hget(keyPrefix, 'failures')) === '1');
+    scripts.restore();
+  });
+
+  it('keeps failures and backoff history long enough, and still expires every key', async () => {
+    const failing = async (options: object) => {
+      const keyPrefix = ownPrefix();
+      const breaker = make(redisA, keyPrefix, options);
+      breaker.recordFailure('m');
+      await breaker.readState!('m');
+      return redisA.pttl(keyPrefix);
+    };
+
+    // A count below the threshold has no window to outlive.
+    expect(await failing({ threshold: 3 })).toBeGreaterThan(DAY_MS - 10_000);
+    // An open circuit outlives its cooldown by a day, however long that is.
+    expect(await failing({ cooldownMs: 2 * DAY_MS })).toBeGreaterThan(3 * DAY_MS - 10_000);
+    expect(await failing({ cooldownMs: 1e300 })).toBeGreaterThan(DAY_MS);
+    expect(await failing({ cooldownMs: 100.5 })).toBeGreaterThan(DAY_MS - 10_000);
+
+    // A window longer than that lasts as long as the window.
+    const window = { ...ROLLING, windowMs: 3 * DAY_MS, minCalls: 10 };
+    expect(await failing({ tripping: window })).toBeGreaterThan(3 * DAY_MS - 10_000);
+
+    // So does a circuit that opened once, though it holds no failures now.
+    const recovered = ownPrefix();
+    await openAndRecover(make(redisA, recovered));
+    expect(await redisA.pttl(recovered)).toBeGreaterThan(DAY_MS - 10_000);
+
+    // A trial lease longer than that is covered twice over.
+    const leased = ownPrefix();
+    await make(redisA, leased, { probeLeaseMs: 2 * DAY_MS }).prepare!('m');
+    expect(await redisA.pttl(leased)).toBeGreaterThan(4 * DAY_MS - 10_000);
+
+    // A circuit that has never failed expires soon.
+    const keyPrefix = ownPrefix();
+    const breaker = make(redisA, keyPrefix);
+    await breaker.prepare!('m');
+    const ttl = await redisA.pttl(keyPrefix);
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(120_000);
+  });
+
+  it.each([
+    ['closed again', 'closed', 0],
+    ['still open', 'open', 60_000],
+  ])(
+    'keeps a key an older version opened, %s with no failures, for a day',
+    async (_name, state, openFor) => {
+      const keyPrefix = ownPrefix();
+      // As an older version wrote it: `openedAt` but no `since`, and a short expiry.
+      const openedAt = Date.now();
+      await redisA.hset(keyPrefix, { state, failures: 0, openedAt, cooldown: openFor, ver: 1 });
+      await redisA.pexpire(keyPrefix, 60_000);
+
+      const breaker = make(redisA, keyPrefix);
+      // The startup scan may already know the circuit is open, which rejects the call.
+      await answered();
+      try {
+        breaker.assertClosed('m');
+      } catch {
+        // Rejected, and its check still writes the key.
+      }
+      await answered();
+
+      expect(await redisA.pttl(keyPrefix)).toBeGreaterThan(DAY_MS - 10_000);
+    },
+  );
+
+  /** Holds back the next check on `redis` until `send` is called, as a lost connection does. */
+  function holdNextCheck(redis: Redis) {
+    const scripts = spyOnScripts(redis);
+    let send = () => {};
+    let held = false;
+    scripts.mockImplementation((command, ...args) => {
+      if (held || args[3] !== 'check') return scripts.real(command, ...args);
+      held = true;
+      return new Promise((resolve) => {
+        send = () => resolve(scripts.real(command, ...args));
+      });
+    });
+    return { send: () => send(), restore: scripts.restore };
+  }
+
+  /** Opens the circuit by hand and closes it through a successful trial. */
+  async function forceOpenAndRecover(breaker: Breaker) {
+    breaker.open!('m');
+    await waitUntil(async () => (await breaker.readState!('m')) === 'half-open');
+    await breaker.prepare!('m');
+    breaker.recordSuccess('m', admit(breaker));
+    await waitUntil(async () => (await breaker.readState!('m')) === 'closed');
+  }
+
+  it.each([
+    [
+      'a failure',
+      (breaker: Breaker, context: object) => breaker.recordFailure('m', context as never),
+    ],
+    [
+      'a success',
+      (breaker: Breaker, context: object) => breaker.recordSuccess('m', context as never),
+    ],
+  ])(
+    'ignores %s of a call whose check Redis ran after the circuit had opened and recovered',
+    async (_name, report) => {
+      const keyPrefix = ownPrefix();
+      const slow = make(redisA, keyPrefix, { threshold: 5 });
+      const other = make(redisB, keyPrefix, { threshold: 5 });
+      await answered();
+      const check = holdNextCheck(redisA);
+      const late = admit(slow);
+
+      await forceOpenAndRecover(other);
+      check.send();
+      await answered();
+      // A newer failure, which a late success must not clear.
+      other.recordFailure('m');
+      await answered();
+      report(slow, late);
+      await answered();
+
+      expect(await redisA.hget(keyPrefix, 'failures')).toBe('1');
+      check.restore();
+    },
+  );
+
+  it('counts a failure of a call whose delayed check found the circuit unchanged', async () => {
+    const keyPrefix = ownPrefix();
+    const other = make(redisB, keyPrefix, { threshold: 5 });
+    await forceOpenAndRecover(other);
+    const slow = make(redisA, keyPrefix, { threshold: 5 });
+    await answered();
+    const check = holdNextCheck(redisA);
+    const context = admit(slow);
+
+    // The delay under test, not a wait for Redis.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    check.send();
+    await answered();
+    slow.recordFailure('m', context);
+    await answered();
+
+    expect(await redisA.hget(keyPrefix, 'failures')).toBe('1');
+    check.restore();
+  });
+
+  it('counts a call made after its own open() and close(), however late the replies are', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(redisA, keyPrefix, { threshold: 5 });
+    await answered();
+    const scripts = spyOnScripts(redisA);
+    // Redis runs each script at once, and its reply arrives late.
+    scripts.mockImplementation((command, ...args) => {
+      const reply = scripts.real(command, ...args);
+      return new Promise((resolve) => setTimeout(resolve, 50)).then(() => reply);
+    });
+
+    breaker.open!('m');
+    breaker.close!('m');
+    const context = admit(breaker);
+    await answered();
+    breaker.recordFailure('m', context);
+    await answered();
+
+    expect(await redisB.hget(keyPrefix, 'failures')).toBe('1');
+    scripts.restore();
+  });
+
+  it('ignores a call admitted while open once a second open() and a close() follow', async () => {
+    const keyPrefix = ownPrefix();
+    const stale = make(redisA, keyPrefix, { threshold: 5, cooldownMs: 10_000 });
+    const other = make(redisB, keyPrefix, { threshold: 5, cooldownMs: 10_000 });
+    await answered();
+    other.open!('m');
+    await answered();
+    // Still sees the circuit as closed, though Redis has it open.
+    const late = admit(stale);
+    await answered();
+
+    other.open!('m');
+    other.close!('m');
+    await answered();
+    stale.recordFailure('m', late);
+    await answered();
+
+    expect(await redisA.hget(keyPrefix, 'failures')).toBe('0');
+  });
+});
+
+describe('redisCircuitBreaker, an admission check without a timely answer', () => {
+  let redis: Redis;
+  let other: Redis;
+
+  beforeEach(() => {
+    redis = connect();
+    other = connect();
+  });
+
+  afterEach(async () => {
+    await dropKeys(redis);
+    await redis.quit();
+    await other.quit();
+  });
+
+  const make = (
+    client: Redis,
+    keyPrefix: string,
+    options: object = {},
+    wrapped = fromIoredis(client),
+  ) =>
+    redisCircuitBreaker(wrapped, {
+      threshold: 5,
+      cooldownMs: 50,
+      pollIntervalMs: 0,
+      prepareTimeoutMs: 50,
+      keyPrefix,
+      logger: 'silent',
+      ...options,
+    });
+
+  /** Holds back every script `held` picks, until the test settles it. */
+  function holdScripts(held: (outcome: unknown) => boolean) {
+    const scripts = spyOnScripts(redis);
+    const waiting: Array<{ send: () => void; fail: (error: Error) => void }> = [];
+    scripts.mockImplementation((command, ...args) =>
+      held(args[3])
+        ? new Promise((resolve, reject) => {
+            waiting.push({ send: () => resolve(scripts.real(command, ...args)), fail: reject });
+          })
+        : scripts.real(command, ...args),
+    );
+    return { scripts, waiting };
+  }
+
+  const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it.each([
+    ['never', false],
+    ['late', true],
+  ])('sends the outcome once, at once, when the check answers %s', async (_name, answers) => {
+    const keyPrefix = ownPrefix();
+    const tracked = trackReplies(fromIoredis(redis));
+    const breaker = make(redis, keyPrefix, {}, tracked.client);
+    const { scripts, waiting } = holdScripts((outcome) => outcome === 'check');
+    const context = callContext();
+    breaker.assertClosed('m', context);
+
+    breaker.recordFailure('m', context);
+    await waitUntil(async () => (await other.hget(keyPrefix, 'failures')) === '1');
+
+    if (answers) {
+      waiting[0]!.send();
+      await tracked.replied();
+    }
+    expect(await other.hget(keyPrefix, 'failures')).toBe('1');
+    expect(scripts.mock.calls.filter((call) => call[4] === 'failure')).toHaveLength(1);
+    scripts.restore();
+  });
+
+  it('dates a call the local breaker admitted while Redis stalled', async () => {
+    const keyPrefix = ownPrefix();
+    const options = { threshold: 1, prepareTimeoutMs: 100 };
+    const tracked = trackReplies(fromIoredis(redis));
+    const breaker = make(redis, keyPrefix, options, tracked.client);
+    await tracked.replied();
+    let held = true;
+    const { scripts, waiting } = holdScripts(() => held && !(held = false));
+
+    /** Every reply but the first, which is held. */
+    const rest = () => repliesApplied(() => scripts.mock.results.slice(1).map((r) => r.value));
+
+    // Unanswered for long enough that the next call is decided locally. The stall is the point.
+    breaker.assertClosed('m', callContext());
+    await settle(200);
+    const late = callContext();
+    breaker.assertClosed('m', late);
+    await rest();
+
+    const trackedOther = trackReplies(fromIoredis(other));
+    const next = make(other, keyPrefix, options, trackedOther.client);
+    next.open!('m');
+    await waitUntil(async () => (await next.readState!('m')) === 'half-open');
+    await next.prepare!('m');
+    const trial = callContext();
+    next.assertClosed('m', trial);
+    next.recordSuccess('m', trial);
+    await trackedOther.replied();
+    breaker.recordFailure('m', late);
+    await rest();
+
+    expect(await next.readState!('m')).toBe('closed');
+    waiting[0]!.send();
+    scripts.restore();
+  });
+
+  it('logs an outcome that a hung connection ends up rejecting', async () => {
+    const error = vi.fn();
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error };
+    const breaker = make(redis, ownPrefix(), { logger });
+    const { scripts, waiting } = holdScripts(() => true);
+    const context = callContext();
+    breaker.assertClosed('m', context);
+
+    breaker.recordFailure('m', context);
+    // The check and the outcome.
+    await waitUntil(() => waiting.length === 2);
+    for (const command of waiting) command.fail(new Error('connection lost'));
+
+    await waitUntil(() => error.mock.calls.length === 2);
+    expect(error.mock.calls.map((call) => String(call[0]))).toContainEqual(
+      expect.stringContaining('recordFailure transition failed'),
+    );
+    scripts.restore();
+  });
+
+  it('lets a trial lease end when neither the check nor the outcome arrives', async () => {
+    const keyPrefix = ownPrefix();
+    const options = { threshold: 1, probeLeaseMs: 150 };
+    const breaker = make(redis, keyPrefix, options);
+    breaker.recordFailure('m');
+    await waitUntil(async () => (await breaker.readState!('m')) === 'half-open');
+    await breaker.prepare!('m');
+
+    const { scripts, waiting } = holdScripts(() => true);
+    const trial = callContext();
+    breaker.assertClosed('m', trial);
+    breaker.recordSuccess('m', trial);
+    await waitUntil(() => waiting.length === 2);
+    await settle(300);
+
+    // No renewal was sent either, so another process wins the reclaimed trial.
+    expect(waiting).toHaveLength(2);
+    const next = make(other, keyPrefix, options);
+    await next.readState!('m');
+    const [claimed] = await claimTrials(next, 1, { model: 'm' });
+    next.recordSuccess('m', claimed!);
+    await waitUntil(async () => (await next.readState!('m')) === 'closed');
+    scripts.restore();
+  });
+});
+
+describe('redisCircuitBreaker, outcomes reported before their check answers', () => {
+  let redis: Redis;
+  let other: Redis;
+  let tracked: ReturnType<typeof trackReplies>;
+
+  beforeEach(() => {
+    redis = connect();
+    other = connect();
+    tracked = trackReplies(fromIoredis(redis));
+  });
+
+  afterEach(async () => {
+    await dropKeys(other);
+    await redis.quit().catch(() => {});
+    await other.quit();
+  });
+
+  const make = (keyPrefix: string) =>
+    redisCircuitBreaker(tracked.client, {
+      threshold: 5,
+      pollIntervalMs: 0,
+      keyPrefix,
+      logger: 'silent',
+    });
+
+  /** From here on Redis runs each script at once, and its reply arrives late. */
+  function delayReplies() {
+    const scripts = spyOnScripts(redis);
+    scripts.mockImplementation((command, ...args) => {
+      const reply = scripts.real(command, ...args);
+      return new Promise((resolve) => setTimeout(resolve, 50)).then(() => reply);
+    });
+    return scripts;
+  }
+
+  it.each([
+    ['one check has answered', true],
+    ['neither has', false],
+  ])('applies outcomes in the order they were reported when %s', async (_name, answered) => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(keyPrefix);
+    await breaker.prepare!('m');
+    const scripts = delayReplies();
+    const first = callContext();
+    const second = callContext();
+    breaker.assertClosed('m', first);
+    if (answered) await tracked.replied();
+    breaker.assertClosed('m', second);
+
+    breaker.recordSuccess('m', second);
+    breaker.recordFailure('m', first);
+    await tracked.replied();
+
+    expect(await other.hget(keyPrefix, 'failures')).toBe('1');
+    scripts.restore();
+  });
+
+  it('keeps an outcome reported just before dispose() and quit()', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(keyPrefix);
+    const context = callContext();
+
+    breaker.assertClosed('m', context);
+    breaker.recordFailure('m', context);
+    breaker.dispose();
+    await redis.quit();
+
+    expect(await other.hget(keyPrefix, 'failures')).toBe('1');
+  });
+
+  it('keeps an admission when the same context is rejected afterwards', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(keyPrefix);
+    const context = callContext();
+    breaker.assertClosed('m', context);
+    await tracked.replied();
+    breaker.open!('m');
+    await tracked.replied();
+
+    expect(() => breaker.assertClosed('m', context)).toThrow();
+    await tracked.replied();
+    breaker.close!('m');
+    breaker.recordFailure('m', context);
+    await tracked.replied();
+
+    expect(await other.hget(keyPrefix, 'failures')).toBe('0');
   });
 });

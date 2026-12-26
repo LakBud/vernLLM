@@ -200,6 +200,8 @@ export interface TransitionCall {
   code: string;
   /** In [0, 1) for the cooldown jitter, drawn by the caller so tests can pin it. */
   rand: number;
+  /** The version Redis reported when the call was admitted, 0 if unknown. */
+  admitted: number;
 }
 
 /** The script's ARGV after the key, in its fixed order. */
@@ -224,5 +226,6 @@ export function buildTransitionArgs(
     config.rolling?.minCalls ?? 0,
     config.rolling?.failureRatio ?? 0,
     call.code,
+    call.admitted,
   ];
 }

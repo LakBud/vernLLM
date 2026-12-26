@@ -257,6 +257,7 @@ describe('buildTransitionArgs', () => {
     grant: true,
     code: 'api',
     rand: 0.5,
+    admitted: 7,
   };
 
   it('lists every ARGV entry in the order TRANSITION_SCRIPT reads them', () => {
@@ -277,6 +278,7 @@ describe('buildTransitionArgs', () => {
       4, // rollingMinCalls
       0.25, // rollingFailureRatio
       'api', // code
+      7, // admitted
     ]);
   });
 

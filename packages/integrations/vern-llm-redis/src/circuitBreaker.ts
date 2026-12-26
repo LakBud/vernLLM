@@ -2,11 +2,13 @@ import {
   CircuitBreaker,
   LLMError,
   type CircuitBreakerAdapter,
+  type CircuitBreakerCallContext,
   type CircuitBreakerStateChangeHandler,
   type LLMErrorCode,
 } from 'vern-llm';
 
-import { createPermits } from './internal/circuit-breaker/calls/permits.utils.js';
+import { admittedVersion } from './internal/circuit-breaker/calls/admission.utils.js';
+import { claimOf, createPermits } from './internal/circuit-breaker/calls/permits.utils.js';
 import { createRefresher, needsRefresh } from './internal/circuit-breaker/calls/prepare.utils.js';
 import {
   createTransitionRunner,
@@ -81,6 +83,12 @@ export interface RedisCircuitBreakerOptions {
 export interface RedisCircuitBreakerAdapter extends CircuitBreakerAdapter {
   /** Stops the poll, renewals and subscriber. Call before closing the client. Idempotent. */
   dispose(): void;
+}
+
+/** One `assertClosed`'s check. `version`, the one the call was admitted at, stays unset unless it answers. */
+interface Admission {
+  key: string;
+  version?: number;
 }
 
 /** A CircuitBreakerAdapter backed by Redis, shared by every process using the same keys. */
@@ -211,6 +219,50 @@ export function redisCircuitBreaker(
 
   if (!options.subscriber) poller.start();
 
+  /**
+   * What each admitted call's own check established, so its outcome can be told apart from one of a
+   * later open. Kept after the outcome, since a caller may record several.
+   */
+  const admissions = new WeakMap<object, Admission>();
+
+  const check = (
+    model: string | undefined,
+    context: CircuitBreakerCallContext | undefined,
+    grant: boolean,
+  ) => {
+    const admission: Admission = { key: keyFor(model) };
+    const known = local.get(admission.key).version;
+    const sentAt = performance.now();
+    const sent = run('assertClosed transition', model, 'check', context, {
+      grant,
+      seen(reply, earlier) {
+        const heard = Math.max(known, earlier);
+        admission.version = admittedVersion(reply, heard, performance.now() - sentAt);
+      },
+    });
+    return [admission, sent] as const;
+  };
+
+  /**
+   * Sends a call's outcome in this tick, so Redis gets outcomes and commands in the order they were
+   * made. A check that has not answered yet leaves the outcome without a version, and it counts.
+   */
+  const report = (
+    operation: string,
+    model: string | undefined,
+    outcome: 'success' | 'failure',
+    context: CircuitBreakerCallContext | undefined,
+    code?: LLMErrorCode,
+  ): void => {
+    const key = keyFor(model);
+    const admission = context && admissions.get(claimOf(context));
+    void run(operation, model, outcome, context, {
+      token: permits.takeToken(key, context),
+      code,
+      admitted: admission?.key === key ? admission.version : undefined,
+    });
+  };
+
   const adapter: RedisCircuitBreakerAdapter = {
     isolateByModel,
 
@@ -232,10 +284,11 @@ export function redisCircuitBreaker(
     assertClosed(model, context) {
       if (fallback) {
         // Never wins a Redis slot here: the trial, if any, belongs to the local breaker.
-        void run('assertClosed transition', model, 'check', context, { grant: false });
         const localBreaker = fallbackFor(model);
+        const [admission] = check(model, context, false);
         if (localBreaker) {
           localBreaker.assertClosed(model, context);
+          if (context) admissions.set(claimOf(context), admission);
           return;
         }
         // Trial-confirmation exception: a state Redis last reported open or half-open keeps
@@ -262,7 +315,10 @@ export function redisCircuitBreaker(
       // Only a rejected call may win a slot, and only one request per key at a time.
       const grant = !allowed && !grantsInFlight.has(key);
       if (grant) grantsInFlight.add(key);
-      void run('assertClosed transition', model, 'check', context, { grant }).finally(() => {
+      const [admission, sent] = check(model, context, grant);
+      // A rejected call keeps what an earlier admission of the same context recorded.
+      if (allowed && context) admissions.set(claimOf(context), admission);
+      void sent.finally(() => {
         if (grant) grantsInFlight.delete(key);
       });
 
@@ -271,17 +327,12 @@ export function redisCircuitBreaker(
 
     recordSuccess(model, context) {
       fallback?.recordSuccess(model, context);
-      void run('recordSuccess transition', model, 'success', context, {
-        token: permits.takeToken(keyFor(model), context),
-      });
+      report('recordSuccess transition', model, 'success', context);
     },
 
     recordFailure(model, context, code) {
       fallback?.recordFailure(model, context, code);
-      void run('recordFailure transition', model, 'failure', context, {
-        token: permits.takeToken(keyFor(model), context),
-        code,
-      });
+      report('recordFailure transition', model, 'failure', context, code);
     },
 
     releaseTrial(model, context) {
