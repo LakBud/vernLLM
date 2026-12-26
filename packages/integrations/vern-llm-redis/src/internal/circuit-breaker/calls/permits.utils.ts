@@ -9,7 +9,8 @@ interface Permit {
 }
 
 /** A core older than `claim` sends only the call's state bag. */
-const claimOf = (context: CircuitBreakerCallContext): object => context.claim ?? context.state;
+export const claimOf = (context: CircuitBreakerCallContext): object =>
+  context.claim ?? context.state;
 
 /** The trial slots this process's calls are spending, keyed by each admission's claim. */
 export interface Permits {

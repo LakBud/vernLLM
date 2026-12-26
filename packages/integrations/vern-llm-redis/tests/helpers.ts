@@ -192,6 +192,47 @@ export function expectNearInstant(ms: number): void {
 }
 
 /**
+ * Waits until every script reply `sent` lists has arrived and been applied by the adapter that asked
+ * for it, including any resend it led to. A held reply never arrives, so leave those out.
+ */
+export async function repliesApplied(sent: () => unknown[]): Promise<void> {
+  const started = Date.now();
+  await waitUntil(async () => {
+    const count = sent().length;
+    await Promise.allSettled(sent());
+    // A macrotask, so every promise step between a reply and its adapter has run.
+    await new Promise((resolve) => setImmediate(resolve));
+    return sent().length === count;
+  });
+  expectNearInstant(Date.now() - started);
+}
+
+/**
+ * Wraps a client so a test can wait for what its adapters have sent, scripts and the startup scan,
+ * instead of sleeping. `replied` resolves once all of it is answered and applied.
+ *
+ * It offers no `evalsha`, so the adapter sends every script the moment it asks. The script cache
+ * holds a call back while it computes a SHA1, where `replied` could not see it yet.
+ */
+export function trackReplies(redis: RedisClient) {
+  const sent: Promise<unknown>[] = [];
+  const track = <T>(reply: Promise<T>): Promise<T> => {
+    sent.push(reply);
+    return reply;
+  };
+
+  const client: RedisClient = {
+    get: redis.get.bind(redis),
+    set: redis.set.bind(redis),
+    del: redis.del.bind(redis),
+    eval: (...args) => track(redis.eval(...args)),
+    scan: redis.scan && ((...args) => track(redis.scan!(...args))),
+  };
+
+  return { client, replied: () => repliesApplied(() => sent) };
+}
+
+/**
  * A minimal stand-in for vern-llm's own (private, test-only)
  * createMockClient, rebuilt here since it isn't part of vern-llm's
  * public exports. Matches the same LLMClient shape: a scripted queue of

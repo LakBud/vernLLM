@@ -3,7 +3,26 @@
  * changes on `channel`. ARGV: outcome, channel, threshold, cooldownMs,
  * leaseMs, token, grant, probes, successRatio, backoffMultiplier,
  * backoffMaxMs, rand, rollingWindowMs, rollingMinCalls, rollingFailureRatio,
- * code. See the circuit breaker docs for how trials, leases and versions work.
+ * code, admitted. See the circuit breaker docs for how trials, leases and versions work.
+ *
+ * `since` is the version at which the circuit last opened, or closed by its trials. An outcome of a
+ * call admitted before it is late and changes nothing. A repeated manual `open` moves it, as each
+ * one does in core. A manual `close` leaves it, so a trial that fails afterwards counts. Versions
+ * order this without any process's clock. A key with failures or a past open is kept a day past
+ * its cooldown, so a quiet spell forgets neither a count nor the backoff, and the TTL is capped at
+ * a value PEXPIRE accepts. A past open is read from `openedAt`, which keys written before `since`
+ * existed also hold.
+ *
+ * Notes on the Lua, kept here since a comment inside the string ships in the bundle:
+ * - `clearAux` drops the rolling window and breakdown fields.
+ * - `windowRecord` keeps a 10 sub bucket rolling window, like core's, and returns calls and failures.
+ * - `computeCooldown` is core's formula: jitter only spreads growth above the base.
+ * - `settleTrial` closes or reopens once every trial has reported.
+ * - `check`, half-open: a silent holder abandons the trial, and a new epoch voids every old token.
+ * - `success`: a late one from before the trip must not close the circuit, so `open` has no branch.
+ * - `renew` restarts the lease from now. A dead token renews nothing.
+ * - `PUBLISH`: the payload is JSON, since a model name may contain any separator.
+ * - `breakdown` is only read while it can be non empty.
  */
 export const TRANSITION_SCRIPT = `
 if redis.replicate_commands then redis.replicate_commands() end
@@ -32,7 +51,7 @@ local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
 local h = redis.call('HMGET', key,
   'state', 'failures', 'openedAt', 'epoch', 'slots', 'succ', 'tfail', 'grantAt', 'reopen', 'cooldown',
-  'ver')
+  'ver', 'since')
 local state = h[1] or 'closed'
 local failures = tonumber(h[2] or '0')
 local openedAt = tonumber(h[3] or '0')
@@ -46,6 +65,9 @@ local cooldown = tonumber(h[10] or '0')
 if cooldown <= 0 then cooldown = cooldownBase end
 local ver = tonumber(h[11] or '0')
 if ver <= 0 then ver = now end
+local since = tonumber(h[12] or '0')
+local admitted = tonumber(ARGV[17]) or 0
+local late = admitted > 0 and admitted < since
 
 local from = state
 local wonProbe = false
@@ -55,7 +77,6 @@ local function hasPrefix(field, prefix)
   return string.sub(field, 1, string.len(prefix)) == prefix
 end
 
--- Drops the rolling window and breakdown fields.
 local function clearAux()
   local fields = redis.call('HKEYS', key)
   for _, field in ipairs(fields) do
@@ -65,7 +86,6 @@ local function clearAux()
   end
 end
 
--- 10 sub bucket rolling window, like core's. Returns calls and failures.
 local function windowRecord(failed)
   local width = rollWindow / 10
   local idx = math.floor(now / width)
@@ -91,7 +111,6 @@ local function windowRecord(failed)
   return total, fails
 end
 
--- Core's formula: jitter only spreads growth above the base.
 local function computeCooldown(count)
   if backoffMult <= 0 then return cooldownBase end
   local maxMs = math.huge
@@ -123,7 +142,6 @@ local function closeCircuit()
   clearAux()
 end
 
--- Closes or reopens once every trial has reported.
 local function settleTrial()
   if tsucc + tfail < probes then return end
   if tsucc / probes >= ratioNeeded then
@@ -155,7 +173,6 @@ if outcome == 'check' then
     end
 
     if state == 'half-open' then
-      -- A silent holder abandons the trial: a new epoch voids every old token.
       local outstanding = probes - slots - tsucc - tfail
       if outstanding > 0 and grantAt > 0 and (now - grantAt) >= leaseMs then
         epoch = epoch + 1
@@ -172,7 +189,7 @@ if outcome == 'check' then
       end
     end
   end
-elseif outcome == 'success' then
+elseif outcome == 'success' and not late then
   if state == 'half-open' then
     if countsAsProbe() then
       tsucc = tsucc + 1
@@ -182,8 +199,7 @@ elseif outcome == 'success' then
     failures = 0
     if rollWindow > 0 then windowRecord(false) end
   end
-  -- A late success from before the trip must not close it.
-elseif outcome == 'failure' then
+elseif outcome == 'failure' and not late then
   if state == 'half-open' then
     if countsAsProbe() then
       failures = failures + 1
@@ -210,7 +226,6 @@ elseif outcome == 'release' then
     if slots + tsucc + tfail < probes then slots = slots + 1 end
   end
 elseif outcome == 'renew' then
-  -- Restarts the lease from now. A dead token renews nothing.
   if state == 'half-open' and token ~= '' and token ~= '*' and token == tostring(epoch) then
     grantAt = now
   end
@@ -220,16 +235,21 @@ elseif outcome == 'close' then
   closeCircuit()
 end
 
-if from ~= state then ver = math.max(ver + 1, now) end
+if from ~= state or outcome == 'open' then
+  ver = math.max(ver + 1, now)
+  if state ~= 'half-open' and outcome ~= 'close' then since = ver end
+end
 
 redis.call('HSET', key,
   'state', state, 'failures', failures, 'openedAt', openedAt, 'epoch', epoch,
   'slots', slots, 'succ', tsucc, 'tfail', tfail, 'grantAt', grantAt,
-  'reopen', reopen, 'cooldown', cooldown, 'ver', ver)
-redis.call('PEXPIRE', key, math.max(math.max(cooldown, cooldownBase) * 4, leaseMs * 2))
+  'reopen', reopen, 'cooldown', cooldown, 'ver', ver, 'since', since)
+
+local keep = math.max(cooldownBase * 4, leaseMs * 2, rollWindow,
+  (failures > 0 or openedAt > 0) and cooldown + 86400000 or 0)
+redis.call('PEXPIRE', key, math.ceil(math.min(keep, 1e15)))
 
 if from ~= state then
-  -- JSON, since a model name may contain any separator.
   local payload = cjson.encode({
     key = key, from = from, state = state, failures = failures, openedAt = openedAt,
     now = now, cooldown = cooldown, slots = slots, grantAt = grantAt, ver = ver,
@@ -238,7 +258,6 @@ if from ~= state then
   redis.call('PUBLISH', channel, payload)
 end
 
--- Only read while it can be non empty.
 local breakdown = ''
 if failures > 0 or state ~= 'closed' then
   local parts = {}
