@@ -49,7 +49,8 @@ with no input, even when a refusal or guardrail stopped the answer. It now fails
 there. `max_tokens`, `model_context_window_exceeded` and `schema_enforcement_failed` keep their own
 errors. On any other stop reason than `tool_use`, `end_turn` and `stop_sequence` it fails as an empty
 response, which is retried and can fall back. An answer cached by an older version still reads as
-`{}`, so change the `cacheKey` of such calls.
+`{}`, so change the `cacheKey` of such calls. A stream follows the same rule for a tool input of `{}`,
+which it used to return whatever the stop reason.
 
 ## Bedrock: `toolChoice: 'none'` no longer throws
 
@@ -65,7 +66,8 @@ returned `{}` for a tool with no input, even when the model refused. It now fail
 there. `max_tokens`, `model_context_window_exceeded` and `schema_enforcement_failed` keep their own
 errors. On any other stop reason than `tool_use`, `end_turn` and `stop_sequence` it fails as an empty
 response, which is retried and can fall back. An answer cached by an older version still reads as
-`{}`, so change the `cacheKey` of such calls.
+`{}`, so change the `cacheKey` of such calls. A stream follows the same rule for a tool input of `{}`,
+which it used to return whatever the stop reason.
 
 ## 3.3.0: Settings that could never work now throw
 

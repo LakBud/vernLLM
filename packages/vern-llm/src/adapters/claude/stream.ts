@@ -32,8 +32,11 @@ interface StreamState {
   /** `message_start`'s usage, completed by `message_delta`'s cumulative input counts. */
   startUsage: AnthropicUsage | undefined;
   sawJsonTool: boolean;
-  /** The forced tool sent some input. A call of `{}` sends none. */
-  sawJsonInput: boolean;
+  /**
+   * The forced tool's input, held back while it may still be an empty object, which only the stop
+   * reason can judge. `undefined` once passed on.
+   */
+  heldInput: string | undefined;
   /** A refusal stop was seen. */
   refused: boolean;
   /** The stop reason, once seen: the stream then ended where the provider meant it to. */
@@ -106,8 +109,7 @@ function* onBlockDelta(
     }
     case 'input_json_delta':
       if (state.blockKinds.get(event.index) === 'json-tool') {
-        state.sawJsonInput ||= delta.partial_json !== '';
-        yield { type: 'text-delta', delta: delta.partial_json };
+        yield* toolInput(state, delta.partial_json);
       } else if (!state.toolName) {
         yield { type: 'tool_call_delta', index: event.index, argumentsDelta: delta.partial_json };
       }
@@ -151,15 +153,43 @@ function withCumulativeInput(
   return merged;
 }
 
-/**
- * The `{}` of a forced tool call that sent no input. Only known once the stop reason is in, since a
- * call that was cut off or refused sends none either.
- */
-function* emptyToolInput(state: StreamState, stopReason: string): Generator<WireStreamChunk> {
-  if (!state.sawJsonTool || state.sawJsonInput || !FINISHED_STOP_REASONS.has(stopReason)) return;
+/** The start of an empty object, or all of one, which is also what no input looks like. */
+const MAY_BE_EMPTY_OBJECT = /^\s*(\{\s*(\}\s*)?)?$/;
+/** No input, or a whole empty object. */
+const IS_EMPTY_INPUT = /^\s*(\{\s*\}\s*)?$/;
 
-  state.sawJsonInput = true;
-  yield { type: 'text-delta', delta: '{}' };
+/** Passes on a forced tool's input, holding it while it may still be an empty object. */
+function* toolInput(state: StreamState, part: string): Generator<WireStreamChunk> {
+  if (state.heldInput === undefined) {
+    yield { type: 'text-delta', delta: part };
+    return;
+  }
+
+  state.heldInput += part;
+
+  if (MAY_BE_EMPTY_OBJECT.test(state.heldInput)) {
+    // Held input still resets the idle timeout.
+    yield { type: 'ping' };
+    return;
+  }
+
+  yield { type: 'text-delta', delta: state.heldInput };
+  state.heldInput = undefined;
+}
+
+/**
+ * Settles input still held at the stop reason. An empty object, sent or implied by no input, is
+ * `{}` only if the answer finished, as on a plain call. A call that was cut off or refused leaves
+ * no answer. Anything else unfinished is passed on as it is.
+ */
+function* heldToolInput(state: StreamState, stopReason: string): Generator<WireStreamChunk> {
+  if (!state.sawJsonTool || state.heldInput === undefined) return;
+
+  const empty = IS_EMPTY_INPUT.test(state.heldInput);
+  if (empty && !FINISHED_STOP_REASONS.has(stopReason)) return;
+
+  yield { type: 'text-delta', delta: empty ? '{}' : state.heldInput };
+  state.heldInput = undefined;
 }
 
 function usageChunk(state: StreamState, event: StreamEvent<'message_delta'>): WireStreamChunk {
@@ -196,7 +226,7 @@ export async function* toWireStreamChunks(
     thinkingBlocks: new Map(),
     startUsage: undefined,
     sawJsonTool: false,
-    sawJsonInput: false,
+    heldInput: '',
     refused: false,
     finish: undefined,
     cutOff: false,
@@ -226,7 +256,7 @@ export async function* toWireStreamChunks(
           state.cutOff =
             state.finish === 'length' ||
             event.delta.stop_reason === 'model_context_window_exceeded';
-          yield* emptyToolInput(state, event.delta.stop_reason);
+          yield* heldToolInput(state, event.delta.stop_reason);
           yield {
             type: 'finish',
             reason: state.finish,

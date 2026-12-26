@@ -229,8 +229,10 @@ describe('VernLLM.call(stream: true) through fromAnthropic, end to end', () => {
 });
 
 describe('fromAnthropic structured output, plain and streamed alike', () => {
-  const tool = (index: number, json: string, stopReason: string | null) => {
-    const input = json ? (JSON.parse(json) as Record<string, unknown>) : {};
+  const tool = (index: number, parts: string | string[], stopReason: string | null) => {
+    const deltas = [parts].flat();
+    const json = deltas.join('');
+    const input = json.endsWith('}') ? (JSON.parse(json) as Record<string, unknown>) : {};
     return {
       block: { type: 'tool_use' as const, id: `t${index}`, name: 'r', input },
       events: [
@@ -239,18 +241,22 @@ describe('fromAnthropic structured output, plain and streamed alike', () => {
           index,
           content_block: { type: 'tool_use', id: `t${index}`, name: 'r', input: {} },
         },
-        {
+        ...deltas.map((part) => ({
           type: 'content_block_delta',
           index,
-          delta: { type: 'input_json_delta', partial_json: json },
-        },
+          delta: { type: 'input_json_delta', partial_json: part },
+        })),
         { type: 'content_block_stop', index },
       ],
       stopReason,
     };
   };
 
-  async function run(inputs: string[], stream: boolean, stopReason: string | null = 'tool_use') {
+  async function run(
+    inputs: (string | string[])[],
+    stream: boolean,
+    stopReason: string | null = 'tool_use',
+  ) {
     const tools = inputs.map((json, i) => tool(i, json, stopReason));
     const client = {
       messages: {
@@ -317,6 +323,40 @@ describe('fromAnthropic structured output, plain and streamed alike', () => {
         });
       },
     );
+
+    describe.each([
+      ['explicit', '{}'],
+      ['split', ['{', '}']],
+      ['spaced', [' ', '{\n', '', ' }']],
+    ])('%s empty object input', (_, input) => {
+      it.each(['tool_use', 'end_turn', 'stop_sequence'])('returns {} on %s', async (stopReason) => {
+        await expect(run([input], stream, stopReason)).resolves.toEqual({});
+      });
+
+      it('fails as refused on refusal', async () => {
+        await expect(run([input], stream, 'refusal')).rejects.toMatchObject({
+          code: 'model_refused',
+        });
+      });
+
+      it.each(['pause_turn', 'a_new_reason'])(
+        'fails as an empty response on %s',
+        async (stopReason) => {
+          await expect(run([input], stream, stopReason)).rejects.toMatchObject({
+            type: 'api',
+            message: 'Empty LLM response',
+          });
+        },
+      );
+    });
+
+    it('never reads a half sent object as {} on a stream', async () => {
+      await expect(run(['{'], true, 'tool_use')).rejects.toMatchObject({ type: 'parse' });
+    });
+
+    it('returns an input that only starts like an empty object', async () => {
+      await expect(run([['{', '"a":1}']], stream, 'a_new_reason')).resolves.toEqual({ a: 1 });
+    });
 
     it.each(['max_tokens', 'model_context_window_exceeded'])(
       'still fails an empty tool input cut off by %s',

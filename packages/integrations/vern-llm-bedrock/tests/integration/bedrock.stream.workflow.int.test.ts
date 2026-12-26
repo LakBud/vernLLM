@@ -164,18 +164,21 @@ describe('VernLLM.call(stream: true) through fromBedrock, end to end', () => {
 });
 
 describe('fromBedrock structured output, plain and streamed alike', () => {
-  async function run(inputs: string[], stream: boolean, stopReason = 'tool_use') {
+  async function run(inputs: (string | string[])[], stream: boolean, stopReason = 'tool_use') {
     const client = stubbedClient({
       converse: async () => ({
         output: {
           message: {
-            content: inputs.map((json, i) => ({
-              toolUse: {
-                toolUseId: `t${i}`,
-                name: 'r',
-                input: json ? (JSON.parse(json) as unknown) : {},
-              },
-            })),
+            content: inputs.map((parts, i) => {
+              const json = [parts].flat().join('');
+              return {
+                toolUse: {
+                  toolUseId: `t${i}`,
+                  name: 'r',
+                  input: json.endsWith('}') ? (JSON.parse(json) as unknown) : {},
+                },
+              };
+            }),
           },
         },
         stopReason,
@@ -189,7 +192,9 @@ describe('fromBedrock structured output, plain and streamed alike', () => {
                 start: { toolUse: { toolUseId: `t${i}`, name: 'r' } },
               },
             },
-            { contentBlockDelta: { contentBlockIndex: i, delta: { toolUse: { input: json } } } },
+            ...[json].flat().map((input) => ({
+              contentBlockDelta: { contentBlockIndex: i, delta: { toolUse: { input } } },
+            })),
             { contentBlockStop: { contentBlockIndex: i } },
           ]),
           { messageStop: { stopReason } },
@@ -257,6 +262,43 @@ describe('fromBedrock structured output, plain and streamed alike', () => {
         });
       },
     );
+
+    describe.each([
+      ['explicit', '{}'],
+      ['split', ['{', '}']],
+      ['spaced', [' ', '{\n', '', ' }']],
+    ])('%s empty object input', (_, input) => {
+      it.each(['tool_use', 'end_turn', 'stop_sequence'])('returns {} on %s', async (stopReason) => {
+        await expect(run([input], stream, stopReason)).resolves.toEqual({});
+      });
+
+      it.each(['guardrail_intervened', 'content_filtered', 'refusal'])(
+        'fails as refused on %s',
+        async (stopReason) => {
+          await expect(run([input], stream, stopReason)).rejects.toMatchObject({
+            code: 'model_refused',
+          });
+        },
+      );
+
+      it.each(['malformed_tool_use', 'malformed_model_output', 'a_new_reason'])(
+        'fails as an empty response on %s',
+        async (stopReason) => {
+          await expect(run([input], stream, stopReason)).rejects.toMatchObject({
+            type: 'api',
+            message: 'Empty LLM response',
+          });
+        },
+      );
+    });
+
+    it('never reads a half sent object as {} on a stream', async () => {
+      await expect(run(['{'], true, 'tool_use')).rejects.toMatchObject({ type: 'parse' });
+    });
+
+    it('returns an input that only starts like an empty object', async () => {
+      await expect(run([['{', '"a":1}']], stream, 'a_new_reason')).resolves.toEqual({ a: 1 });
+    });
 
     it.each(['max_tokens', 'model_context_window_exceeded'])(
       'still fails an empty tool input cut off by %s',
