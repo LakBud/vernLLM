@@ -1,6 +1,6 @@
 {
   "name": "vern-llm-bedrock",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "AWS Bedrock Converse adapter for vern-llm, built on the AWS SDK's BedrockRuntimeClient, and a Bedrock guardrail detector for calls made with any SDK",
   "keywords": [
     "vern-llm",

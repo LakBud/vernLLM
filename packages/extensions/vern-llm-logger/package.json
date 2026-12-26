@@ -1,6 +1,6 @@
 {
   "name": "vern-llm-logger",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Structured call logs, rolling latency percentiles, and slow call and error detection for LLM calls made through vern-llm or any SDK",
   "keywords": [
     "vern-llm",

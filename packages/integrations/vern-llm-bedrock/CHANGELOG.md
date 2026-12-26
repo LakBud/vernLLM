@@ -1,5 +1,52 @@
 # vern-llm-bedrock
 
+## 0.3.0
+
+### Minor Changes
+
+- a9557fa: `toolChoice: 'none'` now works. Converse has no such choice, so no tools are sent.
+
+  ```ts
+  // Before: threw LLMError('invalid_params'). Now: answers in words
+  await llm.call({ userContent: 'Summarize what you found', history, tools, toolChoice: 'none' });
+  ```
+
+  A call without `tools` on a history with tool calls also works now. Bedrock rejected it before. In both cases the earlier tool calls and results are sent as plain text, without their reasoning blocks.
+
+  A fallback chain that relied on the old error now gets its answer from Bedrock.
+
+  Two streamed cases with a `jsonSchema` sent as a forced tool now return what a plain call returns. An answer of `{}` used to fail with "Empty LLM response", and a reply with two structured output blocks failed with "Invalid JSON response". Now `{}` is returned, and the first of the two blocks. A refused or cut off answer can still give a different error code on a stream.
+
+  A forced tool with no input, or an input of `{}`, is `{}` only when the model stopped with `tool_use`, `end_turn` or `stop_sequence`. A plain call used to return `{}` after a refusal or a guardrail stop too. It now fails as `model_refused`, and other stop reasons fail as an empty response. `max_tokens`, `model_context_window_exceeded` and `schema_enforcement_failed` keep their own errors.
+
+  With a forced tool, a stream no longer hits `chunkIdleTimeoutMs` while only dropped text or extra tool input is arriving.
+
+  Existing code keeps compiling.
+
+### Patch Changes
+
+- 6ac1cab: - Claude Sonnet 5.5 and later and Mythos 5.1 and later reject a forced `tool_choice`. `jsonSchema` now uses native structured output on them instead of failing, and `toolChoice: 'required'` or `{ name }` throws `unsupported_capability` before dispatch.
+  - A `jsonSchema` call that used a forced tool could resolve with a partial object when cut off, without streaming or with a `parseJson` that repairs JSON. A partial answer now fails, with the retryable `response_truncated` for `max_tokens`, and with a `parse` error that is not retried for `model_context_window_exceeded`.
+  - A cut off answer where the forced tool never started now fails as `response_truncated` with type `api`, not a missing tool error. It is retried, falls back and never counts toward the breaker.
+  - The `schema_enforcement_failed` stop reason fails the call with that code.
+- 4899981: A Bedrock stream that ends before its `messageStop` event now fails with `LLMError('network')` and code `stream_incomplete`. Before, the partial text or tool call was returned as the full answer and could be cached. It is retried and falls back when no content had reached you. Test streams must end with a `messageStop` event.
+
+  Entries cached by an older version can still hold a partial answer, so change the `cacheKey` of cached streamed calls. See [Migration Notes](https://vernllm.dev/docs/migration-notes#330-cut-streams-fail).
+
+  Exceptions that the AWS SDK throws during a stream now keep their type and status, so throttling is reported as a 429. A `ValidationException` during a stream, thrown or sent as an event, is now `LLMError('api')` with status 400 rather than type `validation`. Like a plain call's 400, it is not retried and the next fallback target is tried.
+
+  `reasoningEffort` and `budgetTokens` now send adaptive thinking to every Claude 4.7 and later model, Haiku 5.5 included. These models reject a manual budget.
+
+  A Claude only reasoning limit (a budget below 1024 or not below `maxTokens`, or thinking with a forced tool) no longer stops a fallback chain. The error now has the code `unsupported_capability`, so the next target is tried.
+
+  Bedrock now receives every system message. Only the first was sent before, so one added by a middleware was lost.
+
+  Tool call ids in your history that Claude would reject are rewritten, so a fallback to Bedrock in a tool conversation now works. An id that `fromBedrock` makes is unique across turns and at most 40 characters.
+
+  Existing code keeps compiling.
+
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.2.0
 
 ### Minor Changes
