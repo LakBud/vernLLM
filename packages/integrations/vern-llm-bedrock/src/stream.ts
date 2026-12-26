@@ -1,7 +1,7 @@
 import { LLMError, type WireStreamChunk } from 'vern-llm';
 
 import { bytesToBase64 } from './bytes.js';
-import { bedrockFinishReason, isRefusalStop } from './response.js';
+import { bedrockFinishReason, FINISHED_STOP_REASONS, isRefusalStop } from './response.js';
 import { throwMissingForcedJsonSchemaTool } from './structuredOutput.js';
 import { toWireUsage } from './usage.js';
 
@@ -86,6 +86,8 @@ interface StreamState {
   /** Reasoning is only usable once whole, so it is gathered per block until its stop event. */
   reasoning: Map<number, { text: string; signature: string; redacted?: Uint8Array }>;
   sawJsonTool: boolean;
+  /** The forced tool sent some input. A call of `{}` sends none. */
+  sawJsonInput: boolean;
   /** A refusal stop was seen. */
   refused: boolean;
   /** The stop event was seen, so the answer is complete. */
@@ -103,7 +105,9 @@ function* onBlockStart(state: StreamState, event: BlockStart): Generator<WireStr
     return;
   }
 
-  const kind = start.toolUse.name === state.toolName ? 'json-tool' : 'tool_use';
+  // Only the first call of the forced tool is the answer, as on a plain call.
+  const kind =
+    start.toolUse.name === state.toolName && !state.sawJsonTool ? 'json-tool' : 'tool_use';
   state.blockKinds.set(contentBlockIndex, kind);
 
   if (kind === 'json-tool') {
@@ -145,6 +149,7 @@ function* onBlockDelta(state: StreamState, event: BlockDelta): Generator<WireStr
   if (delta?.toolUse?.input === undefined) return;
 
   if (state.blockKinds.get(contentBlockIndex) === 'json-tool') {
+    state.sawJsonInput ||= delta.toolUse.input !== '';
     yield { type: 'text-delta', delta: delta.toolUse.input };
   } else if (!state.toolName) {
     yield {
@@ -169,6 +174,17 @@ function* onBlockStop(state: StreamState, event: BlockStop): Generator<WireStrea
   };
 }
 
+/**
+ * The `{}` of a forced tool call that sent no input. Only known once the stop reason is in, since a
+ * call that was cut off or refused sends none either.
+ */
+function* emptyToolInput(state: StreamState, stopReason: string): Generator<WireStreamChunk> {
+  if (!state.sawJsonTool || state.sawJsonInput || !FINISHED_STOP_REASONS.has(stopReason)) return;
+
+  state.sawJsonInput = true;
+  yield { type: 'text-delta', delta: '{}' };
+}
+
 function usageChunk(usage: Usage): WireStreamChunk {
   return {
     type: 'usage',
@@ -189,6 +205,7 @@ export async function* toWireStreamChunks(
     blockKinds: new Map(),
     reasoning: new Map(),
     sawJsonTool: false,
+    sawJsonInput: false,
     refused: false,
     finished: false,
     finish: undefined,
@@ -216,6 +233,7 @@ export async function* toWireStreamChunks(
 
       state.finish = bedrockFinishReason(stopReason);
       state.cutOff = state.finish === 'length' || stopReason === 'model_context_window_exceeded';
+      yield* emptyToolInput(state, stopReason ?? '');
       if (state.finish) {
         yield {
           type: 'finish',

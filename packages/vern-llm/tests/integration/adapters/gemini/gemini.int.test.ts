@@ -116,7 +116,7 @@ describe('fromGemini().chat.completions.createStream', () => {
         argumentsDelta: '{"city":"NYC"}',
         complete: true,
       },
-      { type: 'finish', reason: 'stop' },
+      { type: 'finish', reason: 'tool_calls' },
     ]);
   });
 

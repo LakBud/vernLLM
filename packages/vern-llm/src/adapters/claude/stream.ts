@@ -2,6 +2,7 @@ import { throwMissingForcedJsonSchemaTool } from '../internal/forcedJsonSchemaTo
 import { assertStreamFinished } from '../internal/streamEnd.js';
 import {
   claudeFinishReason,
+  FINISHED_STOP_REASONS,
   promptTokens,
   promptTokensDetails,
   REFUSAL_STOP_REASONS,
@@ -31,6 +32,8 @@ interface StreamState {
   /** `message_start`'s usage, completed by `message_delta`'s cumulative input counts. */
   startUsage: AnthropicUsage | undefined;
   sawJsonTool: boolean;
+  /** The forced tool sent some input. A call of `{}` sends none. */
+  sawJsonInput: boolean;
   /** A refusal stop was seen. */
   refused: boolean;
   /** The stop reason, once seen: the stream then ended where the provider meant it to. */
@@ -47,7 +50,8 @@ function* onBlockStart(
 
   switch (block.type) {
     case 'tool_use': {
-      const kind = block.name === state.toolName ? 'json-tool' : 'tool_use';
+      // Only the first call of the forced tool is the answer, as on a plain call.
+      const kind = block.name === state.toolName && !state.sawJsonTool ? 'json-tool' : 'tool_use';
       state.blockKinds.set(event.index, kind);
 
       if (kind === 'json-tool') {
@@ -102,6 +106,7 @@ function* onBlockDelta(
     }
     case 'input_json_delta':
       if (state.blockKinds.get(event.index) === 'json-tool') {
+        state.sawJsonInput ||= delta.partial_json !== '';
         yield { type: 'text-delta', delta: delta.partial_json };
       } else if (!state.toolName) {
         yield { type: 'tool_call_delta', index: event.index, argumentsDelta: delta.partial_json };
@@ -146,6 +151,17 @@ function withCumulativeInput(
   return merged;
 }
 
+/**
+ * The `{}` of a forced tool call that sent no input. Only known once the stop reason is in, since a
+ * call that was cut off or refused sends none either.
+ */
+function* emptyToolInput(state: StreamState, stopReason: string): Generator<WireStreamChunk> {
+  if (!state.sawJsonTool || state.sawJsonInput || !FINISHED_STOP_REASONS.has(stopReason)) return;
+
+  state.sawJsonInput = true;
+  yield { type: 'text-delta', delta: '{}' };
+}
+
 function usageChunk(state: StreamState, event: StreamEvent<'message_delta'>): WireStreamChunk {
   const usage = withCumulativeInput(state.startUsage, event.usage);
   const inputTokens = promptTokens(usage) ?? 0;
@@ -180,6 +196,7 @@ export async function* toWireStreamChunks(
     thinkingBlocks: new Map(),
     startUsage: undefined,
     sawJsonTool: false,
+    sawJsonInput: false,
     refused: false,
     finish: undefined,
     cutOff: false,
@@ -209,6 +226,7 @@ export async function* toWireStreamChunks(
           state.cutOff =
             state.finish === 'length' ||
             event.delta.stop_reason === 'model_context_window_exceeded';
+          yield* emptyToolInput(state, event.delta.stop_reason);
           yield {
             type: 'finish',
             reason: state.finish,

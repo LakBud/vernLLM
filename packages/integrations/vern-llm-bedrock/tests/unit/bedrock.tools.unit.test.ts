@@ -36,23 +36,23 @@ describe('fromBedrock, tools', () => {
     },
   };
 
-  it('throws a clear invalid_params error for toolChoice: none, instead of silently falling back to auto', async () => {
-    const { client } = makeFakeBedrockClient('ok');
+  it('sends no toolConfig for toolChoice: none, instead of silently falling back to auto', async () => {
+    const { client, converse } = makeFakeBedrockClient('ok');
     const adapted = fromBedrock(client);
 
-    await expect(
-      adapted.chat.completions.create(
-        {
-          model: 'm',
-          temperature: 0.2,
-          max_tokens: 10,
-          tools: [weatherTool],
-          tool_choice: 'none',
-          messages: [{ role: 'user', content: 'hi' }],
-        },
-        { signal: new AbortController().signal },
-      ),
-    ).rejects.toMatchObject({ type: 'invalid_params' });
+    await adapted.chat.completions.create(
+      {
+        model: 'm',
+        temperature: 0.2,
+        max_tokens: 10,
+        tools: [weatherTool],
+        tool_choice: 'none',
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      { signal: new AbortController().signal },
+    );
+
+    expect(converse.mock.calls[0]![0].toolConfig).toBeUndefined();
   });
 
   it('translates OpenAI-shaped tools into toolConfig.tools, and tool_choice into toolConfig.toolChoice', async () => {

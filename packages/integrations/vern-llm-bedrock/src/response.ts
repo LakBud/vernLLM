@@ -21,6 +21,19 @@ const REFUSAL_STOP_REASONS: ReadonlySet<string> = new Set([
   'refusal',
 ]);
 
+/**
+ * Stop reasons that mean the answer finished, so a forced tool with no input is a real `{}`. Any
+ * other reason, a new or missing one included, leaves it an empty answer.
+ */
+export const FINISHED_STOP_REASONS: ReadonlySet<string> = new Set([
+  'tool_use',
+  'end_turn',
+  'stop_sequence',
+]);
+
+/** A forced tool's input with nothing in it. */
+const isEmptyInput = (input: object) => Object.keys(input).length === 0;
+
 /** What goes on the wire: a `FinishReason`, or the one stop that core turns into an error. */
 type WireFinishReason = FinishReason | 'schema_enforcement_failed';
 
@@ -87,7 +100,8 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
     } else if (toolUse) {
       const { input } = toolUse;
       assertForcedJsonSchemaToolInputIsObject(toolName, input);
-      text = JSON.stringify(input);
+      const unfinished = !FINISHED_STOP_REASONS.has(response.stopReason ?? '');
+      text = unfinished && isEmptyInput(input) ? '' : JSON.stringify(input);
     } else if (isRefusalStop(response.stopReason)) {
       // A refusal never calls the tool; core fails it as model_refused.
       text = '';

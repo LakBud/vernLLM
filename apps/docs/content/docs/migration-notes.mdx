@@ -37,6 +37,36 @@ Review your value. A small one that worked before, such as `1`, now recovers far
 tenth of the provider's limit is a good start. The ceiling can now be fractional. See
 [AIMD](/docs/core/rate-limiting#aimd).
 
+## 3.3.0: Gemini tool calls report `tool_calls`
+
+`meta.current.finishReason` was `stop` for a Gemini answer that called a function. It is now
+`tool_calls`, as on the other providers. Check any code that tests for `stop`.
+
+## Bedrock: an unfinished forced tool no longer returns `{}`
+
+This is about `jsonSchema` sent as a forced tool. A call without streaming returned `{}` for a tool
+with no input, even when a refusal or guardrail stopped the answer. It now fails as `model_refused`
+there. `max_tokens`, `model_context_window_exceeded` and `schema_enforcement_failed` keep their own
+errors. On any other stop reason than `tool_use`, `end_turn` and `stop_sequence` it fails as an empty
+response, which is retried and can fall back. An answer cached by an older version still reads as
+`{}`, so change the `cacheKey` of such calls.
+
+## Bedrock: `toolChoice: 'none'` no longer throws
+
+`vern-llm-bedrock` used to throw `unsupported_capability` for `toolChoice: 'none'` with tools, so a
+fallback chain moved on to the next target. Bedrock now answers that call itself, with no tools.
+Without tools, earlier tool calls and results are sent as text. See
+[Bedrock tool calling](/docs/integrations/bedrock#tool-calling).
+
+## 3.3.0: An unfinished Claude tool no longer returns `{}`
+
+This is about `jsonSchema` sent as a forced tool. A call without streaming through `fromAnthropic`
+returned `{}` for a tool with no input, even when the model refused. It now fails as `model_refused`
+there. `max_tokens`, `model_context_window_exceeded` and `schema_enforcement_failed` keep their own
+errors. On any other stop reason than `tool_use`, `end_turn` and `stop_sequence` it fails as an empty
+response, which is retried and can fall back. An answer cached by an older version still reads as
+`{}`, so change the `cacheKey` of such calls.
+
 ## 3.3.0: Settings that could never work now throw
 
 These used to be accepted and now throw `LLMError('invalid_params')`:

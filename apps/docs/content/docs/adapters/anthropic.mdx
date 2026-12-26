@@ -219,6 +219,11 @@ With `jsonSchema`, these stop reasons can fail the call:
 - `model_context_window_exceeded`: a partial answer fails with a `parse` error that is not retried,
   since the same request would fill the window again.
 
+A forced tool with no input is a `{}` answer only when the model stopped with `tool_use`,
+`end_turn` or `stop_sequence`. On `refusal` it fails as `model_refused`. `max_tokens`,
+`model_context_window_exceeded` and `schema_enforcement_failed` keep their own errors, listed above.
+On any other stop reason it fails as an empty response.
+
 A cut off answer where the forced tool never started also fails as `response_truncated`, but with
 type `api`. It is retried and falls back, and never counts toward the breaker. Where the schema is
 sent as a forced tool, a call without streaming treats JSON that happens to be complete as partial,
