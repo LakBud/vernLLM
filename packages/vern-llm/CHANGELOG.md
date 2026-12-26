@@ -1,5 +1,242 @@
 # vern-llm
 
+## 3.3.0
+
+### Minor Changes
+
+- c4856e1: What a call returns now depends on the call, never on which provider answered it.
+
+  **Breaking:** calls return text by default. `jsonMode` used to be on unless a provider had no JSON mode, so the same call gave an object from OpenAI and a string from Claude. `jsonSchema` still turns JSON on by itself, and so does `schema` on a call without `tools`. With `tools`, `schema` still needs `jsonMode: true` or `jsonSchema` next to it, where the target supports it. If you relied on the old default, add a `schema` or `jsonMode: true`, and change the `cacheKey` of cached plain calls.
+
+  - `schema` without `jsonSchema` now works on Anthropic and Bedrock, which get a JSON Schema made from it. Before, such a call threw, so a Claude fallback failed exactly when OpenAI was down. This needs Zod 4.2 or later, or another validator with a Standard JSON Schema output. Nothing is added to your prompt.
+  - Every target a call may reach is checked for its JSON mode before the first one is contacted. `jsonMode: true` alone, or a `schema` that can't be converted, throws `invalid_params`, code `unsupported_capability`, when a target has no JSON mode, and says how to fix it. Before, this only showed once that target's turn came. Other provider limits, such as `jsonSchema` with `tools` on some Bedrock models, still show only then.
+  - With a `wrap` middleware, a call sent only to a fallback no longer fails because the primary couldn't serve it.
+  - Calls with no JSON option are typed as `string`, or `string | StreamCallResult<string>` when `stream` is a `boolean` known only at runtime.
+  - `ctx.targets` shows middleware the `responseFormat` each target would be sent, since it can differ per target.
+
+- dc4825f: Breaking for an exhaustive `switch`: `LLMErrorCode` gains `schema_enforcement_failed`.
+
+  - An answer where Claude reports `stop_reason: 'schema_enforcement_failed'` now fails with that code. It is not retried, moves on to the next fallback unless a stream already sent content, never counts toward the breaker, and its tokens reach `onUsageFailure`.
+  - Claude Sonnet 5.5 and later and Mythos 5.1 and later join the models that reject a forced `tool_choice`. `jsonSchema` uses native structured output on them instead of failing with a 400, and `toolChoice: 'required'` or `{ name }` throws `unsupported_capability` before dispatch.
+  - A `jsonSchema` call that used a forced tool could resolve with a partial object when cut off, without streaming or with a `parseJson` that repairs JSON. A partial answer now fails, with the retryable `response_truncated` for `max_tokens`, and with a `parse` error that is not retried for `model_context_window_exceeded`.
+  - A cut off answer where the forced tool never started now fails as `response_truncated` with type `api`, not a missing tool error. It is retried, falls back and never counts toward the breaker.
+  - Custom clients can set `incomplete` on a choice or a `finish` chunk to report cut off structured output. Cut off output never reaches `parseJson`.
+
+  ```ts
+  try {
+    await llm.call({ userContent, jsonSchema });
+  } catch (error) {
+    if (isLLMError(error) && error.code === 'schema_enforcement_failed') {
+      // Claude could not match the schema, and no fallback was configured.
+    }
+  }
+  ```
+
+  With fallback configured and no content streamed yet, the error arrives as `fallback_exhausted`, with the code on its `attempts`. See [Migration Notes](https://vernllm.dev/docs/migration-notes).
+
+- 50b8c4d: Breaking: settings that could never work now throw `invalid_params`, and the closest reasoning setting now wins.
+
+  The constructor rejects a `client` with neither `create` nor `createStream`, a `NaN` or non numeric string in a timeout, delay or `default*` number, and a negative `defaultMaxTokens`. A call rejects a `schema` or `argumentsSchema` without `safeParse`, such as a raw ArkType, Valibot or TypeBox schema, before anything is sent. Before, an answer that had to be checked failed after it was billed, and a tool the model never called was accepted.
+
+  ```ts
+  // Before: accepted, with no timeout. Now: throws, since an unset variable gives NaN.
+  new VernLLM({ client, model, timeoutMs: Number(process.env.TIMEOUT_MS) });
+  ```
+
+  `reasoningEffort` and `budgetTokens` now resolve as one setting. A call's value beats the instance defaults, and a fallback's own default beats the primary's.
+
+  ```ts
+  const llm = new VernLLM({ client, model, defaultBudgetTokens: 30_000 });
+  // Before: Claude with a manual budget and Gemini 2.5 got 30000 tokens. Now all get effort 'low'.
+  await llm.call({ userContent, reasoningEffort: 'low' });
+  ```
+
+  With a budget default, a call's `reasoningEffort: 'high'` now asks for that effort's own budget, so on Claude models with manual thinking it can throw `thinking_budget` when `maxTokens` is not above it, as it already did without the default.
+
+  The client must be complete when it is passed in. One whose `chat` is assigned later now throws.
+
+  A Zod schema with `.meta({ id })` now works on Claude and Bedrock instead of being refused.
+
+  See [Migration Notes](https://vernllm.dev/docs/migration-notes).
+
+- 145ee4d: Middleware can now see more about a call. Everything here is optional, and existing code keeps compiling and behaving the same.
+
+  - `ctx.requestSent?.()` in `dispatch` says whether the attempt's request was handed to the client.
+  - `ctx.chainParents` lists the chains a `next.again()` rerun was started from.
+  - `CallResult.sharedMeta?.()` gives a streamed `cachedCall` join the shared call's `meta` once it is known.
+  - `captureTokenizerKey` is the `ctx.state` key where a redacting middleware puts a function that swaps its values out of content before it is recorded.
+
+  ```ts
+  import { captureTokenizerKey } from 'vern-llm';
+
+  wrap: async (request, next, ctx) => {
+    const result = await next();
+    const tokenize = ctx.state.get(captureTokenizerKey);
+    record(tokenize ? tokenize(result.value) : result.value);
+    return result;
+  };
+  ```
+
+- 94519d6: Behaviour change: a stream now keeps its `deadlineMs` until its first text or tool call, so thinking and pings count against it. It and `signal` also end a call on time.
+
+  Before, a client that ignored the signal held the call until it answered, and a keep alive ping turned `deadlineMs` off while retries kept running. Now the call, or its stream, rejects:
+
+  ```ts
+  try {
+    // Throws here when the stream has not opened by the deadline.
+    const { finalResult } = await llm.call({ userContent, stream: true, deadlineMs: 30_000 });
+    // Rejects here when it opened, but had no text or tool call by then.
+    await finalResult;
+  } catch (error) {
+    if (isLLMError(error) && error.code === 'deadline_exceeded') showTimeout();
+  }
+  ```
+
+  As after `timeoutMs`, a client that ignores the signal keeps running after its rate limit slot is freed, so `maxConcurrent` can be exceeded at the provider. Its late usage is not reported, and the usage package keeps its estimate as spend, marked unknown.
+
+  A stream that ends with no content now has the code `empty_response` and reports its usage through `onUsageFailure`. An `LLMError` from the CommonJS build is now recognized by the ES module build, so it is treated like any other `LLMError`, and retryable ones are still retried.
+
+  Existing code keeps compiling. If a model thinks for longer than your `deadlineMs`, raise it. See [Migration Notes](https://vernllm.dev/docs/migration-notes).
+
+- 4899981: Gemini thinking tokens now count in `completionTokens`, so cost and budget tracking include them.
+
+  `reasoningEffort` and `budgetTokens` now send adaptive thinking to every Claude 4.7 and later model, Haiku 5.5 included. These models reject a manual budget.
+
+  A Claude only reasoning limit (a budget below 1024 or not below `maxTokens`, or thinking with a forced tool) no longer stops a fallback chain. The error now has the code `unsupported_capability`, so the next target is tried. When every target refuses, the call throws `fallback_exhausted`.
+
+  Claude and Gemini now receive every system message. Only the first was sent before, so one added by a middleware was lost.
+
+  Tool call ids that VernLLM makes (for Gemini and compatible endpoints that send none) changed from `name#0` to the name plus a random suffix, unique across turns. The Anthropic adapter also rewrites ids in your history that Claude would reject, so a fallback to Claude in a tool conversation now works. An id that VernLLM makes is at most 40 characters, so OpenAI accepts it too.
+
+  An error that Anthropic, OpenAI or Groq sends inside a stream now has the same `type`, `status` and `code` as from a plain call. A numeric HTTP status in the error's `code`, as OpenRouter sends, is read as the status. A bad request is no longer retried or counted against the circuit breaker, and a rate limit reaches the limiter.
+
+  A stream that ends before the provider says its answer is complete now fails with
+  `LLMError('network')` and code `stream_incomplete`. Before, the partial text or tool call was
+  returned as the full answer and could be cached. It is retried and falls back when no content had
+  reached you. This covers the OpenAI compatible, Anthropic and Gemini adapters. A compatible
+  provider that never sends a `finish_reason` needs the new option:
+
+  ```ts
+  fromOpenAICompatible(client, { sendsFinishReason: false });
+  ```
+
+  `fromSnowflakeCortex` defaults it to `false`, since Cortex has been reported to leave it out.
+
+  Entries cached by an older version can still hold a partial answer, so change the `cacheKey` of cached streamed calls. See [Migration Notes](https://vernllm.dev/docs/migration-notes#330-cut-streams-fail).
+
+  Custom or test streams passed through those adapters must end with the provider's final event.
+  `fromFetch` and your own `createStream` are not checked. An exhaustive `switch` over `LLMErrorCode`
+  needs a case for the new code.
+
+- d408a35: Middleware can follow a shared `cachedCall` request after the caller that started it leaves, through the new `ctx.sharedCall?.()` on `PreDispatchContext`.
+
+  `vern-llm-usage` uses it to charge the reported or estimated cost of a request whose first caller aborted, passed its deadline or broke out of its stream while others still waited. Existing code keeps compiling and behaves the same.
+
+- fba0a9a: Behavior change: `aimd.increaseBy` is now spread over a minute of calls instead of being added on every clean release.
+
+  Before, the ceiling climbed back within seconds of a rate limit error but was lowered at most once a minute, so AIMD barely reduced 429s. Now a minute of calls at the current ceiling raises it by about `increaseBy` in total, and the ceiling can be fractional.
+
+  ```ts
+  const rateLimit = {
+    requestsPerMinute: 500,
+    aimd: { increaseBy: 50, decreaseFactor: 0.5, minCapacity: 50, maxCapacity: 1000 },
+  };
+  // Before: each success added 50
+  // Now: each success adds 50 divided by the ceiling
+  ```
+
+  Existing code keeps compiling. A small `increaseBy` now recovers much more slowly, so review it: about a tenth of the provider's limit is a good start. See [Migration Notes](https://vernllm.dev/docs/migration-notes).
+
+- 14cae5e: The circuit breaker counts a real provider failure when its retry was stopped.
+
+  A retry can be refused by the retry budget or the rate limiter, or ended by an abort or `deadlineMs`. The breaker used to count nothing then, so a provider that was fully down could keep its circuit closed, and a half open trial could stay open for the next call. It now judges the last failure the provider gave: a 503 counts once, a 400 still does not. That includes an answer an abort hides, such as a middleware `dispatch` aborting the call after the response came in. The error a call throws is unchanged.
+
+  **What changes for you:** circuits open sooner during an outage, most of all with a `retryBudget` or a short `deadlineMs`. Raise `threshold` if yours was tuned around the old behavior. When every target refused the connection and the retry budget or the rate limiter stopped the retries, the call now fails with `network_unavailable` instead of `fallback_exhausted`.
+
+- 28b1c41: Breaking: a circuit breaker setting that is `NaN`, negative or not numeric now throws `LLMError('invalid_params')` at construction.
+
+  - This covers `threshold`, `tripping.threshold`, `cooldownMs`, `cooldownBackoff.multiplier` and `cooldownBackoff.maxMs`.
+  - With `isolateByModel` too, a call admitted before the circuit opened is now ignored if it succeeds or fails after recovery, including its last retry, so a late success no longer clears newer failures.
+  - A `cooldownBackoff` function that throws or returns a bad value is logged once and `cooldownMs` is used, so the circuit can no longer stick half open or lose its cooldown.
+  - A `tripping` policy that throws, or an `onStateChange` that throws or rejects, is logged and never interrupts a state change. A failed `tripping.reset` logs that the circuit closed with its old failures, and is retried once before the next outcome.
+  - `CircuitBreaker` has a `setLogger` method. Used on its own it logs to the console.
+
+- 4899981: Half open trials are tracked per chain and target instead of per call, so every one settles.
+
+  - A breaker shared by a primary and its fallback no longer stays half open when the primary refuses connections. The failed trial counts, and the circuit reopens.
+  - A hedged call with `halfOpenProbes` of 2 or more no longer leaves the circuit half open for good.
+  - `CircuitBreakerCallContext` has a new `claim`. A custom breaker that tracks trial slots should key them by `context.claim` instead of `context.state`.
+
+  A call that is aborted, or passes its `deadlineMs`, while a fallback runs now throws `aborted` (code `deadline_exceeded` for a deadline) instead of `FallbackExhaustedError`.
+
+### Patch Changes
+
+- a65f20d: `TieredCacheAdapter` no longer copies an L2 value into L1 over a write or delete made through the same adapter while it was being read,
+  including one whose differently formatted key `resolveKey` treats as the same, and `InMemoryCacheAdapter` rejects a size it can't keep to.
+
+  ```ts
+  new InMemoryCacheAdapter(Number(process.env.CACHE_SIZE)); // unset
+  // Before: no size limit
+  // After: throws RangeError
+  ```
+
+  `new InMemoryCacheAdapter` now throws for `NaN`, a negative or a fraction, as `cache: { maxSize }` already did. 0 still stores nothing and `Infinity` still means no limit, which `cache: { maxSize: Infinity }` now accepts too. Existing code with a whole number keeps behaving the same.
+
+- d408a35: - Input that can't become a request, such as a `BigInt` or a circular object in a tool result, a tool schema or a `jsonSchema`, now throws `invalid_params`. It used to be retried and count toward the circuit breaker, so one caller could block everyone else without a single request being sent.
+  - `call()` and `cachedCall()` copy `history` and its plain object turns when they start. Pushing to the array or replacing a plain turn's `content` while a call runs no longer changes what a retry or fallback sends. The copy is shallow, so objects inside a turn are still shared.
+- ebfb58c: The in memory rate limiter no longer keeps a queued call waiting on an outdated wake up. After a refund served the call ahead of it, a call needing 0.5 seconds of refill could wait 8 seconds or time out in the queue.
+- a9557fa: Two streamed Claude cases with a `jsonSchema` now return what a plain call returns. An answer of `{}` used to fail with "Empty LLM response", and a reply with two structured output blocks failed with "Invalid JSON response". Now `{}` is returned, and the first of the two blocks. A refused or cut off answer can still give a different error code on a stream.
+
+  A forced tool with no input, or an input of `{}`, is `{}` only when the model stopped with `tool_use`, `end_turn` or `stop_sequence`. A plain call used to return `{}` after a refusal too. It now fails as `model_refused`, and other stop reasons fail as an empty response. `max_tokens`, `model_context_window_exceeded` and `schema_enforcement_failed` keep their own errors.
+
+  `fromGemini` now reports `meta.current.finishReason` as `tool_calls`, not `stop`, when the model calls a function. A blocked prompt that ends with `STOP` still reads as `refusal`.
+
+  ```ts
+  // Before: 'stop'. Now: 'tool_calls'
+  await llm.call({ userContent, tools, meta });
+  meta.current?.finishReason;
+  ```
+
+  With a forced tool, a stream no longer hits `chunkIdleTimeoutMs` while only dropped text or extra tool input is arriving.
+
+  Existing code keeps compiling. Check any code that tests for `stop` after a Gemini tool call. See [Migration Notes](https://vernllm.dev/docs/migration-notes).
+
+- d408a35: A slow or dead cache no longer ignores `signal` and `deadlineMs`, and a cache write no longer holds back an answer that already arrived.
+
+  `cachedCall` now stops waiting on `resolveKey` and `get` when the caller aborts or its deadline passes, so an already aborted call is rejected even on a cache hit. It no longer waits for `set`. While a write is pending, the same instance serves a copy of the answer as a hit for up to 5 seconds, and `deleteCache` waits for it before deleting. A write that lands later than that, after its key was deleted or written again, is removed when the adapter has `delete`, and the same instance never serves it. Existing code keeps compiling. Code that read the cache store directly right after `cachedCall` resolved may find a slow write still pending.
+
+- d408a35: A `wrap` middleware, the logger included, no longer turns an unclassified provider failure into `invalid_params` with code `middleware_threw`. An `LLMError` now reaches the caller with its own type, code, retryability and attempts. As documented, that also holds for one a `transform` or `dispatch` throws itself, so an `LLMError` of type `unknown` from there is retried and counts toward the circuit breaker. Use `invalid_params` to stop the call.
+
+  A `middlewareTimeoutMs` or middleware `timeoutMs` of `Infinity`, or past the longest timer delay, no longer times out after about 1ms, which could silently skip a middleware behind an async `enabled`. `NaN` now throws a `RangeError` at construction.
+
+- 5990948: `cachedCall` handles callers that share or overlap a request better.
+
+  - A first caller whose `reserveUsage` fails no longer fails the others. The next one reserves with `coalesced: false` and runs the request. Others now reserve once the request has started, not beside the first.
+  - A first caller that aborts or times out while its `reserveUsage` is pending no longer blocks the others. If the reservation succeeds later, it is refunded.
+  - A first caller that aborts or times out after the request started is no longer refunded while the request still answers others. It is refunded if the request fails or everyone leaves.
+  - `deleteCache` is no longer undone by a request that was running: it answers those already waiting and is not cached. Later callers start a new one.
+  - `deleteCache` also drops an answer still waiting to be written, even if the adapter has no `delete`. An answer made while a slow `delete` runs is stored after it. If the delete takes over 5 seconds, the answer is stored first and again once the delete is done.
+  - An answer cut off at the token limit (`finishReason: 'length'`) is no longer cached.
+  - `resolveKey` runs once per `cachedCall` instead of twice, or three times with a rerun.
+
+  Existing code keeps compiling. Code that counts `reserveUsage`, `refundUsage` or `resolveKey` runs will see the changes above.
+
+- 731cb32: On Gemini 2.5 Flash and Flash-Lite, `reasoningEffort: 'high'` sent a `thinkingBudget` of 32000, above their maximum of 24576, so the API rejected the call. A budget converted from `reasoningEffort` is now capped at 24576. An explicit `budgetTokens` is still sent as written.
+- 50c3c9c: With `aimd` set, the in memory rate limiter now starts inside `[minCapacity, maxCapacity]`. Before, it started at `requestsPerMinute` even outside those bounds.
+
+  ```ts
+  const rateLimit = {
+    requestsPerMinute: 1000,
+    aimd: { increaseBy: 1, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 100 },
+  };
+  // Before: starts at 1000 requests per minute
+  // Now: starts at 100
+  ```
+
+  A `requestsPerMinute` below `minCapacity` now starts at `minCapacity`, which is higher than before. Before, the first rate limit error raised the ceiling to `minCapacity` instead of lowering it. To keep the old starting rate, lower `minCapacity`. Existing code keeps compiling. See [Migration Notes](https://vernllm.dev/docs/migration-notes#330-aimd-starts-inside-its-bounds).
+
+- 9be00b5: A stream that is aborted, or whose reader leaves early, now always rejects with `aborted`. The OpenAI and Anthropic SDKs end an aborted stream without an error, so the cut off text came back as a finished answer: `cachedCall` stored it for other callers, `refundUsage` did not run, and a half open circuit closed.
+
 ## 3.2.0
 
 ### Minor Changes

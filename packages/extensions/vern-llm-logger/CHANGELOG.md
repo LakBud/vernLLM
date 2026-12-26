@@ -1,5 +1,16 @@
 # vern-llm-logger
 
+## 0.2.1
+
+### Patch Changes
+
+- eafd54e: Error grouping no longer drops the record that shows a circuit breaker change. A change that arrives after its call was recorded was lost, and is now written as its own `breaker` entry. `level` still applies, so at `warn` or `error` a successful fallback call that opened the breaker is still filtered out.
+
+  A sink, `onSummary`, enricher or dimension that keeps failing is now logged once each, instead of on every call. No code changes are needed.
+
+- 80f524b: An async `summary.onSummary` that rejects no longer crashes the process. The failure is logged once as `[VernLLM] logger: onSummary failed`, like a failing sink.
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.2.0
 
 ### Minor Changes

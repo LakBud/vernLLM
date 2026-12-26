@@ -1,5 +1,60 @@
 # vern-llm-redis
 
+## 0.5.0
+
+### Minor Changes
+
+- fba0a9a: Behavior change: `aimd.increaseBy` is now spread over a minute of calls, across every process, instead of being added on every successful release.
+
+  ```ts
+  redisRateLimit(client, {
+    requestsPerMinute: 500,
+    aimd: { increaseBy: 50, decreaseFactor: 0.5, minCapacity: 50, maxCapacity: 500 },
+  });
+  // Before: each success added 50 to the shared ceiling
+  // Now: each success adds 50 divided by the ceiling
+  ```
+
+  Existing code keeps compiling and no key needs deleting. Review your value: about a tenth of the provider's limit is a good start. During a rolling deploy, processes on the older version still raise the ceiling the old way. See the [migration notes](https://vernllm.dev/docs/integrations/redis/migration-notes).
+
+### Patch Changes
+
+- b948a10: `redisUsageStore` no longer strands budget holds.
+
+  - When ioredis reconnects and sends a `reserve` again, the amount is held once. The second hold used to stay until the budget window ended.
+  - With ioredis's own `keyPrefix` option, a hold left by a crashed process is freed once it expires. A hold stranded before or during the upgrade still lasts until its budget window ends.
+
+- 2233cb7: A `redisUsageStore` reserve that times out or fails no longer leaves its hold behind.
+
+  Before, when the client gave up on a `reserve` that Redis had run, or ran later, the amount stayed held for up to 10 minutes and later calls could be refused. The store now releases that hold, and tries again if Redis cannot be reached. Existing code keeps compiling.
+
+- 3989a91: `redisCircuitBreaker` now ignores the outcome of a call that was admitted before the circuit last opened, so a slow failure from before an outage no longer reopens a recovered circuit. This holds when Redis runs the admission check late, and each manual `open()` counts as a new opening.
+
+  It also remembers longer. A key with failures, or whose circuit has ever opened, now lasts at least a day past its cooldown, so failures spread over time are still counted and the growing cooldown is not forgotten. A rolling window longer than a day is kept for its whole length.
+
+- 1093be8: `redisCircuitBreaker` reports an open circuit as `half-open` once its cooldown has passed, like the in memory breaker. With `vern-llm-router` reading health, a target that recovered from an outage was never tried again. That includes a process that started during the outage with a clock that disagrees with Redis.
+
+  `redisRateLimit` no longer waits on a stalled Redis past the call's `signal` or `deadlineMs`. With `maxQueueMs` set, each command gets one second to answer, counted from when `maxQueueMs` runs out or from when it was sent, whichever is later. Past that the call fails with `network` and `connection_failed`, which `vern-llm` retries. Capacity granted to a call that gave up or failed is handed back once, even when Redis's reply was lost, and never to a bucket that expired or refilled since.
+
+  `redisCache` no longer stores a value JSON can't restore as it is, such as a `Date`, `Set`, `Map` or `NaN`, so a hit always matches the miss. The first skipped value is logged, to the console without its key or field, or in full to the new `logger` option. `set` no longer throws for `undefined`, a function or a symbol.
+
+- 4dc674c: `redisRateLimit` reports more accurately what it did.
+
+  - A call that found room with nobody queued ahead reports `waitedMs: 0`, so `vern-llm` no longer emits `rate_limited` for Redis round trips. A wait names a configured limit.
+  - `getState()` no longer keeps counting a slot taken by a call that then failed, timed out or was aborted, and an older reply arriving late no longer replaces newer state.
+  - With `aimd`, the stored ceiling is held inside `minCapacity` and `maxCapacity`, so lowering `maxCapacity` takes effect at once.
+
+  A `requestsPerMinute` below `aimd.minCapacity` now starts at `minCapacity`, so the first rate limit signal no longer raises the ceiling. See the [migration notes](https://vernllm.dev/docs/integrations/redis/migration-notes).
+
+- 4899981: The Redis circuit breaker tracks each half open trial by the new `context.claim`, so every trial slot is given back.
+
+  - A breaker shared by a primary and its fallback no longer stays half open when the primary refuses connections.
+  - A hedged call with `halfOpenProbes` of 2 or more no longer leaves the circuit half open for good.
+
+  This needs a `vern-llm` version that sends `claim`. With an older one, trials are tracked per call as before. Existing code keeps compiling.
+
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.4.1
 
 ### Patch Changes

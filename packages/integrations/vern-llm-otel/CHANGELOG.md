@@ -1,5 +1,16 @@
 # vern-llm-otel
 
+## 0.3.1
+
+### Patch Changes
+
+- f6385d2: The captured output message now carries the call's real finish reason, streams included. Before, a cut off or filtered answer was recorded as `stop`.
+
+  `tool_calls` is written as `tool_call` for a tool call result, and as `stop` for a plain structured answer. `guardrail` is written as `content_filter`. No code changes are needed, but a dashboard that reads this field will start to see other values.
+
+- 145ee4d: With `captureContent` and `vern-llm-guard`, captured output showed the real values the guard had redacted. It now shows the guard's tokens, and so does captured input, including for a target where `redactFor` returned `false`. Upgrade `vern-llm-guard` too. A `redact: (text) => guard.redactText(text)` added for this keeps working. Also, a cache hit or join returned after a rerun inside this middleware is no longer recorded as that attempt's output.
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.3.0
 
 ### Minor Changes

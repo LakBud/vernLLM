@@ -1,5 +1,18 @@
 # vern-llm-policy
 
+## 0.1.1
+
+### Patch Changes
+
+- 145ee4d: A streamed `cachedCall` join now gets its `policy.cross_join` event and warning when it joins before the shared stream opens, or joins a plain `cachedCall`. No code changes are needed.
+- fe8cfc7: A streamed `cachedCall` join is now checked for `policy.cross_join` when its stream ends, so the event names the target that answered. Before, a fallback after the stream opened could miss a forbidden target, or report one that never answered.
+
+  A shared stream that fails no longer reports a join, since no answer was handed over.
+
+  No code changes are needed.
+
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.1.0
 
 ### Minor Changes
