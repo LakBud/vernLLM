@@ -1,4 +1,5 @@
 import { CacheOrchestrator } from './internal/cache/cacheOrchestrator.js';
+import { readCacheScope } from './internal/cache/utils/cacheScope.utils.js';
 import { CallExecutor } from './internal/execution/callExecutor.js';
 import { type LogicalCallDependencies } from './internal/execution/logicalCall.js';
 import { runReservedLogicalCall } from './internal/execution/reservedLogicalCall.js';
@@ -575,6 +576,11 @@ export class VernLLM {
       return result;
     };
 
+    // Its own `join` when the scope cannot be read, so a `requestId` two calls were given won't do.
+    const ownJoin = globalThis.crypto.randomUUID();
+    const scopeOf = () => readCacheScope(middlewareState, ownJoin);
+    const mayStore = () => scopeOf().store;
+
     let cacheOutcome: 'hit' | 'join' | undefined;
     const onOutcome = (outcome: 'hit' | 'join') => {
       cacheOutcome = outcome;
@@ -597,6 +603,7 @@ export class VernLLM {
             let freshMeta: MetaHolder = {};
             const freshParams = {
               ...participantCacheParams,
+              mayStore,
               signal: chain.params.signal!,
               assertCanRun,
             };
@@ -628,6 +635,8 @@ export class VernLLM {
           const waitParams = {
             ...participantCacheParams,
             signal: chain.params.signal ?? participantSignal,
+            join: scopeOf().join,
+            mayStore,
             assertCanRun,
             onShared,
             onStart: (shared: SharedCallProbe) => {

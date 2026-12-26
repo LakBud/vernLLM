@@ -61,6 +61,26 @@ const shared = globalThis as {
 export const captureTokenizerKey = (shared[CAPTURE_TOKENIZER] ??=
   createStateKey('captureTokenizer'));
 
+/** Who one `cachedCall` may share with, and whether its answer may be stored. */
+export interface CacheScope {
+  join: string;
+  store: boolean;
+}
+
+const CACHE_SCOPE = Symbol.for('vern-llm.cacheScopeKey');
+const scoped = globalThis as { [CACHE_SCOPE]?: MiddlewareStateKey<() => CacheScope> };
+
+/**
+ * For a middleware under which one `cachedCall` answer must not reach every caller. It sets a
+ * function in `ctx.state` from `wrap`, before `next()`. Callers share a running request only when
+ * their `join` is equal, and an answer is stored only when `store` is `true`. It is read before
+ * joining and again before each write, so `store` may change while the call runs. If it throws or
+ * returns anything else, the answer is neither stored nor shared. `join` is never stored or
+ * reported. Every function set counts, so none loosens another. Shared by the CommonJS and ES
+ * module builds.
+ */
+export const cacheScopeKey = (scoped[CACHE_SCOPE] ??= createStateKey('cacheScope'));
+
 /** Not exported. See `stateKeyBrand`; same reasoning, distinct symbol, so the two token types can't be cross-assigned either. */
 declare const middlewareRefBrand: unique symbol;
 
@@ -92,7 +112,8 @@ export function requireRef(ref: MiddlewareRef): RequiredMiddlewareRef {
 }
 
 /**
- * Typed per call storage that middleware share values through. VernLLM never reads or writes it.
+ * Typed per call storage that middleware share values through. VernLLM never reads or writes it,
+ * but for `cacheScopeKey`: it keeps every value set there, and `get` returns them combined.
  */
 export interface MiddlewareStateBag {
   get<T>(key: MiddlewareStateKey<T>): T | undefined;
@@ -110,20 +131,57 @@ export function stateEntry<T>(key: MiddlewareStateKey<T>, value: T): MiddlewareS
   return [key, value];
 }
 
-/** A plain, `Map`-backed `MiddlewareStateBag`, optionally seeded with `entries`. Later entries win. */
+/** What every function in `set` allows together. Throws when one of them cannot be read. */
+function combineScopes(set: readonly unknown[]): () => CacheScope {
+  return () => {
+    const scopes = set.map((read) => {
+      const scope = (read as () => unknown)();
+      // Not accepted when `async`, and its rejection must not go unhandled.
+      (scope as Partial<PromiseLike<unknown>> | undefined)?.then?.(undefined, () => {});
+      const { join, store } = scope as CacheScope;
+      if (typeof join !== 'string' || typeof store !== 'boolean') throw new TypeError('scope');
+      return { join, store };
+    });
+    const joins = scopes.map((scope) => scope.join);
+    return {
+      join: joins.some(Boolean) ? JSON.stringify(joins) : '',
+      store: scopes.every((scope) => scope.store),
+    };
+  };
+}
+
+/**
+ * A plain, `Map`-backed `MiddlewareStateBag`, optionally seeded with `entries`. Later entries win,
+ * but for `cacheScopeKey`, where all of them count.
+ */
 export function createMiddlewareStateBag(
   entries?: readonly MiddlewareStateEntry[],
 ): MiddlewareStateBag {
-  const store = new Map<MiddlewareStateKey<unknown>, unknown>(entries);
+  const store = new Map<MiddlewareStateKey<unknown>, unknown>();
+  const scopes: unknown[] = [];
+  /** What `get` has returned, which adds nothing when it is set again. */
+  const combined = new WeakSet<object>();
 
-  return {
+  const bag: MiddlewareStateBag = {
     get<T>(key: MiddlewareStateKey<T>): T | undefined {
       return store.get(key) as T | undefined;
     },
     set<T>(key: MiddlewareStateKey<T>, value: T): void {
-      store.set(key, value);
+      if (key !== cacheScopeKey) {
+        store.set(key, value);
+        return;
+      }
+      if (scopes.includes(value) || combined.has(value as object)) return;
+      scopes.push(value);
+      // A copy, so one that calls what was there before does not call itself.
+      const all = combineScopes([...scopes]);
+      combined.add(all);
+      store.set(key, all);
     },
   };
+  for (const [key, value] of entries ?? []) bag.set(key, value);
+
+  return bag;
 }
 
 /** Fields every `MiddlewareContext` variant carries, regardless of `stage`. */

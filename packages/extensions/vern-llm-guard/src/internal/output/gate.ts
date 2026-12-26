@@ -1,3 +1,4 @@
+import { appliesTo } from '../scan/applies.utils.js';
 import { scan } from '../scan/scan.js';
 import { applyReplacements } from '../segments/applyReplacements.utils.js';
 import { declareJson, encodeAt } from '../segments/jsonView.utils.js';
@@ -24,7 +25,7 @@ function maskFor(input: GateInput, { span, check }: ScanFinding): string {
  * The first output check that has to refuse an answer it cannot read all of: an enforced one that
  * fails closed and would block or redact.
  */
-function unreadBy({ compiled, deps }: GateInput): CompiledCheck | undefined {
+function unreadBy({ compiled, deps, cache }: GateInput): CompiledCheck | undefined {
   return compiled.checks.find(
     (check) =>
       !check.audit &&
@@ -32,7 +33,7 @@ function unreadBy({ compiled, deps }: GateInput): CompiledCheck | undefined {
       check.action !== 'label' &&
       check.sources.has('output') &&
       // A `when` that throws has blocked the scan already.
-      check.when?.(deps.ctx) !== false,
+      appliesTo(check, deps.ctx, cache),
   );
 }
 

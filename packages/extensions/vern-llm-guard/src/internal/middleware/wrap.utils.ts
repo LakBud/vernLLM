@@ -1,7 +1,13 @@
-import { isLLMError, captureTokenizerKey, type CallResult } from 'vern-llm';
+import {
+  isLLMError,
+  captureTokenizerKey,
+  type CallResult,
+  type MiddlewareStateBag,
+} from 'vern-llm';
 
 import { guardLabelsKey } from '../../labels.js';
 import { captureTokenizer } from '../tokens/captureTokenizer.utils.js';
+import { closeScope, openScope } from './cacheScope.utils.js';
 import { refuseClassifierCall } from './classifierCall.js';
 import { createFinish } from './finish.utils.js';
 import { refuseStart, scanRequest } from './input.utils.js';
@@ -10,9 +16,13 @@ import { cancelStream, joinParallel, startParallel } from './parallel.utils.js';
 
 import type { GuardMiddleware } from '../../types/index.js';
 import type { Live } from './live.js';
+import type { SharedByRuns } from './state.js';
 
 /** What runs around one call: scan the request, the call itself, then read the answer. */
 export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wrap']> {
+  /** What each call's runs share. A rerun has a state of its own, but the same `ctx.state`. */
+  const calls = new WeakMap<MiddlewareStateBag, SharedByRuns>();
+
   return async (request, next, ctx) => {
     // One reference for the whole call, so an update in the middle changes nothing for it.
     const live = getLive();
@@ -20,10 +30,16 @@ export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wr
 
     refuseClassifierCall(ctx.state, guard);
 
-    const started = await scanRequest(live, request, ctx);
+    const runs = calls.get(ctx.state) ?? { known: [], scanning: 0 };
+    calls.set(ctx.state, runs);
+
+    const started = await scanRequest(live, request, ctx, runs);
     if ('error' in started) {
       guard.report('input scan', started.error);
-      if (!compiled.failClosed) return next();
+      if (!compiled.failClosed) {
+        closeScope(ctx.state);
+        return next();
+      }
       throw refuseStart(live, ctx, started.error);
     }
 
@@ -38,6 +54,8 @@ export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wr
     // For a middleware that records content, such as the answer with the values put back.
     const previous = ctx.state.get(captureTokenizerKey);
     ctx.state.set(captureTokenizerKey, captureTokenizer(state.tokens, previous));
+
+    openScope(ctx.state, state, live.key, inputSegments);
 
     // Unknown labels are never stored: an absent key is what policy reads as unknown.
     if (state.labels !== undefined) ctx.state.set(guardLabelsKey, Object.freeze([...state.labels]));

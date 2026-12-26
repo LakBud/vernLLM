@@ -173,3 +173,31 @@ describe('captureTokenizerKey', () => {
     expect(first.debugName).toBe('captureTokenizer');
   });
 });
+
+describe('cacheScopeKey', () => {
+  it('is one key however many copies of the package are loaded', async () => {
+    const first = (await import('../../src/index.js')).cacheScopeKey;
+    vi.resetModules();
+    const second = (await import('../../src/index.js')).cacheScopeKey;
+
+    expect(second).toBe(first);
+    expect(first.debugName).toBe('cacheScope');
+  });
+
+  it('is combined by a bag from either copy', async () => {
+    const first = await import('../../src/index.js');
+    vi.resetModules();
+    const second = await import('../../src/index.js');
+
+    for (const [bags, keys] of [
+      [first, second],
+      [second, first],
+    ] as const) {
+      const bag = bags.createMiddlewareStateBag();
+      bag.set(keys.cacheScopeKey, () => ({ join: '', store: false }));
+      bag.set(keys.cacheScopeKey, () => ({ join: '', store: true }));
+
+      expect(bag.get(bags.cacheScopeKey)!()).toEqual({ join: '', store: false });
+    }
+  });
+});

@@ -30,7 +30,10 @@ description: A check is a detector, what it is pointed at, and what to do with a
       type: 'string',
       default: 'the id',
     },
-    when: { description: 'Whether the check applies to this call.', type: '(ctx) => boolean' },
+    when: {
+      description: 'Whether the check applies to this call. Asked once per call.',
+      type: '(ctx) => boolean',
+    },
     mode: {
       description: "'audit' reports the would be effect and changes nothing.",
       type: "'enforce' | 'audit'",

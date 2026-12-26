@@ -7,7 +7,8 @@ import { requestSegments } from '../segments/requestSegments.utils.js';
 import { hasMarkable, markerFor } from '../spotlight/spotlight.js';
 import { redactionsOf } from '../tokens/redactions.utils.js';
 import { createTokenMap } from '../tokens/tokens.js';
-import { STATE, type CallState } from './state.js';
+import { failedOpen } from './cacheScope.utils.js';
+import { STATE, type CallState, type SharedByRuns } from './state.js';
 
 import type { GuardResult, Segment } from '../../types/index.js';
 import type { CallCache, ScanResult } from '../scan/types.js';
@@ -36,10 +37,12 @@ export async function scanRequest(
   live: Live,
   request: WireCallRequest,
   ctx: PreDispatchContext,
+  runs: SharedByRuns,
 ): Promise<Started | { error: unknown }> {
   const { compiled, memo, key } = live;
   let refusal: LLMError | undefined;
 
+  runs.scanning++;
   try {
     const extracted = requestSegments(request.messages, { images: compiled.images });
     const cache: CallCache = new Map();
@@ -68,6 +71,7 @@ export async function scanRequest(
       redactionsOf(scanned.findings, extracted.segments, tokens, key, compiled.mask);
     }
 
+    runs.known.push(tokens);
     const state: CallState = {
       compiled,
       memo,
@@ -75,6 +79,8 @@ export async function scanRequest(
       marked: compiled.spotlight !== undefined && hasMarkable(request.messages, compiled.spotlight),
       cache,
       tokens,
+      runs,
+      sent: [],
       inputText: extracted.segments.filter((segment): segment is Segment => !isImage(segment)),
       labels: scanned.unknown ? undefined : scanned.labels,
       input: scanned.report,
@@ -82,6 +88,7 @@ export async function scanRequest(
       redacted: 0,
       masked: 0,
       refused: false,
+      exposed: failedOpen(compiled, scanned.report.errors),
     };
     ctx.own[STATE] = state;
 
@@ -98,6 +105,8 @@ export async function scanRequest(
     return { state, inputSegments: extracted.segments, covered, recount, refusal };
   } catch (error) {
     return { error };
+  } finally {
+    runs.scanning--;
   }
 }
 

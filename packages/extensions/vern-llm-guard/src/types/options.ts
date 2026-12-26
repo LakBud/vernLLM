@@ -107,7 +107,7 @@ export interface Check {
   action?: CheckAction;
   /** The label policy sees when this check finds something. Default: the `id`. */
   label?: string;
-  /** Whether the check applies to this call. Omitted: always. */
+  /** Whether the check applies to this call, asked once per call. Omitted: always. */
   when?: (ctx: CheckContext) => boolean;
   /**
    * `redact` only: whether to redact for this attempt's target. Omitted: every target. A self hosted

@@ -5,11 +5,31 @@ description: How guard checks apply to a stored answer on a cache hit, and what 
 
 `wrap` runs on cache hits and joins, so input and output checks still apply to a stored answer.
 
-- A cache holds tokens, never the values a caller sent, and a hit cannot restore a value its caller
-  did not send
+- A target that is given tokens has its answer stored with tokens, and a hit cannot restore a value
+  its caller did not send
+- An answer is not stored when `redactFor` let a target see a value an input `redact` check found,
+  or when the guard, or an enforced input `redact` or `block` check, failed open. A fallback or a
+  rerun to such a target counts too. Each of those calls is paid for, unless it joined a running
+  request with the same values
+- When that can happen, callers share a running request only when they sent the same values
+- An input `redact` or `block` check whose detector has `callView: true` is asked again for each
+  attempt and may change its mind, so callers share a running request only when all the guard reads
+  in theirs is equal
+- An answer is not stored while another run of the same call, such as a hedge outside the guard, is
+  still being scanned. With a detector slower than the hedge delay, that can be most calls
+- `audit`, `label` and `parallel` checks, a check whose `when` says no, and roles a check does not
+  read, hold nothing back
+- A value that another transform adds is kept out of the cache only when a `redact` check finds it.
+  A caller sharing the running request can still receive it, and a transform placed after the guard
+  is not checked at all
 - Findings are remembered per text in a per call cache and in a memo per instance
   (`memo: { max }`, or `false`)
 - The memo holds offsets and kinds, never text. It is keyed by `version`, so changing the checks
   starts a new one
 - A [hosted detector](/docs/extensions/guard/features/hosted-detectors) keeps its own cache of labels
   and offsets per source and text, so a text goes to its provider once
+
+<Callout type="warn">
+  Answers that an older version stored with real values stay until they expire, so clear that cache
+  after upgrading.
+</Callout>

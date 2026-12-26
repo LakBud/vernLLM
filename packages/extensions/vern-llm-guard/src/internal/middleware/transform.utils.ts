@@ -4,6 +4,7 @@ import { applyReplacements } from '../segments/applyReplacements.utils.js';
 import { requestSegments } from '../segments/requestSegments.utils.js';
 import { hasMarkable, spotlight } from '../spotlight/spotlight.js';
 import { redactionsOf } from '../tokens/redactions.utils.js';
+import { failedOpen } from './cacheScope.utils.js';
 import { STATE, redactsFor, type CallState } from './state.js';
 
 import type { GuardMiddleware } from '../../types/index.js';
@@ -29,6 +30,7 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
       );
     }
 
+    state.runs.scanning++;
     try {
       const extracted = requestSegments(request.messages, { images: state.compiled.images });
       const scanned = await scan(state.compiled, extracted.segments, state.cache, {
@@ -38,6 +40,8 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
         deadlineAt: ctx.deadlineAt,
         only: state.compiled.serial,
       });
+
+      if (failedOpen(state.compiled, scanned.report.errors)) state.exposed = true;
 
       // Whatever is found here was added after policy decided, so it cannot change the labels.
       state.input.late += scanned.fresh;
@@ -65,7 +69,11 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
         state.tokens,
         key,
         state.compiled.mask,
-        (check) => redactsFor(check, ctx),
+        (check) => {
+          const redacts = redactsFor(check, ctx);
+          if (!redacts) state.exposed = true;
+          return redacts;
+        },
       );
 
       let messages = request.messages;
@@ -73,6 +81,7 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
         state.redacted += replacements.length;
         messages = applyReplacements(messages, extracted, replacements);
       }
+      state.sent.push(messages);
       // After redaction, which finds values by their position in the text as it was sent.
       if (state.compiled.spotlight !== undefined && state.marker !== undefined) {
         // Text another transform added is marked too, so an answer may echo the marker.
@@ -84,10 +93,15 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
       if (state.refused) throw error;
 
       guard.report('transform', error);
-      if (!state.compiled.failClosed) return {};
+      if (!state.compiled.failClosed) {
+        state.exposed = true;
+        return {};
+      }
 
       state.refused = true;
       throw contentBlocked(state.compiled.version, 'input', undefined, [], true);
+    } finally {
+      state.runs.scanning--;
     }
   };
 }

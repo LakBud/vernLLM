@@ -2,17 +2,28 @@ import type { OutputReport, PhaseReport, Segment } from '../../types/index.js';
 import type { CompiledCheck, CompiledChecks } from '../../types/resolvedConfig.js';
 import type { CallCache, Memo } from '../scan/types.js';
 import type { TokenMap } from '../tokens/tokens.js';
-import type { AttemptContext } from 'vern-llm';
+import type { AttemptContext, WireCallRequest } from 'vern-llm';
 
 /** The key of this guard's state in `ctx.own`, shared by `wrap` and every `transform` of a call. */
 export const STATE = 'state';
 
-/** What `wrap` and the `transform` of each attempt share for one call. */
+/** What every run of one call shares, reruns included. */
+export interface SharedByRuns {
+  /** The tokens of each run whose request was scanned. */
+  known: TokenMap[];
+  /** Scans of a request or an attempt that have not ended, so may still find a value. */
+  scanning: number;
+}
+
+/** What `wrap` and the `transform` of each attempt share for one run of a call. */
 export interface CallState {
   compiled: CompiledChecks;
   memo: Memo | undefined;
   cache: CallCache;
   tokens: TokenMap;
+  runs: SharedByRuns;
+  /** What each attempt of this run sent, after redaction. */
+  sent: WireCallRequest['messages'][];
   /** The request's text as the caller sent it, which an output check with `call` reads. */
   inputText: readonly Segment[];
   labels: readonly string[] | undefined;
@@ -30,6 +41,8 @@ export interface CallState {
   masked: number;
   /** Set when this guard refused the call from `transform`. */
   refused: boolean;
+  /** A target was given a guarded value, or may have been. */
+  exposed: boolean;
 }
 
 export function redactsFor(check: CompiledCheck, ctx: AttemptContext): boolean {
