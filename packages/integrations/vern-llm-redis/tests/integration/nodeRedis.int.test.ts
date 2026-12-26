@@ -10,6 +10,7 @@ import {
   connect,
   connectNodeRedis,
   expectNearInstant,
+  trackReplies,
   uniquePrefix,
   waitForSubscribers,
   waitUntil,
@@ -37,20 +38,21 @@ describe('fromNodeRedis, real Redis', () => {
 
   it('redisCircuitBreaker ignores a failure from before the circuit last opened', async () => {
     const keyPrefix = uniquePrefix('cb');
-    const breaker = redisCircuitBreaker(fromNodeRedis(client), {
+    const redis = trackReplies(fromNodeRedis(client));
+    const breaker = redisCircuitBreaker(redis.client, {
       threshold: 1,
       pollIntervalMs: 0,
       keyPrefix,
     });
     const context = callContext();
     breaker.assertClosed('m', context);
-    // Lets the check answer, which dates the admission.
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    // The check's answer dates the admission.
+    await redis.replied();
 
     breaker.open!('m');
     breaker.close!('m');
     breaker.recordFailure('m', context);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await redis.replied();
 
     expect(await breaker.readState!('m')).toBe('closed');
     breaker.dispose();

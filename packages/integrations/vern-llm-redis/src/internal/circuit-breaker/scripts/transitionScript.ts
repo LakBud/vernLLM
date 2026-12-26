@@ -6,10 +6,12 @@
  * code, admitted. See the circuit breaker docs for how trials, leases and versions work.
  *
  * `since` is the version at which the circuit last opened, or closed by its trials. An outcome of a
- * call admitted before it is late and changes nothing. A manual `close` leaves it, so as in core a
- * trial that fails afterwards counts. Versions order this without any process's clock. A key
- * with failures or a past open is kept a day past its cooldown, so a quiet spell forgets neither
- * a count nor the backoff, and the TTL is capped at a value PEXPIRE accepts.
+ * call admitted before it is late and changes nothing. A repeated manual `open` moves it, as each
+ * one does in core. A manual `close` leaves it, so a trial that fails afterwards counts. Versions
+ * order this without any process's clock. A key with failures or a past open is kept a day past
+ * its cooldown, so a quiet spell forgets neither a count nor the backoff, and the TTL is capped at
+ * a value PEXPIRE accepts. A past open is read from `openedAt`, which keys written before `since`
+ * existed also hold.
  *
  * Notes on the Lua, kept here since a comment inside the string ships in the bundle:
  * - `clearAux` drops the rolling window and breakdown fields.
@@ -233,7 +235,7 @@ elseif outcome == 'close' then
   closeCircuit()
 end
 
-if from ~= state then
+if from ~= state or outcome == 'open' then
   ver = math.max(ver + 1, now)
   if state ~= 'half-open' and outcome ~= 'close' then since = ver end
 end
@@ -244,7 +246,7 @@ redis.call('HSET', key,
   'reopen', reopen, 'cooldown', cooldown, 'ver', ver, 'since', since)
 
 local keep = math.max(cooldownBase * 4, leaseMs * 2, rollWindow,
-  (failures > 0 or since > 0) and cooldown + 86400000 or 0)
+  (failures > 0 or openedAt > 0) and cooldown + 86400000 or 0)
 redis.call('PEXPIRE', key, math.ceil(math.min(keep, 1e15)))
 
 if from ~= state then

@@ -85,14 +85,19 @@ again through `prepare`.
 
 As in core, the outcome of a call admitted before the circuit last opened is ignored: a slow failure
 from before an outage does not reopen a recovered circuit, and a slow success does not clear newer
-failures. Once the trials close a circuit, Redis also ignores a call that was admitted while it was
-open or half-open, by a process that had not heard or with a trial slot since reclaimed. Redis orders
-this itself, so it holds across processes whatever their clocks say.
+failures. Each manual `open()` is a new opening, even on a circuit that is already open. Once the
+trials close a circuit, Redis also ignores a call that was admitted while it was open or half-open, by
+a process that had not heard or with a trial slot since reclaimed. Redis orders this itself, so it
+holds across processes whatever their clocks say.
 
-An outcome is sent when it is recorded and never waits for the admission check. Redis dates a call by
-its reply to that check. A call always counts if it has no context, if that reply had not arrived when
-its outcome was recorded or the check failed, or if Redis has lost the key and the circuit has not
-opened since.
+An outcome is sent when it is recorded and never waits for the admission check. The reply to that
+check dates the call. A check that Redis runs late, for example after a reconnect, does not move the
+call past an opening that happened after the check was sent.
+
+This filter is skipped for a call with no context, a call whose check was still pending or had failed
+when its outcome was recorded, and a call Redis has no record to compare against, because it lost the
+key and the circuit has not opened since. These outcomes still follow the trial token rules: while
+half-open, a call with a context counts only if it holds a slot of the current trial.
 
 ## How long state is kept
 

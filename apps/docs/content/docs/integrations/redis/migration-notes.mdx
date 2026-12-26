@@ -21,7 +21,13 @@ older version keep using the stored ceiling as it is.
 `redisCircuitBreaker` keys used to expire after two minutes of silence with the default options. A
 key with failures, or whose circuit has ever opened, now lasts at least a day past its
 cooldown, see [How long state is kept](/docs/integrations/redis/features/circuit-breaker#how-long-state-is-kept).
-Failures you expected to be forgotten now add up until a success resets them.
+A key an older version opened gets the longer expiry the first time an upgraded process writes to it,
+as long as it has not already expired.
+
+Failures you expected to be forgotten may now still count:
+
+- **Consecutive tripping:** they add up until a success resets the count.
+- **Rolling window:** a success does not remove them. They count until they leave the window.
 
 Old and new processes can share keys during a rolling deploy. Until every process is upgraded, an old
 one can still shorten a key's expiry and count a late outcome.

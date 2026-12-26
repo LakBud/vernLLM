@@ -7,6 +7,7 @@ import {
   type LLMErrorCode,
 } from 'vern-llm';
 
+import { admittedVersion } from './internal/circuit-breaker/calls/admission.utils.js';
 import { claimOf, createPermits } from './internal/circuit-breaker/calls/permits.utils.js';
 import { createRefresher, needsRefresh } from './internal/circuit-breaker/calls/prepare.utils.js';
 import {
@@ -84,7 +85,7 @@ export interface RedisCircuitBreakerAdapter extends CircuitBreakerAdapter {
   dispose(): void;
 }
 
-/** One `assertClosed`'s check. `version` stays unset unless it answers. */
+/** One `assertClosed`'s check. `version`, the one the call was admitted at, stays unset unless it answers. */
 interface Admission {
   key: string;
   version?: number;
@@ -219,7 +220,7 @@ export function redisCircuitBreaker(
   if (!options.subscriber) poller.start();
 
   /**
-   * What each admitted call's own check reported, so its outcome can be told apart from one of a
+   * What each admitted call's own check established, so its outcome can be told apart from one of a
    * later open. Kept after the outcome, since a caller may record several.
    */
   const admissions = new WeakMap<object, Admission>();
@@ -230,9 +231,14 @@ export function redisCircuitBreaker(
     grant: boolean,
   ) => {
     const admission: Admission = { key: keyFor(model) };
+    const known = local.get(admission.key).version;
+    const sentAt = performance.now();
     const sent = run('assertClosed transition', model, 'check', context, {
       grant,
-      seen: (version) => (admission.version = version),
+      seen(reply, earlier) {
+        const heard = Math.max(known, earlier);
+        admission.version = admittedVersion(reply, heard, performance.now() - sentAt);
+      },
     });
     return [admission, sent] as const;
   };
