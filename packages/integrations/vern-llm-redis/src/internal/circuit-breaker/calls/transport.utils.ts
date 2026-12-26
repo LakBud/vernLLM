@@ -20,6 +20,13 @@ export interface TransitionOptions {
   code?: string;
   /** Whether a 'check' may win a half-open trial slot. Default true. */
   grant?: boolean;
+  /** The version at the call's admission, for an outcome. */
+  admitted?: number;
+  /**
+   * Told the reply before any user callback runs, with the newest version an earlier reply for the
+   * key carried. Replies arrive in the order commands were sent.
+   */
+  seen?: (reply: { version: number; serverNow: number }, earlier: number) => void;
 }
 
 /** Told after every transition whether Redis answered with a usable reply, and when one stalls. */
@@ -64,6 +71,8 @@ export function createTransitionRunner(deps: {
 }): TransitionRunner {
   const { redis, config, local, log, notify, reachability, stallMs } = deps;
   const { isolateByModel, keyPrefix, channel } = config;
+  /** The newest version this process's own commands have been told, per key. */
+  const replied = new Map<string, number>();
 
   async function transition(
     model: string | undefined,
@@ -95,6 +104,7 @@ export function createTransitionRunner(deps: {
             grant: opts.grant !== false,
             code: opts.code ?? '',
             rand: Math.random(),
+            admitted: opts.admitted ?? 0,
           }),
         ),
       );
@@ -106,6 +116,9 @@ export function createTransitionRunner(deps: {
       clearTimeout(stall);
     }
     reachability.up();
+    const earlier = replied.get(key) ?? 0;
+    replied.set(key, Math.max(earlier, result.version));
+    opts.seen?.(result, earlier);
 
     return applyObservation(local, key, {
       from: result.from,

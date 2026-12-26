@@ -5,10 +5,12 @@ import { redisCircuitBreaker } from '../../src/circuitBreaker.js';
 import { fromNodeRedis, fromNodeRedisSubscriber } from '../../src/clients/nodeRedis.js';
 import { redisRateLimit } from '../../src/rateLimit.js';
 import { redisRetryBudget } from '../../src/retryBudget.js';
+import { callContext } from '../breakerHelpers.js';
 import {
   connect,
   connectNodeRedis,
   expectNearInstant,
+  trackReplies,
   uniquePrefix,
   waitForSubscribers,
   waitUntil,
@@ -32,6 +34,29 @@ describe('fromNodeRedis, real Redis', () => {
 
   afterEach(async () => {
     await client.quit();
+  });
+
+  it('redisCircuitBreaker ignores a failure from before the circuit last opened', async () => {
+    const keyPrefix = uniquePrefix('cb');
+    const redis = trackReplies(fromNodeRedis(client));
+    const breaker = redisCircuitBreaker(redis.client, {
+      threshold: 1,
+      pollIntervalMs: 0,
+      keyPrefix,
+    });
+    const context = callContext();
+    breaker.assertClosed('m', context);
+    // The check's answer dates the admission.
+    await redis.replied();
+
+    breaker.open!('m');
+    breaker.close!('m');
+    breaker.recordFailure('m', context);
+    await redis.replied();
+
+    expect(await breaker.readState!('m')).toBe('closed');
+    breaker.dispose();
+    await client.del(keyPrefix);
   });
 
   it('redisCache stores and retrieves a value round trip through the translated set/get calls', async () => {
