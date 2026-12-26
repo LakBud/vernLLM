@@ -135,6 +135,7 @@ export {
   type MiddlewareCapabilities,
   type MiddlewareStateKey,
   createStateKey,
+  captureTokenizerKey,
   type MiddlewareRef,
   createMiddlewareRef,
   type RequiredMiddlewareRef,

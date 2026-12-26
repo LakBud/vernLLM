@@ -123,6 +123,9 @@ a real answer yet. Read `result.meta` after `next()` resolves for what actually 
 `ctx.targets` lists what this `wrap` may choose from. See
 [Choosing the order per call](/docs/core/provider-fallback#choosing-the-order-per-call).
 
+On a streamed `cachedCall` join, `result.sharedMeta?.()` gives the shared call's `meta` once it
+is known. Read it after the stream's `finalResult` resolves.
+
 A `wrap` with `reruns: true` also gets `next.again()`. See [Running a chain again](#running-a-chain-again).
 
 A `wrap` that never calls `next()` short-circuits the real call, and every middleware nested inside
@@ -171,6 +174,9 @@ fails the attempt with `LLMError('invalid_params')`, code `middleware_threw`, an
 A throw before `next()` also fails it, classified by rules 1 and 2 of
 [Error handling](#error-handling). Once `next()` was called, the provider's outcome stands: a throw is logged, and a
 swallowed rejection still fails the attempt. Like `wrap`, it has no timeout of its own.
+
+`ctx.requestSent?.()` says whether this attempt's request was handed to the client. It is `false`
+before `next()`, and stays `false` when the call was aborted or passed its deadline first.
 
 ### `enabled`
 
@@ -368,6 +374,25 @@ state it doesn't share with anyone else. It is the same object for every hook of
 retries included, so a value set in `wrap` is there in `transform` and `onEvent`. The next call
 starts empty. With [`next.again()`](#running-a-chain-again), middleware inside the rerunning `wrap`
 get one `ctx.own` per chain, and middleware outside it keep one for the call.
+
+### `captureTokenizerKey`
+
+A middleware that redacts, such as `vern-llm-guard`, puts a function under this key for one that
+records content. It takes an answer or a request's messages and returns a copy with the redacted
+values swapped out. Apply it to anything you record, and record nothing of it if it throws:
+
+```ts title="capture-tokenizer.ts"
+import { captureTokenizerKey } from 'vern-llm';
+
+wrap: async (request, next, ctx) => {
+  const result = await next();
+  const tokenize = ctx.state.get(captureTokenizerKey);
+  record(tokenize ? tokenize(result.value) : result.value);
+  return result;
+};
+```
+
+For a stream, pass it what `finalResult` resolves to.
 
 <Callout type="info">
   See [Middleware](/docs/customization/middleware) for `createStateKey`, `createMiddleware`, and
@@ -662,6 +687,8 @@ const rerunOnce: VernLLMMiddleware = {
 - **`chain`** is absent for the main chain and 1 and up for the others, on `ctx`, events and
   `CallMeta`. Middleware inside the rerunning `wrap` get one `ctx.own` per chain; middleware outside it
   keep one `ctx.own` for the call, in every hook. `ctx.state` is shared by every chain.
+- **`ctx.chainParents`** lists the chains a rerun was started from, nearest first, such as `[2, 0]`
+  for a rerun of rerun 2. It is absent on the main chain.
 - **Usage per chain.** Each chain reserves and refunds with `reserveUsage` and `refundUsage` like a
   call of its own, and `onUsage` fires once per chain that got a response. A stream chain cancelled
   mid way reports nothing, though the provider may have billed its input.

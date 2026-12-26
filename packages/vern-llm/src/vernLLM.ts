@@ -654,6 +654,9 @@ export class VernLLM {
           // The shared chain may not have a `meta` yet, so the joined stream is noted here.
           if (cacheOutcome === 'join' && restCallParams.stream) {
             noteContent(value as object, contentGate(metaHolder).promise);
+            const holder = metaHolder;
+            const sharedMeta = () => holder.current;
+            return { value, meta: holder.current, cache: cacheOutcome, sharedMeta };
           }
 
           return cacheOutcome

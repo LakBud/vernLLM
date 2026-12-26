@@ -14,12 +14,12 @@ export function createContentCapture(capture: ResolvedCapture, guard: Guard): Co
   return {
     decide: (ctx, request, span) => decideCapture(capture, ctx, request, span, guard),
 
-    captureInput(span, request) {
+    captureInput(span, request, tokenize) {
       // Checked on the span being written to, because a custom sampler can decide differently
       // for the call span and each attempt span.
       if (!span.isRecording()) return;
 
-      const input = serializeInput(request, capture, guard);
+      const input = serializeInput(request, { ...capture, tokenize }, guard);
       const attributes: Attributes = {};
       if (input.inputMessages !== undefined) attributes[ATTR.inputMessages] = input.inputMessages;
       if (input.systemInstructions !== undefined) {
@@ -31,10 +31,10 @@ export function createContentCapture(capture: ResolvedCapture, guard: Guard): Co
       span.setAttributes(attributes);
     },
 
-    captureOutput(span, value, finishReason) {
+    captureOutput(span, value, finishReason, tokenize) {
       if (!capture.output || !span.isRecording()) return;
 
-      const output = serializeOutput(value, capture, guard, finishReason);
+      const output = serializeOutput(value, { ...capture, tokenize }, guard, finishReason);
       if (output !== undefined) span.setAttribute(ATTR.outputMessages, output);
     },
   };

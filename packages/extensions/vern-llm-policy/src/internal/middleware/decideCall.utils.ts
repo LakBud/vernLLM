@@ -7,7 +7,7 @@ import { targetFacts } from '../facts/targetFacts.utils.js';
 import type { Decision } from '../../types/index.js';
 import type { EvaluatedTarget } from '../../types/resolvedConfig.js';
 import type { Live } from './live.js';
-import type { PreDispatchContext, WireCallRequest } from 'vern-llm';
+import type { CallResult, PreDispatchContext, WireCallRequest } from 'vern-llm';
 
 /** Decides one call. `failed` means the policy itself broke, which `onError` then settles. */
 export function decideCall(
@@ -76,10 +76,11 @@ export function warnRuleErrors(live: Live, decision: Decision): void {
 
 /** The rule that removed the target a `cachedCall` join was answered by, if any. */
 export function joinedRemoved(
-  result: { cache?: string; meta?: { provider?: string } },
+  result: Pick<CallResult, 'cache' | 'meta' | 'sharedMeta'>,
   decision: Decision,
 ): { target: string; rule: string } | undefined {
-  const answered = result.meta?.provider;
+  // A streamed join that landed before the shared stream opened has no `meta` of its own.
+  const answered = (result.meta ?? result.sharedMeta?.())?.provider;
   if (result.cache !== 'join' || answered === undefined) return undefined;
   if (!Object.hasOwn(decision.removed, answered)) return undefined;
   return { target: answered, rule: decision.removed[answered]! };

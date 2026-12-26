@@ -11,8 +11,17 @@ import type { CallResult, FinishReason, PreDispatchContext, WireCallRequest } fr
 export interface ContentCapture {
   /** Decides once per call whether content is recorded for it. Must fail closed. */
   decide(ctx: PreDispatchContext, request: Readonly<WireCallRequest>, span: Span): boolean;
-  captureInput(span: Span, request: Readonly<WireCallRequest>): void;
-  captureOutput(span: Span, value: unknown, finishReason?: FinishReason): void;
+  captureInput(
+    span: Span,
+    request: Readonly<WireCallRequest>,
+    tokenize?: (text: string) => string,
+  ): void;
+  captureOutput(
+    span: Span,
+    value: unknown,
+    finishReason?: FinishReason,
+    tokenize?: (text: string) => string,
+  ): void;
 }
 
 export interface TrackerDeps {

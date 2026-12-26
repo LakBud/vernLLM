@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import {
   fromAnthropic,
@@ -160,5 +160,16 @@ describe('package entrypoint exports', () => {
     expect(assertCreateOptions).toBeDefined();
     expect(assertBreakerAdapter).toBeDefined();
     expect(assertBreakerContext).toBeDefined();
+  });
+});
+
+describe('captureTokenizerKey', () => {
+  it('is one key however many copies of the package are loaded', async () => {
+    const first = (await import('../../src/index.js')).captureTokenizerKey;
+    vi.resetModules();
+    const second = (await import('../../src/index.js')).captureTokenizerKey;
+
+    expect(second).toBe(first);
+    expect(first.debugName).toBe('captureTokenizer');
   });
 });

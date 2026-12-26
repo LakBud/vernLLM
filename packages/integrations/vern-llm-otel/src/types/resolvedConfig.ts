@@ -14,6 +14,8 @@ export interface ResolvedCapture {
   toolDefinitions: boolean;
   maxLength: number;
   redact: ((text: string) => string) | undefined;
+  /** Set for one capture, from another middleware. Runs before `redact`, and its throw escapes. */
+  tokenize?: (text: string) => string;
   when: ((ctx: PreDispatchContext, request: Readonly<WireCallRequest>) => boolean) | undefined;
   /** False when every group is off, so nothing is ever recorded and `when` is never consulted. */
   anyGroup: boolean;

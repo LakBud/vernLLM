@@ -46,6 +46,21 @@ export function createStateKey<T>(debugName: string): MiddlewareStateKey<T> {
   return createIdentityToken(debugName) as MiddlewareStateKey<T>;
 }
 
+const CAPTURE_TOKENIZER = Symbol.for('vern-llm.captureTokenizerKey');
+const shared = globalThis as {
+  [CAPTURE_TOKENIZER]?: MiddlewareStateKey<(value: unknown) => unknown>;
+};
+
+/**
+ * A function a middleware that redacts puts in `ctx.state`, for one that records content. It takes
+ * content, such as a text, an answer or messages, and returns a copy with the redacted values
+ * swapped out. It may rewrite any string or key in it, so pass content rather than a structure
+ * whose names must survive. Call it before recording, and record nothing of that content if it
+ * throws. Shared by the CommonJS and ES module builds.
+ */
+export const captureTokenizerKey = (shared[CAPTURE_TOKENIZER] ??=
+  createStateKey('captureTokenizer'));
+
 /** Not exported. See `stateKeyBrand`; same reasoning, distinct symbol, so the two token types can't be cross-assigned either. */
 declare const middlewareRefBrand: unique symbol;
 
@@ -156,6 +171,9 @@ export interface MiddlewareContextBase {
 
   /** Absent for the main chain, 1 and up for chains started with `next.again()`. */
   chain?: number;
+
+  /** The chains a rerun was started from, nearest first, ending at 0. Absent on the main chain. */
+  chainParents?: readonly number[];
 }
 
 /**
@@ -177,6 +195,12 @@ export interface AttemptContext extends MiddlewareContextBase {
    * 1.
    */
   attempt: number;
+
+  /**
+   * Set for `dispatch` only. Whether this attempt's request was handed to the client, read when you
+   * need it. `false` before `next()`, and stays `false` when the call was aborted first.
+   */
+  requestSent?(): boolean;
 }
 
 /**
@@ -286,6 +310,11 @@ export interface CallResult<T = unknown> {
    * returns, for streams too.
    */
   cache?: 'hit' | 'join';
+  /**
+   * Set for a streamed join. The shared call's `meta` as it now stands, for when `meta` was not
+   * known at the join. Who answered is settled once the stream's `finalResult` resolves.
+   */
+  sharedMeta?(): CallMeta | undefined;
 }
 
 /** Options for `wrap`'s `next()` and `next.again()`. */
