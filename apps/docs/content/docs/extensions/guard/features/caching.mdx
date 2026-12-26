@@ -9,11 +9,14 @@ description: How guard checks apply to a stored answer on a cache hit, and what 
   its caller did not send
 - An answer is not stored when `redactFor` let a target see a value an input `redact` check found,
   or when the guard, or an enforced input `redact` or `block` check, failed open. A fallback or a
-  rerun to such a target counts too. Each of those calls is paid for
+  rerun to such a target counts too. Each of those calls is paid for, unless it joined a running
+  request with the same values
 - When that can happen, callers share a running request only when they sent the same values
-- `audit`, `label` and `parallel` checks, and roles a check does not read, hold nothing back
-- A value that another transform adds is kept out of the cache, but a caller sharing the running
-  request can still receive it, and a transform placed after the guard is not checked at all
+- `audit`, `label` and `parallel` checks, a check whose `when` says no, and roles a check does not
+  read, hold nothing back
+- A value that another transform adds is kept out of the cache only when a `redact` check finds it.
+  A caller sharing the running request can still receive it, and a transform placed after the guard
+  is not checked at all
 - Findings are remembered per text in a per call cache and in a memo per instance
   (`memo: { max }`, or `false`)
 - The memo holds offsets and kinds, never text. It is keyed by `version`, so changing the checks

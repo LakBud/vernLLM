@@ -279,6 +279,63 @@ describe.each([false, true])('a target that is given the real value (stream: %s)
     expect(answers[1]).toBe('got hello');
   });
 
+  it("asks a check's `when` once per call, so an attempt cannot skip what was found", async () => {
+    const asked: boolean[] = [];
+    // Yes the first time, no from then on.
+    const when = () => asked.push(asked.length === 0) === 1;
+    const { first, second, stored } = await twice([pii({ redactFor: undefined, when })], stream);
+
+    expect(first).toBe('got mail jane@acme.com');
+    expect(second).not.toContain('jane@acme.com');
+    expect(stored).not.toContain('jane@acme.com');
+    // One for each of the two calls.
+    expect(asked).toHaveLength(2);
+  });
+
+  it("keeps the answer of a check's `when` for a rerun by another middleware", async () => {
+    const rerun: VernLLMMiddleware = {
+      name: 'rerun',
+      position: -200,
+      reruns: true,
+      wrap: async (_request, next) => {
+        await read((await next()).value);
+        return next.again!();
+      },
+    };
+    let asked = 0;
+    const when = () => ++asked === 1;
+    const { first, second, stored } = await twice([pii({ redactFor: undefined, when })], stream, {
+      extra: [rerun],
+    });
+
+    expect(first).toBe('got mail jane@acme.com');
+    expect(second).not.toContain('jane@acme.com');
+    expect(stored).not.toContain('jane@acme.com');
+    // One for each of the two calls.
+    expect(asked).toBe(2);
+  });
+
+  it('leaves a check out of the whole call when its `when` said no first', async () => {
+    const seen: string[] = [];
+    let asked = 0;
+    const checks = [
+      pii({
+        redactFor: undefined,
+        onError: 'open',
+        when: () => ++asked > 1,
+        detect: (texts) => {
+          seen.push(...texts.map(String));
+          throw new Error('down');
+        },
+      }),
+    ];
+    const { answers } = await together(checks, ['hello'], stream);
+
+    expect(answers).toEqual(['got hello']);
+    expect(asked).toBe(1);
+    expect(seen).toEqual([]);
+  });
+
   it('still shares between callers with no guarded value', async () => {
     const { sent } = await together([pii()], ['hello', 'hi'], stream);
 

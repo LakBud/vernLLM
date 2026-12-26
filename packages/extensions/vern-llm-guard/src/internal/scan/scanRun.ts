@@ -2,6 +2,7 @@ import { errorName } from '../errors.utils.js';
 import { isImage } from '../segments/isImage.utils.js';
 import { jsonViewOf, type JsonView } from '../segments/jsonView.utils.js';
 import { isThenable } from '../thenable.utils.js';
+import { appliesTo } from './applies.utils.js';
 import { segmentKey, toSource, toSpans } from './spans.utils.js';
 import { tally } from './tally.utils.js';
 import { budgetFor, withTimeout } from './timeout.utils.js';
@@ -79,11 +80,9 @@ export class ScanRun {
   /** Whether the check is not asked: not wanted by the caller, or its own `when` says no. */
   private isLeftOut(check: CompiledCheck): boolean {
     if (this.deps.only !== undefined && !this.deps.only.has(check.id)) return true;
-    if (check.when === undefined) return false;
-
     // Skipped by its own `when` counts as ran, and found nothing.
     try {
-      return !check.when(this.deps.ctx);
+      return !appliesTo(check, this.deps.ctx, this.cache);
     } catch (error) {
       this.fail(check, error);
       return true;
