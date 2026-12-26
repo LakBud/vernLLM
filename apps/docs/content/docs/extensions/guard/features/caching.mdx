@@ -15,6 +15,8 @@ description: How guard checks apply to a stored answer on a cache hit, and what 
 - An input `redact` or `block` check whose detector has `callView: true` is asked again for each
   attempt and may change its mind, so callers share a running request only when all the guard reads
   in theirs is equal
+- An answer is not stored while another run of the same call, such as a hedge outside the guard, is
+  still being scanned. With a detector slower than the hedge delay, that can be most calls
 - `audit`, `label` and `parallel` checks, a check whose `when` says no, and roles a check does not
   read, hold nothing back
 - A value that another transform adds is kept out of the cache only when a `redact` check finds it.

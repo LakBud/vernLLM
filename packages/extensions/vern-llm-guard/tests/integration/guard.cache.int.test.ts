@@ -417,6 +417,58 @@ describe.each([false, true])('a target that is given the real value (stream: %s)
     expect(JSON.stringify(written)).not.toContain('jane@acme.com');
   });
 
+  it.each([
+    ["the first run's request", 0],
+    ["the first run's attempt", 3],
+  ])('is kept out when a rerun answers while %s is still scanned', async (_name, slow) => {
+    let answered!: () => void;
+    const rerunAnswered = new Promise<void>((resolve) => {
+      answered = resolve;
+    });
+    let asked = 0;
+    // Only the slow scan finds the value, once the rerun's answer has been handed over.
+    const detect: Detector = Object.assign(
+      async (segments: Parameters<Detector>[0]) => {
+        if (asked++ !== slow) return [];
+        await rerunAnswered;
+        return segments.map((_segment, segment) => ({ segment, start: 5, end: 18 }));
+      },
+      { callView: true as const },
+    );
+    const racing: VernLLMMiddleware = {
+      name: 'racing',
+      position: -200,
+      reruns: true,
+      wrap: async (_request, next) => {
+        const first = next();
+        await read((await next.again!()).value);
+        await new Promise((resolve) => setImmediate(resolve));
+        answered();
+        return first;
+      },
+    };
+    const written: unknown[] = [];
+    const { client, open } = gated();
+    open();
+    const { llm } = harness(
+      { checks: [pii({ redactFor: undefined, detect })] },
+      {
+        client,
+        cache: {
+          get: async () => ({ hit: false, value: null }),
+          set: async (_key, value) => void written.push(value),
+        },
+        middleware: [racing],
+      },
+    );
+    const call = { userContent: 'mail jane@acme.com', jsonMode: false as const, stream };
+    const answer = await read(await llm.cachedCall({ cacheKey: 'k', ttl: 60_000, call }));
+
+    expect(answer).toBe('got mail jane@acme.com');
+    // Nor is the first run's own, which holds a token: one run may have sent the value.
+    expect(written).toEqual([]);
+  });
+
   it("does not ask a check's `when` again after it threw", async () => {
     let asked = 0;
     const when = () => {

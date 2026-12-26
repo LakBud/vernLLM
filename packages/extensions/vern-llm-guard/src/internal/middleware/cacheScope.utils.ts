@@ -63,10 +63,12 @@ function joinOf(
 }
 
 /**
- * Whether an attempt sent a value that a scan of this call found, before or since. Only a check that
- * is asked again, for an attempt or by a rerun, can miss one.
+ * Whether an attempt sent a value that a scan of this call found, before or since, or that a scan
+ * still running may find. Only a check that is asked again, for an attempt or by a rerun, can miss
+ * one.
  */
-function sentKnown({ compiled, known, sent }: CallState): boolean {
+function mayHaveSentKnown({ compiled, runs: { known, scanning }, sent }: CallState): boolean {
+  if (scanning > 0) return true;
   if (!asksAgain(compiled) && known.length === 1) return false;
 
   const kept = compiled.checks.filter(keepsIn);
@@ -95,5 +97,5 @@ export function openScope(
 ): void {
   // A scan that let something through cannot say which values the request holds.
   const join = state.exposed ? randomUUID() : joinOf(state, key, segments);
-  bag.set(cacheScopeKey, () => ({ join, store: !state.exposed && !sentKnown(state) }));
+  bag.set(cacheScopeKey, () => ({ join, store: !state.exposed && !mayHaveSentKnown(state) }));
 }

@@ -30,6 +30,7 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
       );
     }
 
+    state.runs.scanning++;
     try {
       const extracted = requestSegments(request.messages, { images: state.compiled.images });
       const scanned = await scan(state.compiled, extracted.segments, state.cache, {
@@ -99,6 +100,8 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
 
       state.refused = true;
       throw contentBlocked(state.compiled.version, 'input', undefined, [], true);
+    } finally {
+      state.runs.scanning--;
     }
   };
 }

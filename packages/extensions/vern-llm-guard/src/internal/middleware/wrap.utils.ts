@@ -15,13 +15,13 @@ import { readOutput } from './output.utils.js';
 import { cancelStream, joinParallel, startParallel } from './parallel.utils.js';
 
 import type { GuardMiddleware } from '../../types/index.js';
-import type { TokenMap } from '../tokens/tokens.js';
 import type { Live } from './live.js';
+import type { SharedByRuns } from './state.js';
 
 /** What runs around one call: scan the request, the call itself, then read the answer. */
 export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wrap']> {
-  /** What each call's runs found. A rerun has a state of its own, but the same `ctx.state`. */
-  const found = new WeakMap<MiddlewareStateBag, TokenMap[]>();
+  /** What each call's runs share. A rerun has a state of its own, but the same `ctx.state`. */
+  const calls = new WeakMap<MiddlewareStateBag, SharedByRuns>();
 
   return async (request, next, ctx) => {
     // One reference for the whole call, so an update in the middle changes nothing for it.
@@ -30,7 +30,10 @@ export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wr
 
     refuseClassifierCall(ctx.state, guard);
 
-    const started = await scanRequest(live, request, ctx);
+    const runs = calls.get(ctx.state) ?? { known: [], scanning: 0 };
+    calls.set(ctx.state, runs);
+
+    const started = await scanRequest(live, request, ctx, runs);
     if ('error' in started) {
       guard.report('input scan', started.error);
       if (!compiled.failClosed) {
@@ -42,10 +45,6 @@ export function createWrap(getLive: () => Live): NonNullable<GuardMiddleware['wr
 
     const { state, inputSegments, covered, recount, refusal } = started;
     const finish = createFinish(ctx, state);
-
-    state.known = found.get(ctx.state) ?? state.known;
-    state.known.push(state.tokens);
-    found.set(ctx.state, state.known);
 
     if (refusal !== undefined) {
       finish(true);
