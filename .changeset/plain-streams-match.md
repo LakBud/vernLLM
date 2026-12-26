@@ -14,4 +14,6 @@ await llm.call({ userContent, tools, meta });
 meta.current?.finishReason;
 ```
 
+With a forced tool, a stream no longer hits `chunkIdleTimeoutMs` while only dropped text or extra tool input is arriving.
+
 Existing code keeps compiling. Check any code that tests for `stop` after a Gemini tool call. See [Migration Notes](https://vernllm.dev/docs/migration-notes).

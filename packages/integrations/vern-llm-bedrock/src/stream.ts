@@ -129,9 +129,10 @@ function* onBlockDelta(state: StreamState, event: BlockDelta): Generator<WireStr
   const { contentBlockIndex = 0, delta } = event;
 
   // Text next to a forced json-schema tool would corrupt its JSON payload
-  // in the same buffer, so it is dropped then.
-  if (delta?.text !== undefined && !state.toolName) {
-    yield { type: 'text-delta', delta: delta.text };
+  // in the same buffer, so it is dropped then. A dropped delta still pings, so it counts against
+  // the idle timeout as the live stream it is.
+  if (delta?.text !== undefined) {
+    yield state.toolName ? { type: 'ping' } : { type: 'text-delta', delta: delta.text };
     return;
   }
 
@@ -159,6 +160,8 @@ function* onBlockDelta(state: StreamState, event: BlockDelta): Generator<WireStr
       index: contentBlockIndex,
       argumentsDelta: delta.toolUse.input,
     };
+  } else {
+    yield { type: 'ping' };
   }
 }
 

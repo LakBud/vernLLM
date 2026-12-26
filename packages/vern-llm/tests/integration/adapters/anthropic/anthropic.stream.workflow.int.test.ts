@@ -404,3 +404,56 @@ describe('fromAnthropic, a forced tool with no input and no stop reason', () => 
     await expect(call(true)).rejects.toMatchObject({ code: 'stream_incomplete' });
   });
 });
+
+describe('fromAnthropic, dropped deltas next to a forced tool', () => {
+  const start = (index: number) => ({
+    type: 'content_block_start',
+    index,
+    content_block: { type: 'tool_use', id: `t${index}`, name: 'r', input: {} },
+  });
+  const json = (index: number, partial_json: string) => ({
+    type: 'content_block_delta',
+    index,
+    delta: { type: 'input_json_delta', partial_json },
+  });
+
+  it.each([
+    ['a second forced tool block', json(1, ' ')],
+    ['text', { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'x' } }],
+  ])('keeps the stream alive while dropping %s', async (_, dropped) => {
+    vi.useFakeTimers();
+    try {
+      const client = {
+        messages: {
+          create: async () =>
+            (async function* () {
+              yield start(0);
+              yield json(0, '{"a":1}');
+              yield start(1);
+              // Each gap is under the timeout, all of them together are over it.
+              for (let i = 0; i < 4; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 60));
+                yield dropped;
+              }
+              yield { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: {} };
+            })(),
+        },
+      };
+      const llm = new VernLLM({
+        client: fromAnthropic(client as never),
+        model: 'claude-sonnet-4-5',
+        maxRetries: 0,
+        chunkIdleTimeoutMs: 100,
+        logger: 'silent',
+      });
+      const jsonSchema = { name: 'r', schema: { type: 'object' } };
+      const { finalResult } = await llm.call({ userContent: 'hi', jsonSchema, stream: true });
+      const settled = expect(finalResult).resolves.toEqual({ a: 1 });
+
+      await vi.advanceTimersByTimeAsync(240);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

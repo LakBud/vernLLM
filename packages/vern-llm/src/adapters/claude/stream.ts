@@ -90,8 +90,9 @@ function* onBlockDelta(
   switch (delta.type) {
     case 'text_delta':
       // Text next to a forced json-schema tool would corrupt its JSON
-      // payload in the same buffer, so it is dropped then.
-      if (!state.toolName) yield { type: 'text-delta', delta: delta.text };
+      // payload in the same buffer, so it is dropped then. A dropped delta still pings, so it
+      // counts against the idle timeout as the live stream it is.
+      yield state.toolName ? { type: 'ping' } : { type: 'text-delta', delta: delta.text };
       return;
     case 'thinking_delta': {
       const block = state.thinkingBlocks.get(event.index);
@@ -112,6 +113,8 @@ function* onBlockDelta(
         yield* toolInput(state, delta.partial_json);
       } else if (!state.toolName) {
         yield { type: 'tool_call_delta', index: event.index, argumentsDelta: delta.partial_json };
+      } else {
+        yield { type: 'ping' };
       }
   }
 }

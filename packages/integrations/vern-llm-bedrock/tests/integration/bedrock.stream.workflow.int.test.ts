@@ -344,3 +344,55 @@ describe('fromBedrock, a forced tool with no input and no stop reason', () => {
     await expect(call).rejects.toMatchObject({ type: 'api', message: 'Empty LLM response' });
   });
 });
+
+describe('fromBedrock, dropped deltas next to a forced tool', () => {
+  const start = (contentBlockIndex: number) => ({
+    contentBlockStart: {
+      contentBlockIndex,
+      start: { toolUse: { toolUseId: `t${contentBlockIndex}`, name: 'r' } },
+    },
+  });
+  const json = (contentBlockIndex: number, input: string) => ({
+    contentBlockDelta: { contentBlockIndex, delta: { toolUse: { input } } },
+  });
+
+  it.each([
+    ['a second forced tool block', json(1, ' ')],
+    ['text', { contentBlockDelta: { contentBlockIndex: 2, delta: { text: 'x' } } }],
+  ])('keeps the stream alive while dropping %s', async (_, dropped) => {
+    vi.useFakeTimers();
+    try {
+      const client = stubbedClient({
+        converse: async () => ({}),
+        converseStream: async () => ({
+          stream: (async function* () {
+            yield start(0);
+            yield json(0, '{"a":1}');
+            yield start(1);
+            // Each gap is under the timeout, all of them together are over it.
+            for (let i = 0; i < 4; i++) {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+              yield dropped;
+            }
+            yield { messageStop: { stopReason: 'tool_use' } };
+          })(),
+        }),
+      });
+      const llm = new VernLLM({
+        client: fromBedrock(client),
+        model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+        maxRetries: 0,
+        chunkIdleTimeoutMs: 100,
+        logger: 'silent',
+      });
+      const jsonSchema = { name: 'r', schema: { type: 'object' } };
+      const { finalResult } = await llm.call({ userContent: 'hi', jsonSchema, stream: true });
+      const settled = expect(finalResult).resolves.toEqual({ a: 1 });
+
+      await vi.advanceTimersByTimeAsync(240);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
