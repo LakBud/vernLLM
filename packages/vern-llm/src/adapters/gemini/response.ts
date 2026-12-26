@@ -1,4 +1,4 @@
-import { finishReason, mapFinishReason } from '../internal/finishReason.js';
+import { mapFinishReason } from '../internal/finishReason.js';
 import { refusalReason } from '../internal/refusalReason.js';
 import { createToolCallId } from '../internal/toolCallIds.js';
 
@@ -42,9 +42,16 @@ const FINISH_REASONS = {
   SPII: 'content_filter',
 } as const;
 
-/** The shared finish reason for a candidate's `finishReason`. */
-export const geminiFinishReason = (reason: string | null | undefined) =>
-  mapFinishReason(reason, FINISH_REASONS);
+/**
+ * The shared finish reason for a candidate's `finishReason`. Gemini has none for tool calls and
+ * says `STOP`, so that one reads as `tool_calls` when the answer called a function. A refused
+ * answer keeps `stop`, which core reports as `refusal`.
+ */
+export function geminiFinishReason(reason: string | null | undefined, calledTools: boolean) {
+  const mapped = mapFinishReason(reason, FINISH_REASONS);
+
+  return mapped === 'stop' && calledTools ? 'tool_calls' : mapped;
+}
 
 /**
  * `finishReason`s where Gemini declined. `RECITATION`, `LANGUAGE` and `OTHER` stay `empty_response`,
@@ -82,6 +89,11 @@ export function toWireResponse(response: GeminiResponse) {
   const functionCalls = parts.filter((p) => p.functionCall);
 
   let wireToolCalls: WireToolCall[] | undefined;
+  const refusal = geminiRefusal(response.candidates?.[0], response.promptFeedback);
+  const finish = geminiFinishReason(
+    response.candidates?.[0]?.finishReason,
+    functionCalls.length > 0 && !refusal.refusal,
+  );
 
   if (functionCalls.length) {
     wireToolCalls = functionCalls.map((p) => {
@@ -110,9 +122,9 @@ export function toWireResponse(response: GeminiResponse) {
         message: {
           content: text,
           ...(wireToolCalls ? { tool_calls: wireToolCalls } : {}),
-          ...geminiRefusal(response.candidates?.[0], response.promptFeedback),
+          ...refusal,
         },
-        ...finishReason(response.candidates?.[0]?.finishReason, FINISH_REASONS),
+        ...(finish ? { finish_reason: finish } : {}),
       },
     ],
     usage: toWireUsage(response.usageMetadata),

@@ -48,7 +48,7 @@ Pass `maxAttempts: 1` so vern-llm's retries are the only ones. If the SDK would 
 | Feature           | Behavior                                                                                                                           |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Structured output | `jsonSchema` as native `outputConfig.textFormat` on models you list, else a forced tool call                                       |
-| Tools             | `tools` and `toolChoice` map to Converse `toolConfig`. `toolChoice: 'none'` with tools throws, since Converse has no equivalent    |
+| Tools             | `tools` and `toolChoice` map to Converse `toolConfig`. `toolChoice: 'none'` sends no tools, and tool history then goes as text     |
 | Reasoning         | `reasoningEffort` and `budgetTokens` reach Claude models, with reasoning kept in history for tool loops                            |
 | Streaming         | `ConverseStreamCommand` events become vern-llm chunks, and in-band stream exceptions become `LLMError`s the retry loop understands |
 | Telemetry         | The adapter names itself `bedrock` with provider `aws.bedrock`, so middleware such as `vern-llm-otel` reports the right provider   |

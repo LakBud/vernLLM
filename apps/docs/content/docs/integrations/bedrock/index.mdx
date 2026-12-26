@@ -291,12 +291,12 @@ Claude's reasoning on `thinking`, sent back as `reasoningContent`. See
 Claude Fable and Mythos 5.1 and later, Opus and Sonnet 5.5 and later, and every Claude major 6
 and later reject a `tool_choice` that forces tool use. On those models `fromBedrock`:
 
-| Request                                | Result                                                                                      |
-| -------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `toolChoice: 'required'` or `{ name }` | Throws `LLMError('invalid_params')`, code `unsupported_capability`, before dispatch.        |
-| `toolChoice: 'auto'`                   | Sent unchanged.                                                                             |
-| `toolChoice: 'none'`                   | Throws `LLMError('invalid_params')`, code `unsupported_capability`, when tools are present. |
-| `jsonSchema`                           | Uses native structured output, even without `nativeStructuredOutputModels`.                 |
+| Request                                | Result                                                                               |
+| -------------------------------------- | ------------------------------------------------------------------------------------ |
+| `toolChoice: 'required'` or `{ name }` | Throws `LLMError('invalid_params')`, code `unsupported_capability`, before dispatch. |
+| `toolChoice: 'auto'`                   | Sent unchanged.                                                                      |
+| `toolChoice: 'none'`                   | Sends no tools, see [Tool calling](#tool-calling).                                   |
+| `jsonSchema`                           | Uses native structured output, even without `nativeStructuredOutputModels`.          |
 
 The rule matches Bedrock ids, region prefixed inference profiles, and ARNs containing one. `forcedToolChoiceUnsupportedModels` replaces it with your own list or
 predicate:
@@ -356,9 +356,18 @@ See [Streaming](/docs/core/streaming) for the full `stream: true` contract.
 
 `tools` and `tool_calls` map onto Converse's native `toolUse` / `toolResult` content blocks, the
 same mechanism used internally for `jsonSchema`. Converse requires alternating roles, so
-consecutive same-role turns are merged into one, such as tool results followed by a user message. Converse
-has no `toolChoice` equivalent to `'none'` while tools are still offered, so `fromBedrock` throws
-`LLMError('invalid_params')`, code `unsupported_capability`, for that case rather than silently falling back to `'auto'`. See [Tool Calling](/docs/core/tool-calling) for the full reference.
+consecutive same-role turns are merged into one, such as tool results followed by a user message. See
+[Tool Calling](/docs/core/tool-calling) for the full reference.
+
+Converse has no `toolChoice: 'none'`, so `fromBedrock` sends no tools for it. Omitting `tools` does
+the same. Converse also rejects tool blocks on a request without tools, so earlier tool calls and
+results in `history` are then sent as plain text, and their reasoning blocks are left out. The model
+reads tool results as part of the conversation on such a call.
+
+```ts
+// After a tool loop, ask for an answer in words
+await llm.call({ userContent: 'Summarize what you found', history, tools, toolChoice: 'none' });
+```
 
 ## Refusals
 
@@ -381,6 +390,11 @@ With `jsonSchema`, two more stop reasons can fail the call:
 - `max_tokens`: a partial answer fails with the retryable `response_truncated`.
 - `model_context_window_exceeded`: a partial answer fails with a `parse` error that is not retried,
   since the same request would fill the window again.
+
+A forced tool with no input is a `{}` answer only when the model stopped with `tool_use`,
+`end_turn` or `stop_sequence`. On a [refusal stop](#refusals) it fails as `model_refused`.
+`max_tokens`, `model_context_window_exceeded` and `schema_enforcement_failed` keep their own errors,
+listed above. On any other stop reason it fails as an empty response.
 
 A cut off answer where the forced tool never started also fails as `response_truncated`, but with
 type `api`. It is retried and falls back, and never counts toward the breaker. Where the schema is

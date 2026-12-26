@@ -27,6 +27,9 @@ async function collect(stream: AsyncIterable<WireStreamChunk>): Promise<WireStre
 const continuation: Request = {
   model: 'claude-test',
   max_tokens: 2000,
+  tools: [
+    { type: 'function', function: { name: 'get_weather', description: 'd', parameters: {} } },
+  ],
   messages: [
     { role: 'user', content: 'weather?' },
     {

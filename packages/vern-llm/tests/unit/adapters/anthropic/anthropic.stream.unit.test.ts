@@ -602,6 +602,7 @@ describe('fromAnthropic().chat.completions.createStream', () => {
     // payload is. If it leaked in, the accumulated text would be
     // "Sure, I'll extract that.{"answer":"42"}", which isn't valid JSON.
     expect(chunks).toEqual([
+      { type: 'ping' },
       { type: 'text-delta', delta: '{"answer":"42"}' },
       { type: 'finish', reason: 'stop' },
       {

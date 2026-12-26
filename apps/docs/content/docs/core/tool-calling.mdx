@@ -652,10 +652,9 @@ you were given.
 </Callout>
 
 <Callout type="warn">
-  Bedrock's Converse API has no equivalent to `'none'` while tools are still offered. `fromBedrock`
-  throws `LLMError('invalid_params')` with `code: 'unsupported_capability'` rather than silently
-  falling back to `'auto'`, which would let the model call tools despite the caller explicitly
-  asking it not to. Omit `tools` entirely for that call instead.
+  Bedrock's Converse API has no `'none'`, so `fromBedrock` sends no tools for it, and earlier tool
+  calls and results in `history` go as plain text. See [Bedrock tool
+  calling](/docs/integrations/bedrock#tool-calling).
 </Callout>
 
 <Callout type="warn">

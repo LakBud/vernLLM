@@ -1,7 +1,7 @@
 import { LLMError, type WireStreamChunk } from 'vern-llm';
 
 import { bytesToBase64 } from './bytes.js';
-import { bedrockFinishReason, isRefusalStop } from './response.js';
+import { bedrockFinishReason, FINISHED_STOP_REASONS, isRefusalStop } from './response.js';
 import { throwMissingForcedJsonSchemaTool } from './structuredOutput.js';
 import { toWireUsage } from './usage.js';
 
@@ -86,6 +86,11 @@ interface StreamState {
   /** Reasoning is only usable once whole, so it is gathered per block until its stop event. */
   reasoning: Map<number, { text: string; signature: string; redacted?: Uint8Array }>;
   sawJsonTool: boolean;
+  /**
+   * The forced tool's input, held back while it may still be an empty object, which only the stop
+   * reason can judge. `undefined` once passed on.
+   */
+  heldInput: string | undefined;
   /** A refusal stop was seen. */
   refused: boolean;
   /** The stop event was seen, so the answer is complete. */
@@ -103,7 +108,9 @@ function* onBlockStart(state: StreamState, event: BlockStart): Generator<WireStr
     return;
   }
 
-  const kind = start.toolUse.name === state.toolName ? 'json-tool' : 'tool_use';
+  // Only the first call of the forced tool is the answer, as on a plain call.
+  const kind =
+    start.toolUse.name === state.toolName && !state.sawJsonTool ? 'json-tool' : 'tool_use';
   state.blockKinds.set(contentBlockIndex, kind);
 
   if (kind === 'json-tool') {
@@ -122,9 +129,10 @@ function* onBlockDelta(state: StreamState, event: BlockDelta): Generator<WireStr
   const { contentBlockIndex = 0, delta } = event;
 
   // Text next to a forced json-schema tool would corrupt its JSON payload
-  // in the same buffer, so it is dropped then.
-  if (delta?.text !== undefined && !state.toolName) {
-    yield { type: 'text-delta', delta: delta.text };
+  // in the same buffer, so it is dropped then. A dropped delta still pings, so it counts against
+  // the idle timeout as the live stream it is.
+  if (delta?.text !== undefined) {
+    yield state.toolName ? { type: 'ping' } : { type: 'text-delta', delta: delta.text };
     return;
   }
 
@@ -145,13 +153,15 @@ function* onBlockDelta(state: StreamState, event: BlockDelta): Generator<WireStr
   if (delta?.toolUse?.input === undefined) return;
 
   if (state.blockKinds.get(contentBlockIndex) === 'json-tool') {
-    yield { type: 'text-delta', delta: delta.toolUse.input };
+    yield* toolInput(state, delta.toolUse.input);
   } else if (!state.toolName) {
     yield {
       type: 'tool_call_delta',
       index: contentBlockIndex,
       argumentsDelta: delta.toolUse.input,
     };
+  } else {
+    yield { type: 'ping' };
   }
 }
 
@@ -167,6 +177,45 @@ function* onBlockStop(state: StreamState, event: BlockStop): Generator<WireStrea
       ? { type: 'redacted_thinking', data: bytesToBase64(block.redacted) }
       : { type: 'thinking', thinking: block.text, signature: block.signature },
   };
+}
+
+/** The start of an empty object, or all of one, which is also what no input looks like. */
+const MAY_BE_EMPTY_OBJECT = /^\s*(\{\s*(\}\s*)?)?$/;
+/** No input, or a whole empty object. */
+const IS_EMPTY_INPUT = /^\s*(\{\s*\}\s*)?$/;
+
+/** Passes on a forced tool's input, holding it while it may still be an empty object. */
+function* toolInput(state: StreamState, part: string): Generator<WireStreamChunk> {
+  if (state.heldInput === undefined) {
+    yield { type: 'text-delta', delta: part };
+    return;
+  }
+
+  state.heldInput += part;
+
+  if (MAY_BE_EMPTY_OBJECT.test(state.heldInput)) {
+    // Held input still resets the idle timeout.
+    yield { type: 'ping' };
+    return;
+  }
+
+  yield { type: 'text-delta', delta: state.heldInput };
+  state.heldInput = undefined;
+}
+
+/**
+ * Settles input still held at the stop reason. An empty object, sent or implied by no input, is
+ * `{}` only if the answer finished, as on a plain call. A call that was cut off or refused leaves
+ * no answer. Anything else unfinished is passed on as it is.
+ */
+function* heldToolInput(state: StreamState, stopReason: string): Generator<WireStreamChunk> {
+  if (!state.sawJsonTool || state.heldInput === undefined) return;
+
+  const empty = IS_EMPTY_INPUT.test(state.heldInput);
+  if (empty && !FINISHED_STOP_REASONS.has(stopReason)) return;
+
+  yield { type: 'text-delta', delta: empty ? '{}' : state.heldInput };
+  state.heldInput = undefined;
 }
 
 function usageChunk(usage: Usage): WireStreamChunk {
@@ -189,6 +238,7 @@ export async function* toWireStreamChunks(
     blockKinds: new Map(),
     reasoning: new Map(),
     sawJsonTool: false,
+    heldInput: '',
     refused: false,
     finished: false,
     finish: undefined,
@@ -216,6 +266,7 @@ export async function* toWireStreamChunks(
 
       state.finish = bedrockFinishReason(stopReason);
       state.cutOff = state.finish === 'length' || stopReason === 'model_context_window_exceeded';
+      yield* heldToolInput(state, stopReason ?? '');
       if (state.finish) {
         yield {
           type: 'finish',

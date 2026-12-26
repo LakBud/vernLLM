@@ -60,6 +60,10 @@ Consecutive function response messages from a multi-tool turn are merged back in
 content entry, ordered like the calls they answer. See [Tool Calling](/docs/core/tool-calling) for
 the full reference.
 
+Gemini reports `STOP` for an answer that calls a function, so `fromGemini` sets
+`meta.current.finishReason` to `tool_calls` there, like the other adapters. A blocked prompt that
+ends with `STOP` still reads as `refusal`.
+
 ### Thought signatures
 
 Gemini models that think put a `thoughtSignature` on a `functionCall` part, and models that enforce

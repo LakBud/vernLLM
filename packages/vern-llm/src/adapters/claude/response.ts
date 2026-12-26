@@ -25,6 +25,19 @@ export const claudeFinishReason = (reason: string | null | undefined) =>
 /** `stop_reason` values that mean the model declined. */
 export const REFUSAL_STOP_REASONS: ReadonlySet<string> = new Set(['refusal']);
 
+/**
+ * Stop reasons that mean the answer finished, so a forced tool with no input is a real `{}`. Any
+ * other reason, a new or missing one included, leaves it an empty answer.
+ */
+export const FINISHED_STOP_REASONS: ReadonlySet<string> = new Set([
+  'tool_use',
+  'end_turn',
+  'stop_sequence',
+]);
+
+/** A forced tool's input with nothing in it. */
+const isEmptyInput = (input: object) => Object.keys(input).length === 0;
+
 const finite = (value: number | null | undefined) =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0;
 
@@ -107,7 +120,8 @@ export function toWireResponse(response: AnthropicResponse, toolName: string | u
     } else if (toolUse) {
       assertForcedJsonSchemaToolInputIsObject('Anthropic', toolName, toolUse.input);
 
-      text = JSON.stringify(toolUse.input);
+      const unfinished = !FINISHED_STOP_REASONS.has(response.stop_reason ?? '');
+      text = unfinished && isEmptyInput(toolUse.input) ? '' : JSON.stringify(toolUse.input);
     } else if (refusal.refusal) {
       // A refusal never calls the tool; core fails it as model_refused.
       text = '';

@@ -248,6 +248,9 @@ describe('Bedrock adapter integration', () => {
         model: 'anthropic.claude-test',
         temperature: 0.2,
         max_tokens: 100,
+        tools: [
+          { type: 'function', function: { name: 'get_weather', description: 'd', parameters: {} } },
+        ],
         messages: [
           {
             role: 'assistant',
@@ -565,7 +568,17 @@ describe('Bedrock adapter integration', () => {
   const sentIds = async (messages: unknown[], stream = false) => {
     const { client, sentInput } = answeringClient();
     const { completions } = client.chat;
-    const params = { model: 'anthropic.claude-test', max_tokens: 10, messages: messages as never };
+    const params = {
+      model: 'anthropic.claude-test',
+      max_tokens: 10,
+      tools: [
+        {
+          type: 'function' as const,
+          function: { name: 'get_time', description: 'd', parameters: {} },
+        },
+      ],
+      messages: messages as never,
+    };
     const options = { signal: new AbortController().signal };
 
     if (stream) await collect(completions.createStream!(params, options));

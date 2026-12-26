@@ -162,3 +162,237 @@ describe('VernLLM.call(stream: true) through fromBedrock, end to end', () => {
     await expect(finalResult).resolves.toEqual({ answer: '42' });
   });
 });
+
+describe('fromBedrock structured output, plain and streamed alike', () => {
+  async function run(inputs: (string | string[])[], stream: boolean, stopReason = 'tool_use') {
+    const client = stubbedClient({
+      converse: async () => ({
+        output: {
+          message: {
+            content: inputs.map((parts, i) => {
+              const json = [parts].flat().join('');
+              return {
+                toolUse: {
+                  toolUseId: `t${i}`,
+                  name: 'r',
+                  input: json.endsWith('}') ? (JSON.parse(json) as unknown) : {},
+                },
+              };
+            }),
+          },
+        },
+        stopReason,
+      }),
+      converseStream: async () => ({
+        stream: fakeStream([
+          ...inputs.flatMap((json, i) => [
+            {
+              contentBlockStart: {
+                contentBlockIndex: i,
+                start: { toolUse: { toolUseId: `t${i}`, name: 'r' } },
+              },
+            },
+            ...[json].flat().map((input) => ({
+              contentBlockDelta: { contentBlockIndex: i, delta: { toolUse: { input } } },
+            })),
+            { contentBlockStop: { contentBlockIndex: i } },
+          ]),
+          { messageStop: { stopReason } },
+        ]),
+      }),
+    });
+    const llm = new VernLLM({
+      client: fromBedrock(client),
+      model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const jsonSchema = { name: 'r', schema: { type: 'object' } };
+
+    if (!stream) return llm.call({ userContent: 'hi', jsonSchema });
+    const { finalResult } = await llm.call({ userContent: 'hi', jsonSchema, stream: true });
+    return finalResult;
+  }
+
+  it.each([
+    'guardrail_intervened',
+    'content_filtered',
+    'refusal',
+    'malformed_tool_use',
+    'malformed_model_output',
+    'a_new_reason',
+  ])('keeps the input of a plain call that stopped on %s', async (stopReason) => {
+    await expect(run(['{"a":1}'], false, stopReason)).resolves.toEqual({ a: 1 });
+  });
+
+  describe.each([false, true])('stream: %s', (stream) => {
+    it.each(['tool_use', 'end_turn', 'stop_sequence'])(
+      'returns {} for a finished empty tool input (%s)',
+      async (stopReason) => {
+        await expect(run([''], stream, stopReason)).resolves.toEqual({});
+      },
+    );
+
+    it.each([
+      [['{"a":1}', '{"a":2}'], { a: 1 }],
+      [['', '{"a":2}'], {}],
+      [['{"a":1}', ''], { a: 1 }],
+    ])('takes the first of two tool blocks %j', async (inputs, expected) => {
+      await expect(run(inputs, stream)).resolves.toEqual(expected);
+    });
+
+    it.each(['guardrail_intervened', 'content_filtered', 'refusal'])(
+      'fails an empty tool input as refused on %s',
+      async (stopReason) => {
+        await expect(run([''], stream, stopReason)).rejects.toMatchObject({
+          code: 'model_refused',
+        });
+        await expect(run(['', '{"a":2}'], stream, stopReason)).rejects.toMatchObject({
+          code: 'model_refused',
+        });
+      },
+    );
+
+    it.each(['malformed_tool_use', 'malformed_model_output', 'a_new_reason'])(
+      'fails an empty tool input as an empty response on %s',
+      async (stopReason) => {
+        await expect(run([''], stream, stopReason)).rejects.toMatchObject({
+          type: 'api',
+          message: 'Empty LLM response',
+        });
+      },
+    );
+
+    describe.each([
+      ['explicit', '{}'],
+      ['split', ['{', '}']],
+      ['spaced', [' ', '{\n', '', ' }']],
+    ])('%s empty object input', (_, input) => {
+      it.each(['tool_use', 'end_turn', 'stop_sequence'])('returns {} on %s', async (stopReason) => {
+        await expect(run([input], stream, stopReason)).resolves.toEqual({});
+      });
+
+      it.each(['guardrail_intervened', 'content_filtered', 'refusal'])(
+        'fails as refused on %s',
+        async (stopReason) => {
+          await expect(run([input], stream, stopReason)).rejects.toMatchObject({
+            code: 'model_refused',
+          });
+        },
+      );
+
+      it.each(['malformed_tool_use', 'malformed_model_output', 'a_new_reason'])(
+        'fails as an empty response on %s',
+        async (stopReason) => {
+          await expect(run([input], stream, stopReason)).rejects.toMatchObject({
+            type: 'api',
+            message: 'Empty LLM response',
+          });
+        },
+      );
+    });
+
+    it('never reads a half sent object as {} on a stream', async () => {
+      await expect(run(['{'], true, 'tool_use')).rejects.toMatchObject({ type: 'parse' });
+    });
+
+    it('returns an input that only starts like an empty object', async () => {
+      await expect(run([['{', '"a":1}']], stream, 'a_new_reason')).resolves.toEqual({ a: 1 });
+    });
+
+    it.each(['max_tokens', 'model_context_window_exceeded'])(
+      'still fails an empty tool input cut off by %s',
+      async (stopReason) => {
+        await expect(run([''], stream, stopReason)).rejects.toMatchObject(
+          // A plain call hands core the unfinished `{`, a stream has no text at all.
+          stream ? { code: 'response_truncated' } : { type: 'parse' },
+        );
+      },
+    );
+  });
+});
+
+describe('fromBedrock, a forced tool with no input and no stop reason', () => {
+  it.each([false, true])('fails as an empty response (stream: %s)', async (stream) => {
+    const client = stubbedClient({
+      converse: async () => ({
+        output: { message: { content: [{ toolUse: { toolUseId: 't', name: 'r', input: {} } }] } },
+      }),
+      converseStream: async () => ({
+        stream: fakeStream([
+          {
+            contentBlockStart: {
+              contentBlockIndex: 0,
+              start: { toolUse: { toolUseId: 't', name: 'r' } },
+            },
+          },
+          { messageStop: {} },
+        ]),
+      }),
+    });
+    const llm = new VernLLM({
+      client: fromBedrock(client),
+      model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const jsonSchema = { name: 'r', schema: { type: 'object' } };
+    const call = stream
+      ? llm.call({ userContent: 'hi', jsonSchema, stream: true }).then((r) => r.finalResult)
+      : llm.call({ userContent: 'hi', jsonSchema });
+
+    await expect(call).rejects.toMatchObject({ type: 'api', message: 'Empty LLM response' });
+  });
+});
+
+describe('fromBedrock, dropped deltas next to a forced tool', () => {
+  const start = (contentBlockIndex: number) => ({
+    contentBlockStart: {
+      contentBlockIndex,
+      start: { toolUse: { toolUseId: `t${contentBlockIndex}`, name: 'r' } },
+    },
+  });
+  const json = (contentBlockIndex: number, input: string) => ({
+    contentBlockDelta: { contentBlockIndex, delta: { toolUse: { input } } },
+  });
+
+  it.each([
+    ['a second forced tool block', json(1, ' ')],
+    ['text', { contentBlockDelta: { contentBlockIndex: 2, delta: { text: 'x' } } }],
+  ])('keeps the stream alive while dropping %s', async (_, dropped) => {
+    vi.useFakeTimers();
+    try {
+      const client = stubbedClient({
+        converse: async () => ({}),
+        converseStream: async () => ({
+          stream: (async function* () {
+            yield start(0);
+            yield json(0, '{"a":1}');
+            yield start(1);
+            // Each gap is under the timeout, all of them together are over it.
+            for (let i = 0; i < 4; i++) {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+              yield dropped;
+            }
+            yield { messageStop: { stopReason: 'tool_use' } };
+          })(),
+        }),
+      });
+      const llm = new VernLLM({
+        client: fromBedrock(client),
+        model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+        maxRetries: 0,
+        chunkIdleTimeoutMs: 100,
+        logger: 'silent',
+      });
+      const jsonSchema = { name: 'r', schema: { type: 'object' } };
+      const { finalResult } = await llm.call({ userContent: 'hi', jsonSchema, stream: true });
+      const settled = expect(finalResult).resolves.toEqual({ a: 1 });
+
+      await vi.advanceTimersByTimeAsync(240);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

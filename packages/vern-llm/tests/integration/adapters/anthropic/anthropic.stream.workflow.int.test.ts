@@ -227,3 +227,233 @@ describe('VernLLM.call(stream: true) through fromAnthropic, end to end', () => {
     await expect(finalResult).resolves.toEqual({ answer: '42' });
   });
 });
+
+describe('fromAnthropic structured output, plain and streamed alike', () => {
+  const tool = (index: number, parts: string | string[], stopReason: string | null) => {
+    const deltas = [parts].flat();
+    const json = deltas.join('');
+    const input = json.endsWith('}') ? (JSON.parse(json) as Record<string, unknown>) : {};
+    return {
+      block: { type: 'tool_use' as const, id: `t${index}`, name: 'r', input },
+      events: [
+        {
+          type: 'content_block_start',
+          index,
+          content_block: { type: 'tool_use', id: `t${index}`, name: 'r', input: {} },
+        },
+        ...deltas.map((part) => ({
+          type: 'content_block_delta',
+          index,
+          delta: { type: 'input_json_delta', partial_json: part },
+        })),
+        { type: 'content_block_stop', index },
+      ],
+      stopReason,
+    };
+  };
+
+  async function run(
+    inputs: (string | string[])[],
+    stream: boolean,
+    stopReason: string | null = 'tool_use',
+  ) {
+    const tools = inputs.map((json, i) => tool(i, json, stopReason));
+    const client = {
+      messages: {
+        create: async (body: { stream?: boolean }) =>
+          body.stream
+            ? (async function* () {
+                for (const t of tools) yield* t.events;
+                yield { type: 'message_delta', delta: { stop_reason: stopReason }, usage: {} };
+                // A second delta must not repeat the answer.
+                yield { type: 'message_delta', delta: { stop_reason: stopReason }, usage: {} };
+              })()
+            : { content: tools.map((t) => t.block), stop_reason: stopReason },
+      },
+    };
+    const llm = new VernLLM({
+      client: fromAnthropic(client as never),
+      model: 'claude-sonnet-4-5',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const jsonSchema = { name: 'r', schema: { type: 'object' } };
+
+    if (!stream) return llm.call({ userContent: 'hi', jsonSchema });
+    const { finalResult } = await llm.call({ userContent: 'hi', jsonSchema, stream: true });
+    return finalResult;
+  }
+
+  it.each(['refusal', 'pause_turn', 'a_new_reason'])(
+    'keeps the input of a plain call that stopped on %s',
+    async (stopReason) => {
+      await expect(run(['{"a":1}'], false, stopReason)).resolves.toEqual({ a: 1 });
+    },
+  );
+
+  describe.each([false, true])('stream: %s', (stream) => {
+    it.each(['tool_use', 'end_turn', 'stop_sequence'])(
+      'returns {} for a finished empty tool input (%s)',
+      async (stopReason) => {
+        await expect(run([''], stream, stopReason)).resolves.toEqual({});
+      },
+    );
+
+    it.each([
+      [['{"a":1}', '{"a":2}'], { a: 1 }],
+      [['', '{"a":2}'], {}],
+      [['{"a":1}', ''], { a: 1 }],
+    ])('takes the first of two tool blocks %j', async (inputs, expected) => {
+      await expect(run(inputs, stream)).resolves.toEqual(expected);
+    });
+
+    it.each(['refusal'])('fails an empty tool input as refused on %s', async (stopReason) => {
+      await expect(run([''], stream, stopReason)).rejects.toMatchObject({ code: 'model_refused' });
+      await expect(run(['', '{"a":2}'], stream, stopReason)).rejects.toMatchObject({
+        code: 'model_refused',
+      });
+    });
+
+    it.each(['pause_turn', 'a_new_reason'])(
+      'fails an empty tool input as an empty response on %s',
+      async (stopReason) => {
+        await expect(run([''], stream, stopReason)).rejects.toMatchObject({
+          type: 'api',
+          message: 'Empty LLM response',
+        });
+      },
+    );
+
+    describe.each([
+      ['explicit', '{}'],
+      ['split', ['{', '}']],
+      ['spaced', [' ', '{\n', '', ' }']],
+    ])('%s empty object input', (_, input) => {
+      it.each(['tool_use', 'end_turn', 'stop_sequence'])('returns {} on %s', async (stopReason) => {
+        await expect(run([input], stream, stopReason)).resolves.toEqual({});
+      });
+
+      it('fails as refused on refusal', async () => {
+        await expect(run([input], stream, 'refusal')).rejects.toMatchObject({
+          code: 'model_refused',
+        });
+      });
+
+      it.each(['pause_turn', 'a_new_reason'])(
+        'fails as an empty response on %s',
+        async (stopReason) => {
+          await expect(run([input], stream, stopReason)).rejects.toMatchObject({
+            type: 'api',
+            message: 'Empty LLM response',
+          });
+        },
+      );
+    });
+
+    it('never reads a half sent object as {} on a stream', async () => {
+      await expect(run(['{'], true, 'tool_use')).rejects.toMatchObject({ type: 'parse' });
+    });
+
+    it('returns an input that only starts like an empty object', async () => {
+      await expect(run([['{', '"a":1}']], stream, 'a_new_reason')).resolves.toEqual({ a: 1 });
+    });
+
+    it.each(['max_tokens', 'model_context_window_exceeded'])(
+      'still fails an empty tool input cut off by %s',
+      async (stopReason) => {
+        await expect(run([''], stream, stopReason)).rejects.toMatchObject(
+          // A plain call hands core the unfinished `{`, a stream has no text at all.
+          stream ? { code: 'response_truncated' } : { type: 'parse' },
+        );
+      },
+    );
+  });
+});
+
+describe('fromAnthropic, a forced tool with no input and no stop reason', () => {
+  const block = { type: 'tool_use', id: 't', name: 'r', input: {} };
+
+  async function call(stream: boolean) {
+    const client = {
+      messages: {
+        create: async () =>
+          stream
+            ? fakeAnthropicStream([
+                { type: 'content_block_start', index: 0, content_block: block },
+                { type: 'message_delta', delta: { stop_reason: null }, usage: {} },
+              ])
+            : { content: [block], stop_reason: null },
+      },
+    };
+    const llm = new VernLLM({
+      client: fromAnthropic(client as never),
+      model: 'claude-sonnet-4-5',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const jsonSchema = { name: 'r', schema: { type: 'object' } };
+    if (!stream) return llm.call({ userContent: 'hi', jsonSchema });
+    return (await llm.call({ userContent: 'hi', jsonSchema, stream: true })).finalResult;
+  }
+
+  it('fails a plain call as an empty response', async () => {
+    await expect(call(false)).rejects.toMatchObject({ type: 'api', message: 'Empty LLM response' });
+  });
+
+  it('fails a stream as incomplete', async () => {
+    await expect(call(true)).rejects.toMatchObject({ code: 'stream_incomplete' });
+  });
+});
+
+describe('fromAnthropic, dropped deltas next to a forced tool', () => {
+  const start = (index: number) => ({
+    type: 'content_block_start',
+    index,
+    content_block: { type: 'tool_use', id: `t${index}`, name: 'r', input: {} },
+  });
+  const json = (index: number, partial_json: string) => ({
+    type: 'content_block_delta',
+    index,
+    delta: { type: 'input_json_delta', partial_json },
+  });
+
+  it.each([
+    ['a second forced tool block', json(1, ' ')],
+    ['text', { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'x' } }],
+  ])('keeps the stream alive while dropping %s', async (_, dropped) => {
+    vi.useFakeTimers();
+    try {
+      const client = {
+        messages: {
+          create: async () =>
+            (async function* () {
+              yield start(0);
+              yield json(0, '{"a":1}');
+              yield start(1);
+              // Each gap is under the timeout, all of them together are over it.
+              for (let i = 0; i < 4; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 60));
+                yield dropped;
+              }
+              yield { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: {} };
+            })(),
+        },
+      };
+      const llm = new VernLLM({
+        client: fromAnthropic(client as never),
+        model: 'claude-sonnet-4-5',
+        maxRetries: 0,
+        chunkIdleTimeoutMs: 100,
+        logger: 'silent',
+      });
+      const jsonSchema = { name: 'r', schema: { type: 'object' } };
+      const { finalResult } = await llm.call({ userContent: 'hi', jsonSchema, stream: true });
+      const settled = expect(finalResult).resolves.toEqual({ a: 1 });
+
+      await vi.advanceTimersByTimeAsync(240);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

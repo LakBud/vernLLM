@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { fromGemini, type GeminiClient } from '../../../../src/adapters/index.js';
-import { type StreamChunk } from '../../../../src/types/index.js';
+import { type CallMeta, type StreamChunk } from '../../../../src/types/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
 import { geminiStop } from '../../../helpers.js';
 
@@ -143,5 +143,129 @@ describe('VernLLM.call(stream: true) through fromGemini, end to end', () => {
     await expect(
       llm.call({ userContent: 'hi', jsonMode: false, stream: true }),
     ).rejects.toMatchObject({ type: 'invalid_params' });
+  });
+});
+
+describe('fromGemini finish reason for tool calls, plain and streamed alike', () => {
+  async function run(stream: boolean, finishReason: string | undefined, withCall = true) {
+    const parts = withCall
+      ? [{ functionCall: { id: '1', name: 't', args: {} } }]
+      : [{ text: 'hello' }];
+    const last = { candidates: [{ content: { parts: [] }, finishReason }] };
+    const llm = new VernLLM({
+      client: fromGemini({
+        models: {
+          generateContent: async () => ({
+            candidates: [{ content: { parts }, finishReason }],
+          }),
+          // The call and the finish reason arrive in separate chunks.
+          generateContentStream: async () =>
+            fakeGeminiStream([{ candidates: [{ content: { parts } }] }, last]),
+        },
+      } as unknown as GeminiClient),
+      model: 'gemini-3-flash',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const meta: { current?: CallMeta } = {};
+    const params = {
+      userContent: 'x',
+      jsonMode: false,
+      meta,
+      tools: [{ name: 't', description: 'd', parameters: { type: 'object' } }],
+    };
+
+    if (!stream) await llm.call(params);
+    else await (await llm.call({ ...params, stream: true })).finalResult;
+
+    return meta.current?.finishReason;
+  }
+
+  describe.each([false, true])('stream: %s', (stream) => {
+    it.each([
+      ['STOP', 'tool_calls'],
+      ['MAX_TOKENS', 'length'],
+      ['SAFETY', 'content_filter'],
+      ['OTHER', 'other'],
+    ])('reports %s with a function call as %s', async (reason, expected) => {
+      await expect(run(stream, reason)).resolves.toBe(expected);
+    });
+
+    it('keeps stop for an answer without a function call', async () => {
+      await expect(run(stream, 'STOP', false)).resolves.toBe('stop');
+    });
+  });
+
+  it.each([
+    ['plain', false, false],
+    ['streamed', true, false],
+    ['streamed, the block arriving after the finish', true, true],
+  ])('lets a blocked prompt win over tool calls, %s', async (_label, stream, late) => {
+    const promptFeedback = { blockReason: 'OTHER' };
+    const answer = {
+      candidates: [
+        { content: { parts: [{ functionCall: { name: 't', args: {} } }] }, finishReason: 'STOP' },
+      ],
+    };
+    const llm = new VernLLM({
+      client: fromGemini({
+        models: {
+          generateContent: async () => ({ ...answer, promptFeedback }),
+          generateContentStream: async () =>
+            fakeGeminiStream(late ? [answer, { promptFeedback }] : [{ ...answer, promptFeedback }]),
+        },
+      } as unknown as GeminiClient),
+      model: 'gemini-3-flash',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const meta: { current?: CallMeta } = {};
+    const params = {
+      userContent: 'x',
+      meta,
+      tools: [{ name: 't', description: 'd', parameters: { type: 'object' } }],
+    };
+
+    if (!stream) await llm.call(params);
+    else await (await llm.call({ ...params, stream: true })).finalResult;
+
+    expect(meta.current?.finishReason).toBe('refusal');
+  });
+
+  it.each([
+    ['MAX_TOKENS', 'length'],
+    ['SAFETY', 'content_filter'],
+  ])('keeps %s when a blocked prompt arrives after it', async (finishReason, expected) => {
+    const llm = new VernLLM({
+      client: fromGemini({
+        models: {
+          generateContent: async () => ({}),
+          generateContentStream: async () =>
+            fakeGeminiStream([
+              {
+                candidates: [
+                  { content: { parts: [{ functionCall: { name: 't', args: {} } }] }, finishReason },
+                ],
+              },
+              { promptFeedback: { blockReason: 'OTHER' } },
+            ]),
+        },
+      } as unknown as GeminiClient),
+      model: 'gemini-3-flash',
+      maxRetries: 0,
+      logger: 'silent',
+    });
+    const meta: { current?: CallMeta } = {};
+    const tools = [{ name: 't', description: 'd', parameters: { type: 'object' } }];
+
+    await (
+      await llm.call({ userContent: 'x', meta, tools, stream: true })
+    ).finalResult;
+
+    expect(meta.current?.finishReason).toBe(expected);
+  });
+
+  it('leaves a missing finish reason unset on a plain call', async () => {
+    await expect(run(false, undefined)).resolves.toBeUndefined();
   });
 });

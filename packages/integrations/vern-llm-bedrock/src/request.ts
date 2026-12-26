@@ -66,29 +66,20 @@ function toBedrockContent(blocks: ContentBlock[]): BedrockContentBlock[] {
   );
 }
 
+/** A `tool_choice` that offers tools. Converse has no 'none', so that one sends no tools at all. */
+type OfferingToolChoice = Exclude<WireCallRequest['tool_choice'], 'none'>;
+
 /** Maps the wire `tool_choice` onto Converse's `toolChoice`. */
-function toBedrockToolChoice(toolChoice: WireCallRequest['tool_choice']): ToolChoice {
+function toBedrockToolChoice(toolChoice: OfferingToolChoice): ToolChoice {
   if (!toolChoice || toolChoice === 'auto') return { auto: {} };
   if (toolChoice === 'required') return { any: {} };
-
-  if (toolChoice === 'none') {
-    // Converse has no 'none', and falling back to 'auto' would let the model
-    // call tools the caller explicitly forbade.
-    throw new LLMError(
-      "'none' is not supported by fromBedrock: Bedrock Converse has no " +
-        '`tool_choice` equivalent to forbidding tool use while tools are still offered. Omit ' +
-        '`tools` entirely for this call instead.',
-      'invalid_params',
-      { code: 'unsupported_capability', issues: { capability: "toolChoice: 'none'" } },
-    );
-  }
 
   return { tool: { name: toolChoice.function.name } };
 }
 
 function buildBedrockToolConfig(
   tools: NonNullable<WireCallRequest['tools']>,
-  toolChoice: WireCallRequest['tool_choice'],
+  toolChoice: OfferingToolChoice,
 ): ToolConfiguration {
   return {
     tools: tools.map((t) => ({
@@ -164,6 +155,37 @@ function toBedrockMessage(m: Extract<WireMessage, { role: 'user' | 'assistant' |
     role: m.role,
     content: Array.isArray(m.content) ? toBedrockContent(m.content) : [{ text: m.content ?? '' }],
   };
+}
+
+/**
+ * A turn with its tool blocks as text. Converse rejects `toolUse` and `toolResult` blocks on a
+ * request without `toolConfig`, and without one the model can't call a tool. Reasoning is left out
+ * of a rewritten turn, since it is signed for the turn as it was.
+ */
+function toTextToolTurn(m: {
+  role: 'user' | 'assistant';
+  content: BedrockContentBlock[];
+}): typeof m {
+  if (!m.content.some((block) => block.toolUse || block.toolResult)) return m;
+
+  const content = m.content.flatMap((block): BedrockContentBlock[] => {
+    if (block.reasoningContent) return [];
+
+    if (block.toolUse) {
+      const { name, toolUseId, input } = block.toolUse;
+      return [{ text: `Called tool "${name}" (call ${toolUseId}) with ${JSON.stringify(input)}` }];
+    }
+
+    if (block.toolResult) {
+      const { toolUseId, status, content: result } = block.toolResult;
+      const label = status === 'error' ? 'Error from' : 'Result of';
+      return [{ text: `${label} call ${toolUseId}: ${result![0]!.text}` }];
+    }
+
+    return [block];
+  });
+
+  return { role: m.role, content };
 }
 
 /**
@@ -300,7 +322,7 @@ export function buildBedrockRequest(
 
   // Real tools, alone or next to native output. The forced tool path built
   // its own toolConfig above and must not be overwritten.
-  if (params.tools?.length && !toolName) {
+  if (params.tools?.length && params.tool_choice !== 'none' && !toolName) {
     toolConfig = buildBedrockToolConfig(params.tools, params.tool_choice);
   }
 
@@ -327,9 +349,11 @@ export function buildBedrockRequest(
       ? undefined
       : params.temperature;
 
+  const turns = conversationMessages.map((m) => toBedrockMessage(m));
+
   const request: ConverseRequest = {
     modelId: params.model,
-    messages: mergeConsecutiveSameRole(conversationMessages.map((m) => toBedrockMessage(m))),
+    messages: mergeConsecutiveSameRole(toolConfig ? turns : turns.map(toTextToolTurn)),
     system: system.length ? system : undefined,
     inferenceConfig: {
       ...(temperature !== undefined ? { temperature } : {}),

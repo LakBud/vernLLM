@@ -13,6 +13,8 @@ export async function* toWireStreamChunks(stream: GeminiStream): AsyncGenerator<
   let toolCallIndex = 0;
   let lastUsage: GeminiUsage | undefined;
   let finished = false;
+  let refused = false;
+  let reportedToolCalls = false;
 
   for await (const chunk of stream) {
     const parts = chunk.candidates?.[0]?.content?.parts ?? [];
@@ -46,12 +48,19 @@ export async function* toWireStreamChunks(stream: GeminiStream): AsyncGenerator<
     if (geminiRefusal(chunk.candidates?.[0], chunk.promptFeedback).refusal) {
       // A blocked prompt has no candidate, so no finish reason either.
       finished = true;
+      refused = true;
       yield { type: 'refusal' };
+      // A block that arrives after `tool_calls` still wins: core reads a later `stop` as refused.
+      if (reportedToolCalls) yield { type: 'finish', reason: 'stop' };
     }
 
-    const finish = geminiFinishReason(chunk.candidates?.[0]?.finishReason);
+    const finish = geminiFinishReason(
+      chunk.candidates?.[0]?.finishReason,
+      toolCallIndex > 0 && !refused,
+    );
     if (finish) {
       finished = true;
+      reportedToolCalls = finish === 'tool_calls';
       yield { type: 'finish', reason: finish };
     }
 
