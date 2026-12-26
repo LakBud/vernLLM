@@ -64,7 +64,11 @@ export interface RateLimitOptions {
 }
 
 export interface AimdOptions {
-  /** Added to the requests-per-minute ceiling on every clean release. */
+  /**
+   * How much the requests-per-minute ceiling rises over one minute of calls at that ceiling. Each
+   * clean release adds `increaseBy` divided by the ceiling, so fewer calls raise it more slowly and
+   * the ceiling can be fractional.
+   */
   increaseBy: number;
   /** Multiplied against the ceiling on a rate-limit signal. Must be greater than `0` and at most `1`; clamped otherwise. */
   decreaseFactor: number;
@@ -438,10 +442,14 @@ export class RateLimiter implements RateLimiterAdapter {
     this.requests.resize(next(this.aimd, this.requests.getCapacity()));
   }
 
-  /** AIMD's additive-increase half: grows the ceiling by `aimd.increaseBy` on a clean release. No-op without `aimd`/`requestsPerMinute`. */
+  /**
+   * AIMD's additive-increase half, on a clean release. Divided by the ceiling so that a minute of
+   * calls adds about `increaseBy` in total, which the once a minute shrink can keep up with. The
+   * Redis limiter's resize script does the same arithmetic. No-op without `aimd`.
+   */
   private growOnSuccess(): void {
     this.resizeRequestsCeiling((aimd, current) =>
-      Math.min(current + aimd.increaseBy, aimd.maxCapacity),
+      Math.min(current + aimd.increaseBy / current, aimd.maxCapacity),
     );
   }
 

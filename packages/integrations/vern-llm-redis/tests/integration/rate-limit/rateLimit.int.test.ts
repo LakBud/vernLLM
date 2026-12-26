@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { RateLimiter } from 'vern-llm';
 import { describe, expect, vi } from 'vitest';
 
 import { fromIoredisSubscriber } from '../../../src/clients/ioredis.js';
@@ -298,9 +299,64 @@ describe.concurrent('redisRateLimit, real Redis, AIMD shared across two processe
 
       (await b.acquire(1)).release(1, true);
 
-      await waitUntil(async () => (await cap(redis, capKey)) === 9, { timeoutMs: 5000 });
+      await waitUntil(async () => (await cap(redis, capKey)) === 8.125, { timeoutMs: 5000 });
     });
   });
+
+  it.for([
+    { seed: 1, start: 16, increaseBy: 10, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 100 },
+    { seed: 2, start: 3, increaseBy: 500, decreaseFactor: 0.7, minCapacity: 1.5, maxCapacity: 900 },
+    { seed: 3, start: 90, increaseBy: 0.3, decreaseFactor: 0.9, minCapacity: 50, maxCapacity: 91 },
+  ])(
+    'keeps the same AIMD ceiling as the in memory limiter over random calls, seed $seed',
+    async ({ seed, start, ...limits }, { redis, makeLimiter }) => {
+      const keyPrefix = uniquePrefix('rl');
+      const options = {
+        requestsPerMinute: start,
+        aimd: { ...limits, proactiveFloor: 5 },
+      };
+      const shared = makeLimiter({ ...options, keyPrefix });
+      // Private state, so a success needs no room in core and time passes without fake timers.
+      const local = new RateLimiter(options) as unknown as Pick<
+        RateLimiter,
+        'signalRateLimit' | 'reactToRateLimitHint'
+      > & {
+        requests: { getCapacity(): number };
+        lastShrinkAt?: number;
+        makeRelease(tokens: number): (actualTokens?: number, success?: boolean) => void;
+      };
+      const capKey = `{${keyPrefix}:rpm}:aimd`;
+      const stored = async () => Number((await redis.hget(capKey, 'cap')) ?? start);
+      let state = seed;
+      const random = () => (state = (state * 48_271) % 2_147_483_647) / 2_147_483_647;
+
+      for (let step = 0; step < 300; step++) {
+        const pick = random();
+
+        if (pick < 0.7) {
+          const success = pick < 0.6;
+          await redis.del(`${keyPrefix}:rpm`); // a full bucket, so the take never waits
+          (await shared.acquire(0)).release(undefined, success);
+          local.makeRelease(0)(undefined, success);
+        } else if (pick < 0.8) {
+          shared.signalRateLimit();
+          local.signalRateLimit();
+        } else if (pick < 0.85) {
+          const hint = { remainingRequests: Math.floor(random() * 10) };
+          shared.reactToRateLimitHint(hint);
+          local.reactToRateLimitHint(hint);
+        } else if (local.lastShrinkAt !== undefined) {
+          // Time passing, as both see it: the last shrink moves further back.
+          local.lastShrinkAt -= 25_000;
+          await redis.hincrby(capKey, 'shrunkAt', -25_000);
+        }
+
+        await waitUntil(async () => (await stored()) === local.requests.getCapacity(), {
+          intervalMs: 2,
+        });
+      }
+    },
+  );
 
   it('a shrunk ceiling survives the bucket expiring while idle', async ({ redis, makeLimiter }) => {
     const keyPrefix = uniquePrefix('rl');

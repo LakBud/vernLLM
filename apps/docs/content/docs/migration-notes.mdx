@@ -18,6 +18,25 @@ for. Now it runs until the first text or tool call. All of this counts against i
 
 Raise `deadlineMs` if a model takes longer than it to start answering.
 
+## 3.3.0: `aimd.increaseBy` is spread over a minute
+
+`increaseBy` used to be added on every clean release, so the ceiling jumped back within seconds of a
+429 while it was lowered at most once a minute. It is now how much the ceiling rises over one minute
+of calls at that ceiling: each release adds `increaseBy` divided by the ceiling.
+
+```ts
+const rateLimit = {
+  requestsPerMinute: 500,
+  aimd: { increaseBy: 50, decreaseFactor: 0.5, minCapacity: 50, maxCapacity: 1000 },
+};
+// Before: 500 successes raised a ceiling of 500 to the 1000 maximum
+// Now: they raise it to about 548
+```
+
+Review your value. A small one that worked before, such as `1`, now recovers far more slowly. About a
+tenth of the provider's limit is a good start. The ceiling can now be fractional. See
+[AIMD](/docs/core/rate-limiting#aimd).
+
 ## 3.3.0: Settings that could never work now throw
 
 These used to be accepted and now throw `LLMError('invalid_params')`:
