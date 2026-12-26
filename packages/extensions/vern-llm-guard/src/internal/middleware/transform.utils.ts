@@ -80,6 +80,7 @@ export function createTransform(getLive: () => Live): NonNullable<GuardMiddlewar
         state.redacted += replacements.length;
         messages = applyReplacements(messages, extracted, replacements);
       }
+      state.sent.push(messages);
       // After redaction, which finds values by their position in the text as it was sent.
       if (state.compiled.spotlight !== undefined && state.marker !== undefined) {
         // Text another transform added is marked too, so an answer may echo the marker.

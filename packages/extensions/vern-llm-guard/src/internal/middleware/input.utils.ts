@@ -76,6 +76,8 @@ export async function scanRequest(
       marked: compiled.spotlight !== undefined && hasMarkable(request.messages, compiled.spotlight),
       cache,
       tokens,
+      known: [],
+      sent: [],
       inputText: extracted.segments.filter((segment): segment is Segment => !isImage(segment)),
       labels: scanned.unknown ? undefined : scanned.labels,
       input: scanned.report,

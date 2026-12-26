@@ -12,6 +12,9 @@ description: How guard checks apply to a stored answer on a cache hit, and what 
   rerun to such a target counts too. Each of those calls is paid for, unless it joined a running
   request with the same values
 - When that can happen, callers share a running request only when they sent the same values
+- An input `redact` or `block` check whose detector has `callView: true` is asked again for each
+  attempt and may change its mind, so callers share a running request only when all the guard reads
+  in theirs is equal
 - `audit`, `label` and `parallel` checks, a check whose `when` says no, and roles a check does not
   read, hold nothing back
 - A value that another transform adds is kept out of the cache only when a `redact` check finds it.

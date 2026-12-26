@@ -119,6 +119,18 @@ const down: Detector = () => {
   throw new Error('down');
 };
 
+/** Reads the call, so it is asked about a text again, and says something else about an email then. */
+function changing(says: (boolean | 'throws')[]): Detector {
+  let asked = 0;
+  const detect: Detector = (segments) =>
+    segments.flatMap(({ text }, segment) => {
+      const said = text.includes('jane') && says[asked++];
+      if (said === 'throws') throw new Error('down');
+      return said ? [{ segment, start: 5, end: 18 }] : [];
+    });
+  return Object.assign(detect, { callView: true as const });
+}
+
 /** A mask that works for the request's scan and throws for an attempt's. */
 function failsLater(): Partial<Parameters<typeof harness>[0]> {
   let calls = 0;
@@ -164,6 +176,22 @@ function gated() {
     },
   };
   return { client, calls, open };
+}
+
+/** Runs the first call twice, from outside the guard. */
+function rerunFirst(): VernLLMMiddleware {
+  let calls = 0;
+  return {
+    name: 'rerun',
+    position: -200,
+    reruns: true,
+    wrap: async (_request, next) => {
+      const result = await next();
+      if (++calls > 1) return result;
+      await read(result.value);
+      return next.again!();
+    },
+  };
 }
 
 /** Starts every call, then lets the provider answer. */
@@ -293,23 +321,111 @@ describe.each([false, true])('a target that is given the real value (stream: %s)
   });
 
   it("keeps the answer of a check's `when` for a rerun by another middleware", async () => {
-    const rerun: VernLLMMiddleware = {
-      name: 'rerun',
-      position: -200,
-      reruns: true,
-      wrap: async (_request, next) => {
-        await read((await next()).value);
-        return next.again!();
-      },
-    };
     let asked = 0;
     const when = () => ++asked === 1;
     const { first, second, stored } = await twice([pii({ redactFor: undefined, when })], stream, {
-      extra: [rerun],
+      extra: [rerunFirst()],
     });
 
     expect(first).toBe('got mail jane@acme.com');
     expect(second).not.toContain('jane@acme.com');
+    expect(stored).not.toContain('jane@acme.com');
+    // One for each of the two calls.
+    expect(asked).toBe(2);
+  });
+
+  it.each<[string, Partial<Check>, (boolean | 'throws')[]]>([
+    ['fails open', { onError: 'open' }, [false, 'throws']],
+    ['finds a value it lets through', { redactFor: () => false }, [false, true]],
+    ['misses what it had found', {}, [true, false]],
+  ])(
+    'gives nothing away when a detector that reads the call later %s',
+    async (_name, over, says) => {
+      const checks = () => [pii({ redactFor: undefined, ...over, detect: changing(says) })];
+      const texts = ['mail jane@acme.com', 'hello', 'hello'];
+      const { answers, sent } = await together(checks(), texts, stream);
+      const { second, stored } = await twice(checks(), stream);
+
+      expect(answers).toEqual(['got mail jane@acme.com', 'got hello', 'got hello']);
+      // Equal requests still share.
+      expect(sent).toBe(2);
+      expect(second).toBe('got hello');
+      expect(stored).not.toContain('jane@acme.com');
+    },
+  );
+
+  it('is kept out when only the rerun misses what the first run found', async () => {
+    const checks = [pii({ redactFor: undefined, detect: changing([true, true, false, false]) })];
+    const { first, second, stored } = await twice(checks, stream, { extra: [rerunFirst()] });
+
+    expect(first).toBe('got mail jane@acme.com');
+    // The first run's answer, which holds a token, may be stored.
+    expect(second).not.toContain('jane@acme.com');
+    expect(stored).not.toContain('jane@acme.com');
+  });
+
+  it('is kept out when a rerun without a memo misses what the first run found', async () => {
+    const { callView: _, ...plain } = { detect: changing([true, false]), callView: true };
+    const detect: Detector = (segments, signal) => plain.detect(segments, signal);
+    const { second, stored } = await twice([pii({ redactFor: undefined, detect })], stream, {
+      guard: { memo: false },
+      extra: [rerunFirst()],
+    });
+
+    expect(second).not.toContain('jane@acme.com');
+    expect(stored).not.toContain('jane@acme.com');
+  });
+
+  it('is kept out when a rerun was sent before the first run found the value', async () => {
+    const { client, calls, open } = gated();
+    const written: unknown[] = [];
+    let asked = 0;
+    // The first run's scan ends once the rerun, which found nothing, is with the provider.
+    const detect: Detector = async (segments) => {
+      if (asked++ > 0) return [];
+      while (calls.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      return segments.map((_segment, segment) => ({ segment, start: 5, end: 18 }));
+    };
+    const parallel: VernLLMMiddleware = {
+      name: 'parallel',
+      position: -200,
+      reruns: true,
+      wrap: async (_request, next) => {
+        const first = next();
+        const again = await next.again!();
+        await read((await first).value);
+        return again;
+      },
+    };
+    const { llm } = harness(
+      { checks: [pii({ redactFor: undefined, detect })], memo: false },
+      {
+        client,
+        cache: {
+          get: async () => ({ hit: false, value: null }),
+          set: async (_key, value) => void written.push(value),
+        },
+        middleware: [parallel],
+      },
+    );
+    const call = { userContent: 'mail jane@acme.com', jsonMode: false as const, stream };
+    const answer = llm.cachedCall({ cacheKey: 'k', ttl: 60_000, call }).then(read);
+    while (calls.length < 2) await new Promise((resolve) => setImmediate(resolve));
+    open();
+
+    await expect(answer).resolves.toBe('got mail jane@acme.com');
+    expect(JSON.stringify(written)).not.toContain('jane@acme.com');
+  });
+
+  it("does not ask a check's `when` again after it threw", async () => {
+    let asked = 0;
+    const when = () => {
+      asked++;
+      throw new Error('down');
+    };
+    const { second, stored } = await twice([pii({ when, onError: 'open' })], stream);
+
+    expect(second).toBe('got hello');
     expect(stored).not.toContain('jane@acme.com');
     // One for each of the two calls.
     expect(asked).toBe(2);

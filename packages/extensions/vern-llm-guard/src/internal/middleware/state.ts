@@ -2,7 +2,7 @@ import type { OutputReport, PhaseReport, Segment } from '../../types/index.js';
 import type { CompiledCheck, CompiledChecks } from '../../types/resolvedConfig.js';
 import type { CallCache, Memo } from '../scan/types.js';
 import type { TokenMap } from '../tokens/tokens.js';
-import type { AttemptContext } from 'vern-llm';
+import type { AttemptContext, WireCallRequest } from 'vern-llm';
 
 /** The key of this guard's state in `ctx.own`, shared by `wrap` and every `transform` of a call. */
 export const STATE = 'state';
@@ -13,6 +13,10 @@ export interface CallState {
   memo: Memo | undefined;
   cache: CallCache;
   tokens: TokenMap;
+  /** The tokens of every run of this call, reruns included. One list, shared by all of them. */
+  known: TokenMap[];
+  /** What each attempt of this run sent, after redaction. */
+  sent: WireCallRequest['messages'][];
   /** The request's text as the caller sent it, which an output check with `call` reads. */
   inputText: readonly Segment[];
   labels: readonly string[] | undefined;
