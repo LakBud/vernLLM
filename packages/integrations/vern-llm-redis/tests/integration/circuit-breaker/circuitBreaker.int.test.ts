@@ -382,6 +382,7 @@ describe('redisCircuitBreaker, late outcomes', () => {
       const slow = make(redisA, keyPrefix, { ...options, isolateByModel });
       const other = make(redisB, keyPrefix, { ...options, isolateByModel });
       const late = admit(slow);
+      await trackedA.replied();
 
       await openAndRecover(other);
       slow.recordFailure('m', late, 'connection_failed');
@@ -394,7 +395,9 @@ describe('redisCircuitBreaker, late outcomes', () => {
       );
 
       // A call admitted since still counts.
-      slow.recordFailure('m', admit(slow));
+      const since = admit(slow);
+      await trackedA.replied();
+      slow.recordFailure('m', since);
       await waitUntil(async () => (await slow.readState!('m')) !== 'closed');
     },
   );
@@ -407,6 +410,7 @@ describe('redisCircuitBreaker, late outcomes', () => {
     other.recordFailure('m');
     await other.readState!('m');
     const late = admit(stale);
+    await trackedA.replied();
 
     await waitUntil(async () => (await other.readState!('m')) === 'half-open');
     await other.prepare!('m');
@@ -441,7 +445,7 @@ describe('redisCircuitBreaker, late outcomes', () => {
     breaker.open!('m');
     breaker.close!('m');
     const newer = admit(breaker);
-    await breaker.readState!('m');
+    await answered();
     breaker.recordFailure('m', newer);
     breaker.recordSuccess('m', late);
     await answered();
@@ -537,6 +541,7 @@ describe('redisCircuitBreaker, late outcomes', () => {
     const breaker = make(redisA, keyPrefix, { threshold: 5 });
 
     const lost = admit(breaker);
+    await answered();
     await redisA.del(keyPrefix);
     breaker.recordFailure('m', lost);
     await waitUntil(async () => (await redisA.hget(keyPrefix, 'failures')) === '1');
@@ -544,6 +549,7 @@ describe('redisCircuitBreaker, late outcomes', () => {
     // What an older version leaves: no record of when the circuit last changed.
     await redisA.hset(keyPrefix, 'state', 'closed', 'failures', '1', 'ver', '1');
     const old = admit(breaker);
+    await answered();
     breaker.recordFailure('m', old);
     await waitUntil(async () => (await redisA.hget(keyPrefix, 'failures')) === '2');
   });
@@ -555,6 +561,8 @@ describe('redisCircuitBreaker, late outcomes', () => {
     scripts.mockRejectedValueOnce(new Error('lost'));
 
     const context = admit(breaker);
+    // The check has failed, not merely still pending, when the outcome is reported.
+    await answered();
     breaker.recordFailure('m', context);
     await waitUntil(async () => (await redisB.hget(keyPrefix, 'failures')) === '1');
     scripts.restore();
