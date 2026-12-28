@@ -52,6 +52,7 @@ interface CircuitBreakerAdapter {
 import { VernLLM } from 'vern-llm';
 import type { CircuitBreakerAdapter } from 'vern-llm';
 import { LLMError } from 'vern-llm';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 class RedisCircuitBreaker implements CircuitBreakerAdapter {
   private threshold = 5;
@@ -66,16 +67,18 @@ class RedisCircuitBreaker implements CircuitBreakerAdapter {
     if (to === 'open') alerting.page(`circuit opened for ${model}`);
   };
 
-  private state = new Map<string, string | null>();
+  // Local copy: until when each model's circuit is open.
+  private openUntil = new Map<string, number>();
 
   // Refreshes the local copy from Redis, awaited right before assertClosed.
+  // Only an open circuit's key expires, so no time left means closed.
   async prepare(model = 'default') {
-    this.state.set(model, await redis.get(`breaker:${model}:state`));
+    this.openUntil.set(model, Date.now() + (await redis.pttl(`breaker:${model}:state`)));
   }
 
   // Synchronous: decides from the copy `prepare` just refreshed.
   assertClosed(model = 'default') {
-    if (this.state.get(model) === 'open') {
+    if (this.getState(model) === 'open') {
       throw new LLMError('Circuit open', 'circuit_open', { code: 'circuit_cooling_down' });
     }
   }
@@ -85,6 +88,7 @@ class RedisCircuitBreaker implements CircuitBreakerAdapter {
       (await redis.get(`breaker:${model}:state`)) === 'open' ? 'open' : 'closed';
     await redis.set(`breaker:${model}:failures`, 0);
     await redis.set(`breaker:${model}:state`, 'closed');
+    this.openUntil.delete(model);
     // Only a real transition, matching onStateChange's "never a no-op" contract.
     if (previousState !== 'closed') this.onStateChange(previousState, 'closed', 0, model);
   }
@@ -95,17 +99,19 @@ class RedisCircuitBreaker implements CircuitBreakerAdapter {
       const previousState =
         (await redis.get(`breaker:${model}:state`)) === 'open' ? 'open' : 'closed';
       await redis.set(`breaker:${model}:state`, 'open', 'PX', this.cooldownMs);
+      this.openUntil.set(model, Date.now() + this.cooldownMs);
       if (previousState !== 'open') this.onStateChange(previousState, 'open', failures, model);
     }
   }
 
-  async getState(model = 'default') {
-    return (await redis.get(`breaker:${model}:state`)) === 'open' ? 'open' : 'closed';
+  // Compares with the clock, so the circuit closes on time even with no new refresh.
+  getState(model = 'default') {
+    return Date.now() < (this.openUntil.get(model) ?? 0) ? 'open' : 'closed';
   }
 }
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   circuitBreaker: new RedisCircuitBreaker(),
 });
@@ -246,7 +252,7 @@ its own trip decision, rather than reimplementing that math. Both are exported f
 root:
 
 ```ts title="redis-circuit-breaker-reusing-tripping.ts"
-import { ConsecutiveTripping, type CircuitBreakerAdapter } from 'vern-llm';
+import { ConsecutiveTripping, LLMError, type CircuitBreakerAdapter } from 'vern-llm';
 
 class RedisCircuitBreakerWithTripping implements CircuitBreakerAdapter {
   private tripping = new ConsecutiveTripping(5);
@@ -271,8 +277,19 @@ class RedisCircuitBreakerWithTripping implements CircuitBreakerAdapter {
     if (previousState !== 'closed') this.onStateChange(previousState, 'closed', 0, model);
   }
 
-  async assertClosed(model = 'default') {
-    /* ... */
+  private openUntil = new Map<string, number>();
+
+  // Refreshes the local copy from Redis, awaited right before assertClosed.
+  // Only an open circuit's key expires, so no time left means closed.
+  async prepare(model = 'default') {
+    this.openUntil.set(model, Date.now() + (await redis.pttl(`breaker:${model}:state`)));
+  }
+
+  // Must be synchronous: an async one never blocks a call.
+  assertClosed(model = 'default') {
+    if (Date.now() < (this.openUntil.get(model) ?? 0)) {
+      throw new LLMError('Circuit open', 'circuit_open', { code: 'circuit_cooling_down' });
+    }
   }
 }
 ```
@@ -396,7 +413,7 @@ type CooldownBackoff = (reopenCount: number, baseCooldownMs: number) => number;
 
 ```ts title="linear-cooldown-backoff.ts"
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   circuitBreaker: {
     cooldownMs: 30_000,

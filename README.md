@@ -307,9 +307,10 @@ Extensions add a capability inside the call. Each one is a [middleware](https://
 ```ts
 import { guardMiddleware, patterns } from 'vern-llm-guard';
 import { jsonSink, loggerMiddleware } from 'vern-llm-logger';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-6-sol',
   middleware: [
     loggerMiddleware({ sink: jsonSink() }),

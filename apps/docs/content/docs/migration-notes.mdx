@@ -713,9 +713,9 @@ for the current reference.
 
 ## 2.1.1: `fromOpenAI`: wrap raw OpenAI clients
 
-Passing `client: new OpenAI(...)` straight into `VernLLM` isn't a hard requirement, `LLMClient` is
-shaped to structurally match `chat.completions.create`, so a bare SDK instance satisfies it for
-basic non-streaming, text-only calls. But it silently skips two things that only live inside the
+Passing `client: new OpenAI(...)` straight into `VernLLM` does not type check with current `openai`
+versions. `LLMClient` is shaped after `chat.completions.create`, so at runtime a bare SDK instance
+still works for basic non-streaming, text-only calls. But it silently skips two things that only live inside the
 adapter layer:
 
 - **Multimodal translation.** `ContentBlock[]` `userContent` (VernLLM's provider-agnostic image
@@ -723,7 +723,7 @@ adapter layer:
   raw client gets VernLLM's internal shape passed straight through, not OpenAI's.
 - **Streaming.** The OpenAI SDK's `create` returns an async iterable when called with
   `stream: true` rather than exposing a separate `createStream` method, so a bare client has no
-  `createStream` at all. `stream: true` against an unwrapped client throws `LLMError('validation')`.
+  `createStream` at all. `stream: true` against an unwrapped client throws `LLMError('invalid_params')`.
 
 Separately, newer `openai` SDK majors (v7+) widened `ChatCompletionContentPart` to include a `file`
 variant, which can make `new OpenAI(...)` fail to typecheck against `LLMClient` even for plain
@@ -739,7 +739,7 @@ providers:
 const llm = new VernLLM({ client: new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) });
 
 // After
-import { fromOpenAI } from 'vern-llm';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const llm = new VernLLM({ client: fromOpenAI(new OpenAI({ apiKey: process.env.OPENAI_API_KEY })) });
 ```

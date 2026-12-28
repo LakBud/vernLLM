@@ -39,7 +39,7 @@ const result = await llm.call({
 </Cards>
 
 `history` must follow VernLLM's conversation ordering rules. Invalid history fails with
-`LLMError('validation')` before a provider request is made. See [Multi-turn Conversations](/docs/guides/multi-turn-conversations).
+`LLMError('invalid_params')` before a provider request is made. See [Multi-turn Conversations](/docs/guides/multi-turn-conversations).
 
 ### Multimodal input
 
@@ -237,8 +237,8 @@ overrides.
   </Card>
 </Cards>
 
-`schema` only runs after JSON parsing. Setting `jsonMode: false` with `schema` fails validation
-before the provider request instead of returning an unvalidated string.
+`schema` only runs after JSON parsing. Setting `jsonMode: false` with `schema` throws
+`LLMError('invalid_params')` before the provider request instead of returning an unvalidated string.
 
 Provider-specific `jsonSchema` and `tools` compatibility is documented in [Combining with Tools](/docs/core/structured-output#combining-with-tools).
 
@@ -302,7 +302,7 @@ billing policy.
 For `cachedCall`, `reserveUsage` and `refundUsage` belong at the top level rather than inside the
 nested `call` object. `call`'s type doesn't include them there at all, so a normally-typed caller
 gets a compile error rather than discovering the mistake later. A caller that bypasses the type
-system and sets them inside `call` anyway hits `LLMError('validation')` at runtime instead of
+system and sets them inside `call` anyway hits `LLMError('invalid_params')` at runtime instead of
 having them silently ignored.
 
 ## Type parameter

@@ -92,9 +92,10 @@ import { VernLLM } from 'vern-llm';
 import { openai } from './openai-client'; // your configured OpenAI client
 import { costTracking } from './cost-tracking-middleware';
 import { tracing } from './tracing-middleware';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   middleware: [tracing, costTracking], // order here doesn't matter, priority does
 });
@@ -151,9 +152,10 @@ import { VernLLM } from 'vern-llm';
 import { openai } from './openai-client'; // your configured OpenAI client
 import { costTracking } from './cost-tracking-middleware';
 import { tracing } from './tracing-middleware';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   middleware: [tracing, costTracking],
   onUsage: (usage) => {
