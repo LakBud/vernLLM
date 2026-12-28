@@ -669,7 +669,7 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
 
   it.each([
     ['removes it', false],
-    ['keeps its error when removing it fails too', true],
+    ['still gives the hit when removing it fails too', true],
   ])(
     'after a delete, a promotion that lands and loses its reply: %s',
     async (_label, deleteFails) => {
@@ -696,17 +696,118 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
       );
 
       const reading = cache.get('k');
-      reading.catch(() => {});
       await tick();
       await cache.delete('k');
       land();
 
-      await expect(reading).rejects.toThrow('reply lost');
+      await expect(reading).resolves.toEqual({ hit: true, value: 'old' });
       expect(deletes).toBe(2);
       await expect(inner.get('k')).resolves.toMatchObject({ hit: deleteFails });
       expect(tracked(cache)).toBe(0);
     },
   );
+
+  it('keeps a newer write over a promotion that fails', async () => {
+    const inner = new InMemoryCacheAdapter<string>();
+    const l2 = new InMemoryCacheAdapter<string>();
+    await l2.set('k', 'old', 60);
+    let fail!: () => void;
+    let sets = 0;
+    const cache = new TieredCacheAdapter<string>(
+      {
+        get: (key) => inner.get(key),
+        // Only the promotion, the first write, is held. It applies late and then fails.
+        set: async (key, value, ttl) => {
+          if (sets++ === 0) await new Promise<void>((resolve) => (fail = resolve));
+          await inner.set(key, value, ttl);
+          if (value === 'old') throw new Error('L1 full');
+        },
+        delete: (key) => inner.delete(key),
+      },
+      l2,
+    );
+
+    const reading = cache.get('k');
+    await tick();
+    await cache.set('k', 'new', 60);
+    fail();
+
+    await expect(reading).resolves.toEqual({ hit: true, value: 'old' });
+    await expect(cache.get('k')).resolves.toMatchObject({ value: 'new' });
+  });
+
+  it('gives the hit when removing an outdated promotion fails', async () => {
+    let land!: () => void;
+    const l2 = new InMemoryCacheAdapter<string>();
+    await l2.set('k', 'old', 60);
+    let deletes = 0;
+    const cache = new TieredCacheAdapter<string>(
+      {
+        get: async () => ({ hit: false, value: null }),
+        set: () => new Promise<void>((resolve) => (land = resolve)),
+        delete: async () => {
+          if (deletes++ > 0) throw new Error('cleanup failed');
+        },
+      },
+      l2,
+    );
+
+    const reading = cache.get('k');
+    await tick();
+    await cache.delete('k');
+    land();
+
+    await expect(reading).resolves.toEqual({ hit: true, value: 'old' });
+    expect(deletes).toBe(2);
+  });
+
+  const brokenGets: Array<[string, () => Promise<never>]> = [
+    [
+      'throws',
+      () => {
+        throw new Error('L1 down');
+      },
+    ],
+    ['gives nothing', async () => undefined as never],
+  ];
+
+  describe.each(brokenGets)('when the L1 get %s', (_name, get) => {
+    const l1 = { get, set: async () => {} };
+
+    it('asks L2', async () => {
+      const l2 = new InMemoryCacheAdapter<string>();
+      await l2.set('k', 'v', 60);
+
+      await expect(new TieredCacheAdapter<string>(l1, l2).get('k')).resolves.toEqual({
+        hit: true,
+        value: 'v',
+      });
+    });
+
+    it(`${_name === 'throws' ? 'leaves' : 'fills'} L1`, async () => {
+      const set = vi.fn(async () => {});
+      const l2 = new InMemoryCacheAdapter<string>();
+      await l2.set('k', 'v', 60);
+
+      await new TieredCacheAdapter<string>({ get, set }, l2).get('k');
+
+      expect(set).toHaveBeenCalledTimes(_name === 'throws' ? 0 : 1);
+    });
+
+    it('passes on what a failing L2 gave', async () => {
+      const failing = new TieredCacheAdapter<string>(l1, {
+        get: async () => {
+          throw new Error('L2 down');
+        },
+        set: async () => {},
+      });
+      const empty = new TieredCacheAdapter<string>(l1, { get, set: async () => {} });
+
+      await expect(failing.get('k')).rejects.toThrow('L2 down');
+      if (_name === 'throws') await expect(empty.get('k')).rejects.toThrow('L1 down');
+      else await expect(empty.get('k')).resolves.toBeUndefined();
+    });
+  });
 
   it('still writes and deletes while a promotion into L1 never settles', async () => {
     const inner = new InMemoryCacheAdapter<string>();
@@ -863,6 +964,42 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
       await cache.delete('k');
 
       expect(resolveKey).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('NormalizedCacheAdapter over an adapter with its own resolveKey', () => {
+  const lowercasing = () => {
+    const inner = new InMemoryCacheAdapter<string>();
+    return Object.assign(inner, { resolveKey: async (key: string) => key.toLowerCase() });
+  };
+
+  it.each([
+    ['alone', () => new NormalizedCacheAdapter<string>(lowercasing())],
+    [
+      'around a tiered pair',
+      () =>
+        new NormalizedCacheAdapter<string>(
+          new TieredCacheAdapter(lowercasing(), new InMemoryCacheAdapter<string>()),
+        ),
+    ],
+    [
+      'inside a tiered pair',
+      () =>
+        new TieredCacheAdapter<string>(
+          new NormalizedCacheAdapter(lowercasing()),
+          new InMemoryCacheAdapter<string>(),
+        ),
+    ],
+  ])('matches by both rules %s', async (_name, build) => {
+    const cache = build();
+
+    const key = await cache.resolveKey!(' Hello\r\n');
+    expect(key).toBe('hello');
+    await expect(cache.resolveKey!(key)).resolves.toBe(key);
+    await cache.set(key, 'v', 60);
+    await expect(cache.get(await cache.resolveKey!('HELLO '))).resolves.toMatchObject({
+      value: 'v',
     });
   });
 });

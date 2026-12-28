@@ -152,8 +152,10 @@ export class NormalizedCacheAdapter<T = unknown> implements CacheAdapter<T> {
     return key.normalize('NFC').replace(/\r\n?/g, '\n').trim();
   }
 
+  /** Normalizes, then asks the inner adapter's `resolveKey` if it has one. */
   async resolveKey(key: string): Promise<string> {
-    return this.normalize(key);
+    const normalized = this.normalize(key);
+    return this.inner.resolveKey ? this.inner.resolveKey(normalized) : normalized;
   }
 
   async get(key: string): Promise<{ hit: boolean; value: T | null }> {
@@ -193,7 +195,8 @@ interface TieredRead {
  * an L2 entry this adapter wrote. A promoted entry another process wrote keeps `l1Ttl`, since L2
  * doesn't report remaining ttl. An L2 hit is not promoted when this adapter wrote or deleted the key,
  * as `resolveKey` sees it, while it was being read. Nor is it while `resolveKey` has yet to say
- * whether an overlapping write was for that key.
+ * whether an overlapping write was for that key. A failed L1 `get` still asks L2, without promoting,
+ * and a failed promotion does not lose the L2 hit.
  */
 export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
   /** L2 expiry (epoch ms) per key this adapter wrote, oldest write first. */
@@ -229,8 +232,14 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
   }
 
   async get(key: string): Promise<{ hit: boolean; value: T | null }> {
-    const l1Result = await this.l1.get(key);
-    if (l1Result.hit) return l1Result;
+    let l1Result: { hit: boolean; value: T | null } | undefined;
+    try {
+      l1Result = await this.l1.get(key);
+    } catch {
+      // L1 may hold something newer than L2, so nothing is promoted over it.
+      return this.l2.get(key);
+    }
+    if (l1Result?.hit) return l1Result;
 
     const read: TieredRead = {
       key: { raw: key },
@@ -244,20 +253,19 @@ export class TieredCacheAdapter<T = unknown> implements CacheAdapter<T> {
     try {
       const l2Result = await this.l2.get(key);
 
-      if (l2Result.hit && !this.checkOverlaps(read)) {
-        // A slow L1 can apply this after what replaced it. L2 still has the newer value.
-        const dropOutdated = async () => {
-          if (this.checkOverlaps(read)) await this.l1.delete?.(key);
-        };
-
+      if (l2Result?.hit && !this.checkOverlaps(read)) {
+        // Neither a failed copy nor a failed removal may lose the hit.
         try {
           await this.l1.set(key, l2Result.value as T, this.promotionTtl(key));
-        } catch (error) {
-          // It may have been applied all the same. A failed cleanup must not replace this error.
-          await dropOutdated().catch(() => {});
-          throw error;
+        } catch {
+          // It may have been applied all the same, so the check below still runs.
         }
-        await dropOutdated();
+        // A slow L1 can apply this after what replaced it. L2 still has the newer value.
+        try {
+          if (this.checkOverlaps(read)) await this.l1.delete?.(key);
+        } catch {
+          // The entry then stays until its L1 ttl ends.
+        }
       }
 
       return l2Result;

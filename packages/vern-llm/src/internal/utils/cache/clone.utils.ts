@@ -1,8 +1,16 @@
+/** What `exact` accepts. A subclass of one comes back as its base, so it is not listed. */
+const EXACT = new Set<unknown>([Object, Array, Map, Set, Date].map((type) => type.prototype));
+
 /**
  * Whether `structuredClone` copies `value` faithfully all the way down. A class instance would lose
- * its methods, and functions or symbols can't be cloned.
+ * its methods, and functions or symbols can't be cloned. `exact` accepts only the prototypes
+ * above, so a subclass of `Array` or a `Buffer` is refused.
  */
-export function isFaithfullyCloneable(value: unknown, seen = new Set<object>()): boolean {
+export function isFaithfullyCloneable(
+  value: unknown,
+  exact = false,
+  seen = new Set<object>(),
+): boolean {
   if (value === null) return true;
 
   const type = typeof value;
@@ -12,6 +20,8 @@ export function isFaithfullyCloneable(value: unknown, seen = new Set<object>()):
   const object = value as object;
   if (seen.has(object)) return true;
   seen.add(object);
+
+  if (exact && !EXACT.has(Object.getPrototypeOf(object))) return false;
 
   if (
     object instanceof Date ||
@@ -24,14 +34,16 @@ export function isFaithfullyCloneable(value: unknown, seen = new Set<object>()):
 
   if (object instanceof Map) {
     for (const [key, item] of object) {
-      if (!isFaithfullyCloneable(key, seen) || !isFaithfullyCloneable(item, seen)) return false;
+      if (!isFaithfullyCloneable(key, exact, seen) || !isFaithfullyCloneable(item, exact, seen)) {
+        return false;
+      }
     }
     return true;
   }
 
   if (object instanceof Set) {
     for (const item of object) {
-      if (!isFaithfullyCloneable(item, seen)) return false;
+      if (!isFaithfullyCloneable(item, exact, seen)) return false;
     }
     return true;
   }
@@ -44,16 +56,16 @@ export function isFaithfullyCloneable(value: unknown, seen = new Set<object>()):
 
   for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(object))) {
     if (!('value' in descriptor)) return false;
-    if (!isFaithfullyCloneable(descriptor.value, seen)) return false;
+    if (!isFaithfullyCloneable(descriptor.value, exact, seen)) return false;
   }
 
   return true;
 }
 
 /** A faithful copy of `value`, or `undefined` when it has none. */
-export function snapshot(value: unknown): { value: unknown } | undefined {
+export function snapshot(value: unknown, exact = false): { value: unknown } | undefined {
   try {
-    return isFaithfullyCloneable(value) ? { value: structuredClone(value) } : undefined;
+    return isFaithfullyCloneable(value, exact) ? { value: structuredClone(value) } : undefined;
   } catch {
     // A proxy passes for a plain object and still can't be cloned.
     return undefined;

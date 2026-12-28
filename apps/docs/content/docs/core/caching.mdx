@@ -75,6 +75,10 @@ it settles.
 This prevents a cache stampede where many simultaneous callers trigger their own expensive request
 before the first one has populated the cache.
 
+An answer made only of plain objects, arrays, maps, sets, dates and simple values is copied for each
+caller that joins, so changing one leaves the others alone. Anything else, such as a class instance,
+a subclass of `Array` or a function, is shared between them.
+
 Each coalesced caller has its own `signal` and its own usage-hook lifecycle. Aborting one coalesced
 caller does not cancel the shared in-flight operation for other callers; that caller's top-level
 `signal` can reject its own call before the shared operation settles. Only callers that remain
@@ -122,8 +126,11 @@ run out every caller gets an `LLMError` with code `response_truncated` instead o
 
 ## Slow or failing caches
 
-A `get` that errors is treated as a miss, and a failed write is logged. A `resolveKey` that rejects
-fails the call.
+A `get` that errors or returns nothing is treated as a miss, and a failed write is logged.
+
+If `resolveKey` throws, rejects or returns no string, the call goes on as a miss: the cache is neither
+read nor written, and `deleteCache` deletes nothing. Both are logged. Such a call never shares a
+request with another, since equal `cacheKey`s can stand for different entries.
 
 A cache that is slow to read, in `resolveKey` or `get`, is waited on until the caller's `signal` or
 `deadlineMs` ends that caller's wait. Without either, a read that never settles never returns, so
@@ -181,7 +188,7 @@ as-is, exactly like before.
 
 ### `NormalizedCacheAdapter`
 
-Wraps another adapter (defaults to `InMemoryCacheAdapter`) and normalizes keys across `get`, `set`, `delete`, and `resolveKey`. It only drops what can't change meaning: Unicode composition, line endings, and outer whitespace. Case and punctuation stay, so `"2+2"` and `"2-2"` never share an answer.
+Wraps another adapter (defaults to `InMemoryCacheAdapter`) and normalizes keys across `get`, `set`, `delete`, and `resolveKey`. If that adapter has its own `resolveKey`, it is given the normalized key. It only drops what can't change meaning: Unicode composition, line endings, and outer whitespace. Case and punctuation stay, so `"2+2"` and `"2-2"` never share an answer.
 
 ```ts title="normalized-cache.ts"
 import { NormalizedCacheAdapter } from 'vern-llm';
@@ -219,6 +226,11 @@ enough, versus reaching for semantic matching.
 Composes two adapters into an L1/L2 cache: checks a fast local adapter first, falls back to a
 shared/slower adapter on a miss, and writes the result back into L1 so the next lookup on this
 process skips L2 entirely.
+
+If the L1 `get` fails, L2 is asked and its value is not copied into L1, which may hold a newer one.
+An L1 `get` that returns nothing is a miss. A failed copy into L1 still returns the L2 hit. The
+adapter logs none of these. An L2 `get` that fails makes the whole `get` fail, which `cachedCall`
+logs and treats as a miss.
 
 ```ts title="tiered-cache.ts"
 import { InMemoryCacheAdapter, TieredCacheAdapter } from 'vern-llm';
