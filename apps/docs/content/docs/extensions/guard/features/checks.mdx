@@ -67,6 +67,10 @@ patterns(['email', 'phone', 'card', 'iban', 'ip', 'secrets']); // validated: Luh
 patterns({ ticket: /TCK-\d{6}/g }); // your own expressions, one label each
 ```
 
+Email addresses are found when their letters are Latin, Greek or Cyrillic. An IBAN is found in
+capitals or all lowercase, not in a mix. Digits after a date can be read as a phone number, as in a
+log line such as `2026-12-22 404 1532 8080`.
+
   </Tab>
   <Tab value="keywords">
 
