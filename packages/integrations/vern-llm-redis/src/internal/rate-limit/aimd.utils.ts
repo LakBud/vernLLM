@@ -9,7 +9,7 @@ export interface AimdOptions {
    * successful release adds `increaseBy` divided by the ceiling.
    */
   increaseBy: number;
-  /** Multiplies the ceiling on a rate limit signal, in (0, 1]. */
+  /** Multiplies the ceiling on a rate limit signal. Above 0 and at most 1, clamped otherwise. */
   decreaseFactor: number;
   /** Lowest ceiling. */
   minCapacity: number;
@@ -19,12 +19,15 @@ export interface AimdOptions {
   proactiveFloor?: number;
 }
 
-/** Throws `LLMError('invalid_params')` for an unusable AIMD config. */
-export function assertValidAimd(aimd: AimdOptions, requestsPerMinute: number | undefined): void {
+/**
+ * Throws `LLMError('invalid_params')` for an unusable AIMD config, else clamps it. Same rules as
+ * core: a negative `increaseBy` and an out of range `decreaseFactor` are clamped.
+ */
+export function resolveAimd(aimd: AimdOptions, requestsPerMinute: number | undefined): AimdOptions {
   if (!requestsPerMinute) {
     throw new LLMError('aimd requires requestsPerMinute to be set.', 'invalid_params');
   }
-  for (const name of ['minCapacity', 'maxCapacity'] as const) {
+  for (const name of ['minCapacity', 'maxCapacity', 'increaseBy', 'decreaseFactor'] as const) {
     if (!Number.isFinite(aimd[name])) {
       throw new LLMError(`aimd.${name} (${aimd[name]}) must be a finite number.`, 'invalid_params');
     }
@@ -41,19 +44,6 @@ export function assertValidAimd(aimd: AimdOptions, requestsPerMinute: number | u
       'invalid_params',
     );
   }
-  if (!Number.isFinite(aimd.increaseBy) || aimd.increaseBy <= 0) {
-    throw new LLMError('aimd.increaseBy must be a finite number greater than 0.', 'invalid_params');
-  }
-  if (
-    !Number.isFinite(aimd.decreaseFactor) ||
-    aimd.decreaseFactor <= 0 ||
-    aimd.decreaseFactor > 1
-  ) {
-    throw new LLMError(
-      'aimd.decreaseFactor must be a finite number greater than 0 and at most 1.',
-      'invalid_params',
-    );
-  }
   if (
     aimd.proactiveFloor !== undefined &&
     (!Number.isFinite(aimd.proactiveFloor) || aimd.proactiveFloor < 0)
@@ -63,4 +53,12 @@ export function assertValidAimd(aimd: AimdOptions, requestsPerMinute: number | u
       'invalid_params',
     );
   }
+
+  return {
+    increaseBy: Math.max(0, aimd.increaseBy),
+    decreaseFactor: Math.min(1, Math.max(Number.MIN_VALUE, aimd.decreaseFactor)),
+    minCapacity: aimd.minCapacity,
+    maxCapacity: aimd.maxCapacity,
+    proactiveFloor: aimd.proactiveFloor,
+  };
 }

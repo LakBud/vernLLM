@@ -100,8 +100,8 @@ An aborted signal on a queued call removes it from the queue immediately and rej
 ## Estimating tokens
 
 `tokensPerMinute` needs a token count before the request is sent, when the real count isn't known
-yet. The default estimate is a `chars / 4` heuristic over message text, 1,600 tokens per image, plus
-the requested `maxTokens`:
+yet. The default estimate is a `chars / 4` heuristic over message text, tool call arguments, tool
+definitions and JSON schemas, 1,600 tokens per image, plus the requested `maxTokens`:
 
 ```ts title="rate-limiting-default-estimate.ts"
 Math.ceil(textChars / 4) + images * 1_600 + (request.max_tokens ?? 0);
@@ -147,7 +147,8 @@ Provide `estimateTokens` to use a real tokenizer, or any other heuristic your pr
 mix calls for:
 
 ```ts title="rate-limiting-custom-estimate.ts"
-import { encode } from 'gpt-tokenizer';
+import { countTokens } from 'gpt-tokenizer';
+import { requestText } from './request-text.js';
 
 const llm = new VernLLM({
   client: fromOpenAI(openai),
@@ -155,15 +156,17 @@ const llm = new VernLLM({
   rateLimit: {
     tokensPerMinute: 200_000,
     estimateTokens: (request) => {
-      const promptTokens = request.messages.reduce(
-        (sum, m) => sum + encode(typeof m.content === 'string' ? m.content : '').length,
-        0,
-      );
-      return promptTokens + (request.max_tokens ?? 0);
+      const { text, images } = requestText(request);
+      // Nothing disallowed, so `<|endoftext|>` in a message is plain text instead of an error.
+      const textTokens = countTokens(text, { disallowedSpecial: new Set() });
+      return textTokens + images * 1_600 + (request.max_tokens ?? 0);
     },
   },
 });
 ```
+
+`requestText` is the helper on the [Tokenizer](/docs/customization/tokenizer) page. It gathers what
+the default counts, so tool definitions and images are not lost.
 
 ## Per-attempt, not per-call
 

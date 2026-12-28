@@ -10,14 +10,36 @@ description: Replace VernLLM's rough characters divided by four token estimate w
 </Callout>
 
 `tokensPerMinute` needs a token count before a request is sent, before the real usage is known. By
-default VernLLM uses a rough `chars / 4` heuristic over text, 1,600 tokens per image, plus the
-requested `max_tokens`, and
+default VernLLM uses a rough `chars / 4` heuristic over message text, tool call arguments, tool
+definitions and JSON schemas, 1,600 tokens per image, plus the requested `max_tokens`, and
 self-corrects by reconciling against the real reported usage after each call.
 
-Pass `estimateTokens` to use a real tokenizer instead:
+Pass `estimateTokens` to use a real tokenizer instead. It replaces the whole default, so it has to
+count the same things. This helper gathers them, and the examples below use it:
+
+```ts title="request-text.ts"
+import type { WireRequest } from 'vern-llm';
+
+/** What the default estimate counts: the text, and the number of images. */
+export function requestText({ messages, tools, response_format }: WireRequest) {
+  const schema = response_format?.type === 'json_schema' ? response_format.json_schema : undefined;
+  const parts = [JSON.stringify(tools), JSON.stringify(schema)];
+  let images = 0;
+  for (const message of messages) {
+    for (const block of [message.content ?? ''].flat()) {
+      if (typeof block !== 'string' && block.type === 'image') images += 1;
+      else parts.push(typeof block === 'string' ? block : block.text);
+    }
+    const calls = message.role === 'assistant' ? (message.tool_calls ?? []) : [];
+    parts.push(...calls.map((call) => call.function.arguments));
+  }
+  return { text: parts.join(''), images };
+}
+```
 
 ```ts title="custom-tokenizer.ts"
-import { encode } from 'gpt-tokenizer';
+import { countTokens } from 'gpt-tokenizer';
+import { requestText } from './request-text.js';
 
 const llm = new VernLLM({
   client: openai,
@@ -25,11 +47,10 @@ const llm = new VernLLM({
   rateLimit: {
     tokensPerMinute: 200_000,
     estimateTokens: (request) => {
-      const promptTokens = request.messages.reduce(
-        (sum, m) => sum + encode(typeof m.content === 'string' ? m.content : '').length,
-        0,
-      );
-      return promptTokens + (request.max_tokens ?? 0);
+      const { text, images } = requestText(request);
+      // Nothing disallowed, so `<|endoftext|>` in a message is plain text instead of an error.
+      const textTokens = countTokens(text, { disallowedSpecial: new Set() });
+      return textTokens + images * 1_600 + (request.max_tokens ?? 0);
     },
   },
 });
@@ -57,14 +78,13 @@ and how exact you need the count to be.
 Encodes locally with no native bindings, good default for OpenAI-shaped models:
 
 ```ts title="gpt-tokenizer-estimate.ts"
-import { encode } from 'gpt-tokenizer';
+import { countTokens } from 'gpt-tokenizer';
+import { requestText } from './request-text.js';
 
 const estimateTokens = (request: WireRequest) => {
-  const promptTokens = request.messages.reduce(
-    (sum, m) => sum + encode(typeof m.content === 'string' ? m.content : '').length,
-    0,
-  );
-  return promptTokens + (request.max_tokens ?? 0);
+  const { text, images } = requestText(request);
+  const textTokens = countTokens(text, { disallowedSpecial: new Set() });
+  return textTokens + images * 1_600 + (request.max_tokens ?? 0);
 };
 ```
 
@@ -76,15 +96,17 @@ cost of a WASM init step. `encoding_for_model` picks the right encoding (e.g. `c
 
 ```ts title="tiktoken-estimate.ts"
 import { encoding_for_model } from 'tiktoken';
+import { requestText } from './request-text.js';
 
 const encoder = encoding_for_model('gpt-4o');
 
 const estimateTokens = (request: WireRequest) => {
-  const promptTokens = request.messages.reduce(
-    (sum, m) => sum + encoder.encode(typeof m.content === 'string' ? m.content : '').length,
-    0,
-  );
-  return promptTokens + (request.max_tokens ?? 0);
+  const { text, images } = requestText(request);
+  // In slices, since a long run of one character can block this encoder for seconds.
+  const slices = text.match(/[\s\S]{1,1000}/g) ?? [];
+  // `encode_ordinary` reads `<|endoftext|>` as plain text, where `encode` throws.
+  const textTokens = slices.reduce((sum, slice) => sum + encoder.encode_ordinary(slice).length, 0);
+  return textTokens + images * 1_600 + (request.max_tokens ?? 0);
 };
 ```
 
@@ -99,14 +121,22 @@ const estimateTokens = (request: WireRequest) => {
 For Anthropic models, where OpenAI's encodings don't reflect real token counts:
 
 ```ts title="anthropic-tokenizer-estimate.ts"
-import { countTokens } from '@anthropic-ai/tokenizer';
+import { getTokenizer } from '@anthropic-ai/tokenizer';
+import { requestText } from './request-text.js';
+
+// Built once. `countTokens` builds a new one on every call, which blocks for tens of ms each time.
+const tokenizer = getTokenizer();
+
+export function countClaudeTokens(text: string) {
+  // In slices, since a long run of one character can block the tokenizer for seconds.
+  const slices = text.normalize('NFKC').match(/[\s\S]{1,1000}/g) ?? [];
+  // The empty lists read special tokens as plain text.
+  return slices.reduce((sum, slice) => sum + tokenizer.encode(slice, [], []).length, 0);
+}
 
 const estimateTokens = (request: WireRequest) => {
-  const promptTokens = request.messages.reduce(
-    (sum, m) => sum + countTokens(typeof m.content === 'string' ? m.content : ''),
-    0,
-  );
-  return promptTokens + (request.max_tokens ?? 0);
+  const { text, images } = requestText(request);
+  return countClaudeTokens(text) + images * 1_600 + (request.max_tokens ?? 0);
 };
 ```
 
@@ -116,15 +146,16 @@ const estimateTokens = (request: WireRequest) => {
 per model if you route different calls to different providers:
 
 ```ts title="mixed-model-estimate.ts"
-import { encode } from 'gpt-tokenizer';
-import { countTokens } from '@anthropic-ai/tokenizer';
+import { countTokens } from 'gpt-tokenizer';
+import { countClaudeTokens } from './anthropic-tokenizer-estimate.js';
+import { requestText } from './request-text.js';
 
 const estimateTokens = (request: WireRequest) => {
-  const text = request.messages
-    .map((m) => (typeof m.content === 'string' ? m.content : ''))
-    .join('\n');
-  const promptTokens = request.model.startsWith('claude') ? countTokens(text) : encode(text).length;
-  return promptTokens + (request.max_tokens ?? 0);
+  const { text, images } = requestText(request);
+  const textTokens = request.model.startsWith('claude')
+    ? countClaudeTokens(text)
+    : countTokens(text, { disallowedSpecial: new Set() });
+  return textTokens + images * 1_600 + (request.max_tokens ?? 0);
 };
 ```
 
