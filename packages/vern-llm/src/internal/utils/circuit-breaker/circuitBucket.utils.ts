@@ -70,6 +70,14 @@ export function newBucket(): CircuitBucket {
   };
 }
 
+/**
+ * Whether an open circuit has waited long enough. `elapsedMs` is negative when the clock moved
+ * backwards. Its size counts, so the wait left is never more than two cooldowns.
+ */
+export function hasCooledDown(elapsedMs: number, cooldownMs: number): boolean {
+  return Math.abs(elapsedMs) >= cooldownMs;
+}
+
 /** Key a bucket lookup falls into when the call omitted `model` under `isolateByModel`. Also the `tripping` key for the single shared bucket when `isolateByModel` is off. */
 export const UNLABELED_MODEL = '';
 

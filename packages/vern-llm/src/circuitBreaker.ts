@@ -10,6 +10,7 @@ import {
   claimOf,
   claimsCurrentTrial,
   keyFor,
+  hasCooledDown,
   newBucket,
   resetBucket,
   UNLABELED_MODEL,
@@ -319,7 +320,7 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
     if (bucket.state === 'open') {
       const elapsed = Date.now() - bucket.openedAt;
       const cooldown = bucket.cooldownMsForOpen;
-      if (elapsed < cooldown) {
+      if (!hasCooledDown(elapsed, cooldown)) {
         throw new LLMError(
           `Circuit open, provider has failed ${bucket.consecutiveFailures} times in a row. Retry in ${Math.ceil((cooldown - elapsed) / 1000)}s.`,
           'circuit_open',
@@ -450,7 +451,10 @@ export class CircuitBreaker implements CircuitBreakerAdapter {
   getState(model?: string): CircuitState {
     const bucket = this.lookupBucket(model);
     if (!bucket) return 'closed';
-    if (bucket.state === 'open' && Date.now() - bucket.openedAt >= bucket.cooldownMsForOpen) {
+    if (
+      bucket.state === 'open' &&
+      hasCooledDown(Date.now() - bucket.openedAt, bucket.cooldownMsForOpen)
+    ) {
       return 'half-open';
     }
     return bucket.state;

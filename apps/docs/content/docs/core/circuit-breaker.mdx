@@ -101,6 +101,11 @@ trial can close it. A call admitted before the circuit opened is also ignored if
 fails after recovery, including its last retry, so a late success doesn't clear newer failures. With
 `isolateByModel`, this is remembered for the 1000 models that opened most recently.
 
+## A clock that moves backwards
+
+The cooldown is timed with the system clock. After that clock is set back, the wait left is never
+more than two cooldowns, however big the step.
+
 ## Half open behavior
 
 When the cooldown elapses, the next call to check the breaker through `assertClosed` transitions the

@@ -163,3 +163,78 @@ describe('CircuitBreaker, onStateChange model label (unit)', () => {
     expect(onStateChange).toHaveBeenCalledWith('open', 'half-open', 1, undefined, undefined);
   });
 });
+
+describe('CircuitBreaker, a clock that moved backwards (unit)', () => {
+  const HOUR = 3_600_000;
+  const stepBack = (ms = HOUR) => vi.setSystemTime(Date.now() - ms);
+  const opened = () => {
+    vi.useFakeTimers();
+    const cb = new CircuitBreaker({ threshold: 1, cooldownMs: 30_000 });
+    cb.recordFailure();
+    return cb;
+  };
+
+  it('keeps the whole cooldown after a step that is corrected', () => {
+    const cb = opened();
+    stepBack();
+    expect(cb.getState()).toBe('half-open');
+    vi.setSystemTime(Date.now() + HOUR + 1_000);
+
+    expect(cb.getState()).toBe('open');
+    expect(() => cb.assertClosed()).toThrow(/Retry in 29s/);
+  });
+
+  it('only waits longer after a step smaller than the cooldown', () => {
+    const cb = opened();
+    stepBack(10_000);
+
+    expect(() => cb.assertClosed()).toThrow(/Retry in 40s/);
+    vi.advanceTimersByTime(39_999);
+    expect(cb.getState()).toBe('open');
+    vi.advanceTimersByTime(1);
+    expect(() => cb.assertClosed()).not.toThrow();
+  });
+
+  it.each([
+    ['exactly', 30_000],
+    ['more than', HOUR],
+  ])('allows a trial after a step of %s the cooldown', (_name, step) => {
+    const cb = opened();
+    stepBack(step);
+
+    expect(() => cb.assertClosed()).not.toThrow();
+    expect(cb.getState()).toBe('half-open');
+  });
+
+  it('keeps a circuit with an infinite cooldown open', () => {
+    vi.useFakeTimers();
+    const cb = new CircuitBreaker({ cooldownMs: Infinity });
+    cb.open();
+    stepBack();
+
+    expect(() => cb.assertClosed()).toThrow();
+    vi.advanceTimersByTime(2 * HOUR);
+    expect(cb.getState()).toBe('open');
+  });
+
+  it('still ignores outcomes of calls admitted before the circuit opened', () => {
+    vi.useFakeTimers();
+    const cb = new CircuitBreaker({ threshold: 1, cooldownMs: 30_000 });
+    const call = () => ({ requestId: 'r', state: {} as never });
+    const [failing, succeeding, trial] = [call(), call(), call()];
+    cb.assertClosed(undefined, failing);
+    cb.assertClosed(undefined, succeeding);
+    cb.open();
+    stepBack();
+    cb.assertClosed(undefined, trial);
+    cb.recordSuccess(undefined, trial);
+
+    cb.recordFailure(undefined, failing, 'server_error');
+    expect(cb.getState()).toBe('closed');
+    expect(cb.getFailureBreakdown()).toEqual({});
+
+    cb.open();
+    cb.recordSuccess(undefined, succeeding);
+    expect(cb.getState()).toBe('open');
+  });
+});

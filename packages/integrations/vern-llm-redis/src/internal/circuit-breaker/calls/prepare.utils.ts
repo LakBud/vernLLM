@@ -11,9 +11,13 @@ export function needsRefresh(local: LocalCircuitCache, key: string, probeLeaseMs
   const bucket = local.get(key);
   const serverNow = Date.now() + bucket.serverOffset;
 
-  if (bucket.state === 'open') return serverNow - bucket.openedAt >= bucket.cooldownMs;
+  // The size of the gap, since a time far ahead means this process's clock went backwards.
+  if (bucket.state === 'open') {
+    return Math.abs(serverNow - bucket.openedAt) >= bucket.cooldownMs;
+  }
   if (bucket.state === 'half-open' && bucket.trialsHeld === 0) {
-    return bucket.slots > 0 || (bucket.grantAt > 0 && serverNow - bucket.grantAt >= probeLeaseMs);
+    const lapsed = Math.abs(serverNow - bucket.grantAt) >= probeLeaseMs;
+    return bucket.slots > 0 || (bucket.grantAt > 0 && lapsed);
   }
   return false;
 }

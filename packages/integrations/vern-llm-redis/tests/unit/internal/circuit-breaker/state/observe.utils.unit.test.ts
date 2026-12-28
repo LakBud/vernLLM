@@ -79,7 +79,9 @@ describe('applyObservation', () => {
       }),
     );
 
-    applyObservation(local, 'k', seen({ version: 2 }));
+    applyObservation(local, 'k', seen({ state: 'open', version: 2 }));
+    // Closed, but with failures, so its breakdown still stands.
+    applyObservation(local, 'k', seen({ failures: 2, version: 3 }));
 
     expect(local.get('k')).toMatchObject({
       breakdown: { rate_limited: 2 },
@@ -87,5 +89,38 @@ describe('applyObservation', () => {
       slots: 1,
       grantAt: 3,
     });
+  });
+});
+
+describe('applyObservation, breakdown', () => {
+  it('drops it for a closed circuit without failures, as a published close carries none', () => {
+    const local = createLocalCircuitCache();
+    applyObservation(
+      local,
+      'k',
+      seen({ state: 'open', failures: 2, breakdown: { rate_limited: 2 } }),
+    );
+
+    applyObservation(local, 'k', seen({ version: 2 }));
+
+    expect(local.get('k').breakdown).toEqual({});
+  });
+
+  it('keeps a breakdown from the same version as a late close message', () => {
+    const local = createLocalCircuitCache();
+    applyObservation(local, 'k', seen({ failures: 1, version: 2, breakdown: { rate_limited: 1 } }));
+
+    applyObservation(local, 'k', seen({ version: 2 }));
+
+    expect(local.get('k').breakdown).toEqual({ rate_limited: 1 });
+  });
+
+  it('drops it on a forced read of a circuit Redis no longer has', () => {
+    const local = createLocalCircuitCache();
+    applyObservation(local, 'k', seen({ version: 2, breakdown: { rate_limited: 1 } }));
+
+    applyObservation(local, 'k', seen({ version: 0 }), true);
+
+    expect(local.get('k').breakdown).toEqual({});
   });
 });

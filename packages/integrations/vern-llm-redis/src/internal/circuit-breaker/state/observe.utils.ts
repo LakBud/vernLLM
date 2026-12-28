@@ -57,7 +57,14 @@ export function applyObservation(
           (prior.trialToken === observed.wonToken ? prior.trialsHeld : 0) + 1
         : held,
     trialToken: won ? observed.wonToken! : heldStillLive ? prior.trialToken : '',
-    breakdown: observed.breakdown ?? prior.breakdown,
+    // A newer closed circuit with no failures has none, also when the observation carries none.
+    breakdown:
+      observed.breakdown ??
+      (observed.state === 'closed' &&
+      !observed.failures &&
+      (force || observed.version > prior.version)
+        ? {}
+        : prior.breakdown),
     serverOffset: observed.timing ? observed.timing.serverNow - Date.now() : prior.serverOffset,
     cooldownMs: observed.timing?.cooldownMs ?? prior.cooldownMs,
     slots: observed.timing?.slots ?? prior.slots,
