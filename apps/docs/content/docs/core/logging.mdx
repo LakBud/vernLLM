@@ -32,8 +32,9 @@ Note `debug` and `warn` only ever receive a single `message` string, `meta` is `
   it's describing. If your `debug`, `warn`, or `error` throws, the error is caught and dropped, and
   the operation it was logging still completes normally. An async logger (one that returns a
   `Promise`, e.g. shipping to a remote log sink) is also supported: a rejected promise is caught and
-  dropped the same way a synchronous throw is. VernLLM never awaits your logger, so a slow logger
-  can't add latency to the call it's describing, at most, that one log line is lost.
+  dropped the same way a synchronous throw is. VernLLM never awaits your logger, so a slow async
+  logger can't add latency to the call it's describing, at most, that one log line is lost. A slow
+  synchronous one does delay it, since it blocks the event loop.
 </Callout>
 
 ```ts title="pluggable-logger-setup.ts"

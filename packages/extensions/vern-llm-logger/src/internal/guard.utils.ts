@@ -15,6 +15,8 @@ export interface Guard {
    * ends the process. A rejection is logged once per `operation`. `true` when it was a promise.
    */
   watch(operation: string, value: unknown): boolean;
+  /** Resolves when nothing `watch` was given is pending any more. `undefined` if nothing is. */
+  pending(): Promise<void> | undefined;
   /** Logs a configuration warning, not a failure. */
   warn(message: string): void;
 }
@@ -53,7 +55,22 @@ export function createGuard(option: LoggerOption | undefined): Guard {
     report(operation, error);
   };
 
+  // A count, not the promises, so one that never settles is not kept in memory.
+  let unsettled = 0;
+  let idle: Promise<void> | undefined;
+  let wake: (() => void) | undefined;
+  const settle = () => {
+    if (--unsettled > 0) return;
+    wake?.();
+    idle = wake = undefined;
+  };
+  const drain = async () => {
+    // Read again after each wake, since a new one can start before this resumes.
+    while (unsettled > 0) await (idle ??= new Promise<void>((resolve) => (wake = resolve)));
+  };
+
   guard.report = report;
+  guard.pending = () => (unsettled > 0 ? drain() : undefined);
   guard.once = (operation, fn, fallback) => {
     try {
       return fn();
@@ -70,9 +87,22 @@ export function createGuard(option: LoggerOption | undefined): Guard {
       () => {
         const then: unknown = (value as { then?: unknown } | null | undefined)?.then;
         if (typeof then !== 'function') return false;
-        (then as PromiseLike<unknown>['then']).call(value, undefined, (error: unknown) =>
-          reportOnce(operation, error),
-        );
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          settle();
+        };
+        unsettled++;
+        try {
+          (then as PromiseLike<unknown>['then']).call(value, done, (error: unknown) => {
+            done();
+            reportOnce(operation, error);
+          });
+        } catch (error) {
+          done();
+          throw error;
+        }
         return true;
       },
       true,

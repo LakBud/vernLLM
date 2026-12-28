@@ -1,6 +1,6 @@
 import { nowMs } from './clock.utils.js';
 import { buildSummary } from './summary.utils.js';
-import { unrefTimer, type TimerHandle } from './timers.utils.js';
+import { MAX_TIMER_MS, unrefTimer, type TimerHandle } from './timers.utils.js';
 
 import type { LogEntry, LogLevel, ResolvedConfig } from '../types/index.js';
 import type { ErrorGrouper } from './detectors/errorGrouper.js';
@@ -32,7 +32,9 @@ export class Scheduler {
     if (this.timer || this.disposed) return;
     const { durationMs, slots } = this.deps.config.window;
     // Never slower than the summary cadence.
-    const period = Math.min(durationMs / slots, this.deps.config.summary?.everyMs ?? Infinity);
+    const wanted = Math.min(durationMs / slots, this.deps.config.summary?.everyMs ?? Infinity);
+    // One too long for a timer is split into even parts, so it still comes due on a tick.
+    const period = Math.ceil(wanted / Math.ceil(wanted / MAX_TIMER_MS));
 
     this.lastSummaryAtMs = this.now();
     this.timer = setInterval(() => this.tick(), period);

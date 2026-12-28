@@ -110,7 +110,7 @@ const logger = loggerMiddleware({
 logger.stats.quantile({ provider: 'primary' }, 0.99); // rolling p99 in ms
 logger.stats.quantile({ provider: 'primary' }, 0.5, 'outputTokens'); // typical answer length
 logger.stats.failureRate({ provider: 'primary' }, 'quality'); // share of answers rejected as unusable
-logger.dispose(); // on shutdown
+await logger.dispose(); // on shutdown, waits for async sink writes
 ```
 
 The same stats feed [`vern-llm-router`](https://www.npmjs.com/package/vern-llm-router) and [`vern-llm-hedge`](https://www.npmjs.com/package/vern-llm-hedge), so routing and hedging decisions come from your own measured traffic.

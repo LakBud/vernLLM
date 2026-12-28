@@ -87,7 +87,8 @@ import { loggerMiddleware } from 'vern-llm-logger';
 const log = pino();
 
 loggerMiddleware({
-  sink: { write: (level, entry) => log[level](entry) },
+  // pino writes its own `level`, so the entry's is left out.
+  sink: { write: (level, entry) => log[level]({ ...entry, level: undefined }) },
 });
 ```
 
@@ -101,9 +102,17 @@ import { loggerMiddleware } from 'vern-llm-logger';
 const log = winston.createLogger({ transports: [new winston.transports.Console()] });
 
 loggerMiddleware({
-  sink: { write: (level, entry) => log.log(level, entry.kind, entry) },
+  // A block body, since `log.log` returns the logger and `write` returns nothing or a promise.
+  sink: {
+    write: (level, entry) => {
+      log.log(level, entry.kind, entry);
+    },
+  },
 });
 ```
+
+A winston File transport buffers, and `dispose()` cannot see that, so before `process.exit` end the
+logger and wait for it with `await new Promise((resolve) => log.on('finish', resolve).end());`.
 
   </Tab>
 </Tabs>
@@ -111,10 +120,11 @@ loggerMiddleware({
 ## How a sink is called
 
 <Callout type="info">
-  A sink is called through a guard and never awaited. If `write` throws, or returns a promise that
-  rejects, the call is unaffected and the failure is logged once per logger as `[VernLLM] logger:
-  sink.write failed`. A slow sink cannot add latency to the call it describes, at most it loses that
-  entry.
+  A sink is called through a guard, and no call waits for it. If `write` throws, or returns a
+  promise that rejects, the call is unaffected and the failure is logged once per logger as
+  `[VernLLM] logger: sink.write failed`. A slow async sink cannot add latency to the call it
+  describes. A slow synchronous `write` does: it blocks the event loop, which delays that call and
+  everything else in the process. `dispose()` is the one place that waits for pending async writes.
 </Callout>
 
 Only entries at or above `level` reach the sink, see [Levels](/docs/extensions/logger/features/detection#levels).
