@@ -49,6 +49,27 @@ describe('CallResult.cache', () => {
     expect(seen).toEqual([undefined, 'hit']);
   });
 
+  it.each([
+    ['text', 'hello', false, 'hello'],
+    ['a JSON number', '42', true, 42],
+  ])(
+    'gives a plain caller joined to a stream its answer, being %s',
+    async (_label, text, jsonMode, answer) => {
+      const { client } = streamClient([{ text }]);
+      const { seen, middleware } = observe();
+      const llm = new VernLLM({ client, model: 'test-model', middleware: [middleware] });
+      const call = { userContent: 'hi', jsonMode };
+      const key = { cacheKey: 'k', ttl: 1000 };
+
+      const streamed = llm.cachedCall({ ...key, call: { ...call, stream: true as const } });
+      const plain = llm.cachedCall({ ...key, call });
+
+      await expect(plain).resolves.toEqual(answer);
+      await expect((await streamed).finalResult).resolves.toEqual(answer);
+      expect(seen).toContain('join');
+    },
+  );
+
   it('is `join` for a caller that shares an in flight call', async () => {
     let resolveCall!: (value: unknown) => void;
     const pending = new Promise((resolve) => {
