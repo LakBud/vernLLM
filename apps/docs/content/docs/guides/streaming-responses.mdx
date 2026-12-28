@@ -21,13 +21,13 @@ export async function streamChat(req: Request, res: Response) {
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
 
-  const { chunks, finalResult } = await llm.call({
-    userContent: req.body.message,
-    history: req.body.history,
-    stream: true,
-  });
-
   try {
+    const { chunks, finalResult } = await llm.call({
+      userContent: req.body.message,
+      history: req.body.history,
+      stream: true,
+    });
+
     for await (const chunk of chunks) {
       if (chunk.type === 'text-delta') {
         res.write(`data: ${JSON.stringify({ delta: chunk.delta })}\n\n`);
@@ -63,15 +63,22 @@ generate and bill for a response nobody will see:
 export async function streamChat(req: Request, res: Response) {
   const controller = new AbortController();
 
-  req.on('close', () => controller.abort());
+  // `res`, not `req`: `req` also closes once its body has been read. Add it before any `await`.
+  res.on('close', () => controller.abort());
 
-  const { chunks, finalResult } = await llm.call({
-    userContent: req.body.message,
-    stream: true,
-    signal: controller.signal,
-  });
+  try {
+    const { chunks, finalResult } = await llm.call({
+      userContent: req.body.message,
+      stream: true,
+      signal: controller.signal,
+    });
 
-  // ...same relay loop as above
+    // ...the rest of the `try` block above: the `for await` loop, then the `finalResult` lines
+  } catch (err) {
+    res.write(`data: ${JSON.stringify({ error: describeToClient(err) })}\n\n`);
+  } finally {
+    res.end();
+  }
 }
 ```
 
