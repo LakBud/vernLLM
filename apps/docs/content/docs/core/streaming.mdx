@@ -210,8 +210,9 @@ stream rather than the whole response:
     Treated like any other transient failure: retried per the configured backoff policy, then falls
     back to the next target. This holds even after a keep-alive ping has opened the stream, so
     `chunks` and `finalResult` quietly follow whichever attempt produces content. A stream that ends
-    with only pings is an empty response and is retried too. It fails as `empty_response`, and any
-    usage it reported reaches `onUsageFailure`.
+    with only pings is an empty response and is retried too. It fails as `empty_response`, or as
+    `response_truncated` if it stopped at the token limit, and any usage it reported reaches
+    `onUsageFailure`.
   </Card>
   <Card title="Failure after content">
     Not retried. Once chunks have started arriving, the caller may already be rendering them, so

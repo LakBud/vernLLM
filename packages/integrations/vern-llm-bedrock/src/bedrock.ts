@@ -51,7 +51,7 @@ export function fromBedrock(
             abortSignal: requestOptions.signal,
           });
 
-          return toWireResponse(response, toolName);
+          return toWireResponse(response, toolName, params.response_format !== undefined);
         },
 
         async *createStream(params, requestOptions) {
@@ -70,7 +70,7 @@ export function fromBedrock(
             );
           }
 
-          yield* toWireStreamChunks(stream, toolName);
+          yield* toWireStreamChunks(stream, toolName, params.response_format !== undefined);
         },
       },
     },

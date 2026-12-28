@@ -77,7 +77,11 @@ function toThinkingBlocks(content: BedrockContentBlock[]): ThinkingBlock[] {
   });
 }
 
-export function toWireResponse(response: ConverseResponse, toolName: string | undefined) {
+export function toWireResponse(
+  response: ConverseResponse,
+  toolName: string | undefined,
+  structured = false,
+) {
   const blocks = response.output?.message?.content ?? [];
   const thinking = toThinkingBlocks(blocks);
   let text: string;
@@ -129,6 +133,12 @@ export function toWireResponse(response: ConverseResponse, toolName: string | un
         };
       });
     }
+
+    // Core can't see this cutoff: the finish reason is `other`.
+    incomplete =
+      response.stopReason === 'model_context_window_exceeded' &&
+      !wireToolCalls &&
+      (structured || !text.trim());
   }
 
   return {

@@ -7,6 +7,24 @@ icon: TriangleAlert
 This page tracks breaking changes across `VernLLM` releases. Most releases are additive, this
 page only covers the ones that aren't.
 
+## 3.3.0: Cut off structured output fails
+
+With `jsonMode`, `schema` or `jsonSchema`, an answer that stopped at its token limit now fails with
+`response_truncated`, even if its JSON is complete or your `parseJson` could repair it. Raise
+`maxTokens` if calls start failing. Responses with tool calls and plain text are returned as before.
+
+A call that stopped at its limit with no output, plain text included, now fails with
+`response_truncated` instead of `empty_response`. It is still retried and can fall back, but no
+longer counts toward the circuit breaker. Check any code that tests for `empty_response`.
+
+Retries can cost more. Complete JSON that stopped at `max_tokens` used to succeed with one provider
+call. A call without streaming is now retried, so it can be billed again up to `maxRetries` times,
+and by default it does not fall back.
+
+With native structured output on Claude and Bedrock, an answer that filled the context window now
+fails with a `parse` error, even if its JSON is complete. It is not retried and by default does not
+fall back.
+
 ## 3.3.0: `deadlineMs` runs until a stream has content
 
 A stream's deadline used to stop once `call()` returned it, which a keep alive ping was enough

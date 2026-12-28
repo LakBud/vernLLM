@@ -117,8 +117,9 @@ An answer cut off at the token limit (`finishReason: 'length'`) that passes resp
 returned to every caller that waited for it, and is not cached, so the next call asks again. This
 needs an adapter that reports a finish reason.
 
-With `jsonMode`, cut off JSON usually can't be parsed. The request is then retried, and once retries
-run out every caller gets an `LLMError` with code `response_truncated` instead of an answer.
+With `jsonMode`, `schema` or `jsonSchema`, an answer cut off at the limit fails, unless it has tool calls. A plain call
+is retried, and once retries run out every caller gets an `LLMError` with code `response_truncated`
+instead of an answer. A stream that already sent content is not retried.
 
 ## Slow or failing caches
 

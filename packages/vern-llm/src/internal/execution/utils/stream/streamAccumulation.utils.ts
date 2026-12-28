@@ -27,6 +27,7 @@ export interface StreamAccumulation {
     finishReason: FinishReason | undefined;
     schemaFailed: boolean;
     incomplete: boolean;
+    refused: boolean;
   };
 }
 
@@ -92,6 +93,7 @@ export function createStreamAccumulation(
       finishReason: toFinishReason(finish, refused),
       schemaFailed: isSchemaFailure(finish),
       incomplete,
+      refused,
     }),
   };
 }
