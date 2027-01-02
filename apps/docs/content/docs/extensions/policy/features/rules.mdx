@@ -33,6 +33,10 @@ A function must be synchronous and must not change `context`. It reads `context`
 only view, so a write throws and counts as that rule failing, handled by `onError`. This holds for
 a function anywhere in a `when`, including inside `any`, `not`, `context` and `request`.
 
+**One part can settle a pattern.** A key that does not match rules out its object, and a member of
+`any` that matches is enough, whatever the other parts would do. So a throw or unknown labels count
+only when nothing else decides, and key order never matters.
+
 **A missing fact never equals anything.** `{ region: 'eu' }` does not match a target that declares
 no region, while `{ not: { region: 'eu' } }` does.
 

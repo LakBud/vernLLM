@@ -24,6 +24,22 @@ const piiNeedsZdr = { id: 'pii-zdr', forbid: { zdr: false }, when: { labels: 'pi
 const labels: NonNullable<PolicyOptions['labels']> = (ctx) => ctx.state.get(labelsKey);
 
 describe('labels in a real call', () => {
+  it.each([
+    ['context first', { context: { tenant: 'acme' }, labels: 'pii' }],
+    ['labels first', { labels: 'pii', context: { tenant: 'acme' } }],
+  ])('do not block a tenant the rule cannot apply to, %s', async (_order, when) => {
+    const { llm, probe, events } = harness({
+      targets,
+      labels,
+      rules: [{ id: 'acme-pii', forbid: { zdr: false }, when }],
+    });
+
+    await llm.call({ ...withLabels(), context: { tenant: 'other' } });
+
+    expect(probe.seen).toEqual([['primary', 'b', 'c']]);
+    expect(events[0]!.data).toMatchObject({ errors: [] });
+  });
+
   it('send a call with pii only to the targets that keep nothing', async () => {
     const { llm, probe, events } = harness({ targets, labels, rules: [piiNeedsZdr] });
 

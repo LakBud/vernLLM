@@ -10,11 +10,13 @@ export type CircuitStateName = 'closed' | 'open' | 'half-open';
 export interface HealthSource {
   /**
    * Every target's breaker state, in chain order. `state` is absent without a breaker. The router
-   * passes `model` to read the primary's circuit when its entry says `isolateByModel`.
+   * passes `model` to read the primary's circuit when its entry says `isolateByModel`. An entry's
+   * own `model` is what `preview()` prices and scores that target with.
    */
   getCircuitStates(model?: string): readonly {
     provider: string;
     index: number;
+    model?: string;
     state?: CircuitStateName;
     isolateByModel?: boolean;
   }[];

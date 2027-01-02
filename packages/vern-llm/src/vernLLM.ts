@@ -774,6 +774,7 @@ export class VernLLM {
     return this.executors.map((executor, index) => ({
       provider: executor.providerName,
       index,
+      model: executor.model,
       isFallback: index > 0,
       isolateByModel: executor.isolateByModel,
       state: executor.getCircuitState(model ?? executor.model),
@@ -806,6 +807,7 @@ export class VernLLM {
       this.executors.map(async (executor, index) => ({
         provider: executor.providerName,
         index,
+        model: executor.model,
         isFallback: index > 0,
         isolateByModel: executor.isolateByModel,
         state: await executor.readCircuitState(model ?? executor.model),

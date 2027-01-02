@@ -23,6 +23,11 @@ even while another target warms up.
 With `stickyBy`, the context value is hashed instead of drawing at random, so a user keeps the same
 first target and the provider's prompt cache stays warm. A call without the key draws at random.
 
+Apart from [slow start](/docs/extensions/router/features/health#slow-start), a user moves only while their own target is filtered out, missing from the call, or moved back by
+an open circuit or a limit. Those users spread over the rest by weight, and return when it
+does. Everyone else stays. Name the targets in the route's `targets` if a call can lack some, such as
+after a policy removal: the router cannot know a missing target it was never told about.
+
 ## Least busy
 
 For several deployments of one model. Two targets are sampled, by `weights` when given, and the one

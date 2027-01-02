@@ -1,5 +1,4 @@
 import { routerRouteKey } from '../../stateKeys.js';
-import { hashUnit } from '../hash.utils.js';
 import { routeMatches } from '../match/match.utils.js';
 
 import type { ResolvedConfig, ResolvedRoute } from '../../types/index.js';
@@ -25,10 +24,10 @@ export function chooseRoute(
   return config.routes.find((route) => routeMatches(route.when, ctx, request, facts));
 }
 
-/** The hash of the route's `stickyBy` context value, or nothing when the call lacks it. */
-export function stickyUnitOf(route: ResolvedRoute, ctx: PreDispatchContext): number | undefined {
+/** The route's `stickyBy` context value as text, or nothing when the call lacks it. */
+export function stickyKeyOf(route: ResolvedRoute, ctx: PreDispatchContext): string | undefined {
   if (route.strategy.type !== 'weighted' || route.strategy.stickyBy === undefined) return undefined;
   const value = ctx.context?.[route.strategy.stickyBy];
   if (value === undefined) return undefined;
-  return hashUnit(typeof value === 'object' ? JSON.stringify(value) : String(value));
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }

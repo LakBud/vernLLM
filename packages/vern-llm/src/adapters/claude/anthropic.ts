@@ -1,3 +1,4 @@
+import { MAX_TIMER_DELAY_MS } from '../../internal/execution/utils/deadline.utils.js';
 import {
   attachRateLimitHint,
   parseAnthropicRateLimitHeaders,
@@ -90,11 +91,24 @@ export function fromAnthropic(
 
   // The body is widened since, with `stream: true`, the SDK takes an extra
   // field and returns an iterable of events the structural type doesn't cover.
-  const send = <T>(body: unknown, signal: { signal: AbortSignal }) =>
-    sendWithHeaders<T>(
-      () => anthropicClient.messages.create(body as AnthropicRequestBody, signal),
-      supportsWithResponse,
-    );
+  //
+  // The SDK refuses a large `max_tokens` without a stream unless a timeout is set, before
+  // anything is sent. That call goes again with the longest timer, so `timeoutMs` still ends it.
+  // A client with its own timeout is never refused, so that one is kept. The SDK's own retries
+  // are off for that second try, so a long request is only sent again by VernLLM.
+  const send = <T>(body: unknown, signal: { signal: AbortSignal }) => {
+    const attempt = (options: Parameters<AnthropicClient['messages']['create']>[1]) =>
+      sendWithHeaders<T>(
+        () => anthropicClient.messages.create(body as AnthropicRequestBody, options),
+        supportsWithResponse,
+      );
+
+    return attempt(signal).catch((error: Error | undefined) => {
+      if (!String(error?.message).startsWith('Streaming is required')) throw error;
+
+      return attempt({ ...signal, timeout: MAX_TIMER_DELAY_MS, maxRetries: 0 });
+    });
+  };
 
   return {
     // Lets core send `schema` as a JSON Schema instead of requesting

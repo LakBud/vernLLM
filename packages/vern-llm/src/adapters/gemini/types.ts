@@ -31,11 +31,14 @@ export interface GeminiModels {
       maxOutputTokens?: number;
       responseMimeType?: string;
       responseSchema?: Record<string, unknown>;
+      /** Used instead of `responseSchema` for a schema with `$ref`. */
+      responseJsonSchema?: unknown;
       tools?: Array<{
         functionDeclarations: Array<{
           name: string;
           description?: string;
-          parameters: Record<string, unknown>;
+          parameters?: Record<string, unknown>;
+          parametersJsonSchema?: unknown;
         }>;
       }>;
       toolConfig?: {

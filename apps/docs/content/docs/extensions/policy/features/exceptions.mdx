@@ -41,4 +41,5 @@ because it would otherwise roll over to March and last longer than written.
 - An exception that has ended is ignored, and warned about once. A policy built with one that has
   already ended warns at once
 - If its `when` throws, it covers nothing, whatever `onError` says. A way past a rule must never
-  open by accident
+  open by accident. A throwing part does not count when another part
+  [settles the pattern](/docs/extensions/policy/features/rules#patterns)

@@ -61,9 +61,8 @@ export interface ToolResult {
   toolCallId: string;
   content: unknown;
   /**
-   * Marks a failed tool execution. Sent as Anthropic's `is_error` and Bedrock's error status;
-   * OpenAI-compatible adapters prefix the content with `Error: `; Gemini has no equivalent and
-   * ignores it.
+   * Marks a failed tool execution. Sent as Anthropic's `is_error`, Bedrock's error status and
+   * Gemini's `error` key; OpenAI-compatible adapters prefix the content with `Error: `.
    */
   isError?: boolean;
 }

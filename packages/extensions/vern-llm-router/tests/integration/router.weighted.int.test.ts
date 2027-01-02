@@ -1,4 +1,4 @@
-import { VernLLM } from 'vern-llm';
+import { VernLLM, type WireCallRequest } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
 import { routerMiddleware, type RouterOptions } from '../../src/index.js';
@@ -87,6 +87,114 @@ describe('weighted', () => {
     await llm.call({ ...call, context: { org: { id: 1 } } });
 
     expect(head(events[0])).toBe(head(events[1]));
+  });
+
+  describe('stickyBy when a target drops out', () => {
+    const users = Array.from({ length: 60 }, (_, i) => `user-${i}`);
+    const sticky: RouterOptions = {
+      routes: [{ name: 'abc', strategy: { type: 'weighted', weights: {}, stickyBy: 'userId' } }],
+    };
+    const tools: WireCallRequest['tools'] = [
+      {
+        type: 'function',
+        function: { name: 'f', description: 'f', parameters: { type: 'object' } },
+      },
+    ];
+
+    function preview(health?: () => 'open' | 'closed') {
+      const router = routerMiddleware({
+        logger: 'silent',
+        capabilities: { c: { tools: false } },
+        health: () => ({
+          getCircuitStates: () =>
+            ['a', 'b', 'c'].map((provider, index) => ({
+              provider,
+              index,
+              state: provider === 'c' ? health?.() : undefined,
+            })),
+        }),
+        ...sticky,
+      });
+      return (userId: string, extra: Pick<WireCallRequest, 'tools'> = {}) =>
+        router.preview({
+          request: { model: 'm', max_tokens: 10, messages: [], ...extra },
+          context: { userId },
+        });
+    }
+
+    it('keeps everyone else when a capability filters one out', () => {
+      const decide = preview();
+      for (const user of users) {
+        const first = decide(user).order[0];
+        if (first !== 'c') expect(decide(user, { tools }).order[0]).toBe(first);
+      }
+    });
+
+    it('keeps the user own target when every circuit is open, or the route ignores health', () => {
+      const states = (state?: 'open', health?: boolean) => {
+        const router = routerMiddleware({
+          logger: 'silent',
+          health: () => ({
+            getCircuitStates: () =>
+              ['a', 'b', 'c'].map((provider, index) => ({ provider, index, state })),
+          }),
+          routes: [{ ...sticky.routes![0]!, health }],
+        });
+        return (userId: string) =>
+          router.preview({
+            request: { model: 'm', max_tokens: 10, messages: [] },
+            context: { userId },
+          }).order[0];
+      };
+
+      for (const user of users) {
+        const own = states()(user);
+        expect(states('open')(user)).toBe(own);
+        expect(states('open', false)(user)).toBe(own);
+      }
+    });
+
+    it('leaves the order alone for an open circuit on a route that ignores health', () => {
+      const order = (open?: string) => {
+        const router = routerMiddleware({
+          logger: 'silent',
+          health: () => ({
+            getCircuitStates: () =>
+              ['a', 'b', 'c'].map((provider, index) => ({
+                provider,
+                index,
+                state: provider === open ? ('open' as const) : undefined,
+              })),
+          }),
+          routes: [{ ...sticky.routes![0]!, health: false }],
+        });
+        return (userId: string) =>
+          router.preview({
+            request: { model: 'm', max_tokens: 10, messages: [] },
+            context: { userId },
+          }).order;
+      };
+
+      for (const user of users) expect(order('c')(user)).toEqual(order()(user));
+    });
+
+    it('spreads the users of an open circuit, keeps the rest, and still reports it', () => {
+      const closed = preview(() => 'closed');
+      const open = preview(() => 'open');
+      const moved = new Set<string | undefined>();
+      for (const user of users) {
+        const first = closed(user).order[0];
+        const decision = open(user);
+        if (first !== 'c') {
+          expect(decision.order[0]).toBe(first);
+          continue;
+        }
+        moved.add(decision.order[0]);
+        expect(decision.order[2]).toBe('c');
+        expect(decision.demoted).toEqual([{ target: 'c', reason: 'open' }]);
+      }
+      expect(moved).toEqual(new Set(['a', 'b']));
+    });
   });
 
   it('still demotes an open target picked first', async () => {

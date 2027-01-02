@@ -291,6 +291,53 @@ describe('the labels fact', () => {
     expect(() => match({ context: { tenant: 'acme' } })).toThrow(LabelsUnknownError);
   });
 
+  describe('next to a part that decides alone, in either order', () => {
+    const unknown = { labels: 'pii' };
+    const other = { context: { tenant: 'other' } };
+    const acme = { context: { tenant: 'acme' } };
+    const facts = { context: { tenant: 'acme' } };
+
+    it('a false key settles an object, whatever cannot be evaluated', () => {
+      expect(nested({ ...unknown, ...other })(facts)).toBe(false);
+      expect(nested({ ...other, ...unknown })(facts)).toBe(false);
+      expect(nested({ not: { ...unknown, ...other } })(facts)).toBe(true);
+    });
+
+    it('a true member settles any, whatever cannot be evaluated', () => {
+      expect(nested({ any: [unknown, acme] })(facts)).toBe(true);
+      expect(nested({ any: [acme, unknown] })(facts)).toBe(true);
+      expect(nested({ not: { any: [unknown, acme] } })(facts)).toBe(false);
+    });
+
+    it('stays unknown when nothing decides alone', () => {
+      for (const pattern of [
+        { ...unknown, ...acme },
+        { ...acme, ...unknown },
+        { any: [unknown, other] },
+        { any: [other, unknown] },
+      ]) {
+        expect(() => nested(pattern)(facts)).toThrow(LabelsUnknownError);
+      }
+    });
+
+    it('reports the same error for every key order, whatever was thrown', () => {
+      const thrower = (value: unknown) => () => {
+        throw value;
+      };
+      const context = thrower(new Error('context'));
+      const request = thrower(new Error('request'));
+
+      for (const pattern of [
+        { context, request },
+        { request, context },
+      ]) {
+        expect(() => nested(pattern)({})).toThrow('context');
+      }
+      // Something that is not an Error, even `undefined`, still counts as unknown.
+      expect(() => nested({ any: [thrower(undefined), other] })(facts)).toThrow();
+    });
+  });
+
   it('is an ordinary key inside context, and in a target pattern', () => {
     expect(nested({ context: { labels: 'x' } })({ context: { labels: 'x' } })).toBe(true);
     expect(flat({ labels: 'x' })({ labels: 'x' })).toBe(true);
