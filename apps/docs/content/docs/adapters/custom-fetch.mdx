@@ -302,7 +302,17 @@ const llm = new VernLLM({
         data: init.body,
         signal: init.signal,
         responseType: 'stream',
+        validateStatus: () => true, // axios would throw and leave the body open
       });
+
+      if (res.status < 200 || res.status >= 300) {
+        res.data.destroy(); // frees the connection
+
+        throw Object.assign(new Error(`Stream request failed with status ${res.status}`), {
+          status: res.status,
+          headers: { get: (name: string) => res.headers[name.toLowerCase()] ?? null },
+        });
+      }
 
       return res.data; // a Node Readable, already async-iterable
     },
