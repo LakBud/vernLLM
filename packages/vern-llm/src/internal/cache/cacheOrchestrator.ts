@@ -4,6 +4,7 @@ import {
   withReservedUsageForStream,
 } from '../execution/utils/response/usage.utils.js';
 import { onEarlyExit } from '../execution/utils/stream/earlyExit.utils.js';
+import { snapshot } from '../utils/cache/clone.utils.js';
 import { createDeferred, type Deferred } from '../utils/deferred.utils.js';
 import { errorMessage, logError } from '../utils/logger.utils.js';
 import { createInFlightRegistry } from './utils/inFlightRegistry.utils.js';
@@ -34,6 +35,9 @@ import type {
 /** Whether a participant starts the shared work or follows it. */
 type Role = 'lead' | 'follow';
 
+/** What running work is found by. */
+type FlightKey = { cacheKey: string; join?: string; unresolved?: boolean };
+
 /** One shared call for a key, from the first miss until it settles. */
 interface Flight<T> {
   readonly promise: Promise<T>;
@@ -44,6 +48,14 @@ interface Flight<T> {
   started: boolean;
   /** The provider answered. */
   succeeded: boolean;
+  /** Someone else joined, so each follower gets its own copy of the answer. */
+  followed: boolean;
+  /** The answer has arrived. */
+  answered: boolean;
+  /** The answer as it arrived, never handed out. Absent without followers or a faithful copy. */
+  copy?: { value: unknown };
+  /** Call with the answer before any caller can reach it. */
+  readonly answer: (value: unknown) => void;
   /** Everyone waiting for the work to start, first come first. Each is told its role once. */
   readonly waiting: Set<Deferred<Role>>;
   readonly resolve: (value: T) => void;
@@ -76,10 +88,26 @@ export class CacheOrchestrator {
 
   /**
    * Resolves a cache key through the adapter when it supports normalization. `signal` ends this
-   * caller's wait.
+   * caller's wait. Gives `undefined` when that ends first, or when `resolveKey` gives no key, which
+   * is logged. `outcome` completes that log line.
    */
-  async resolveCacheKey(key: string, signal?: AbortSignal): Promise<string> {
-    return this.cache.resolveKey ? await raceAbort(this.cache.resolveKey(key), signal) : key;
+  async resolveCacheKey(
+    key: string,
+    signal?: AbortSignal,
+    outcome = 'treated as a miss',
+  ): Promise<string | undefined> {
+    if (!this.cache.resolveKey) return key;
+
+    try {
+      const resolved: unknown = await raceAbort(this.cache.resolveKey(key), signal);
+      if (typeof resolved === 'string') return resolved;
+    } catch {
+      // The thrown value is not logged, since it may hold secrets.
+      if (signal?.aborted) return undefined;
+    }
+
+    this.logger.warn(`[VernLLM] cache resolveKey failed, ${outcome}`);
+    return undefined;
   }
 
   /**
@@ -89,16 +117,11 @@ export class CacheOrchestrator {
    * a write still pending in this instance can bring the value back.
    */
   async deleteCache(key: string): Promise<void> {
-    let resolvedKey = key;
     // Without `resolveKey` nothing is awaited, so what runs now is retired at once.
-    if (this.cache.resolveKey) {
-      try {
-        resolvedKey = await this.cache.resolveKey(key);
-      } catch (error) {
-        this.logger.warn(`[VernLLM] cache delete failed: ${errorMessage(error)}`);
-        return;
-      }
-    }
+    const resolvedKey = this.cache.resolveKey
+      ? await this.resolveCacheKey(key, undefined, 'the entry was not deleted')
+      : key;
+    if (resolvedKey === undefined) return;
 
     if (!this.cache.delete) {
       this.writes.suppress(resolvedKey);
@@ -129,7 +152,10 @@ export class CacheOrchestrator {
    */
   private async getCached(key: string): Promise<{ hit: boolean; value?: unknown }> {
     try {
-      return await this.cache.get(key);
+      const result = await this.cache.get(key);
+      if (result) return result;
+      this.logger.warn('[VernLLM] cache get returned no result, treated as a miss');
+      return { hit: false };
     } catch (error) {
       this.logger.warn(`[VernLLM] cache read failed: ${errorMessage(error)}`);
 
@@ -141,11 +167,17 @@ export class CacheOrchestrator {
    * Reads the cache for one caller, whose `signal` ends only its own wait. A miss while the answer
    * is still being written is a hit.
    */
-  private read(
-    key: string,
-    signal: AbortSignal | undefined,
-  ): Promise<{ hit: boolean; value?: unknown }> {
+  private read({
+    cacheKey: key,
+    unresolved,
+    signal,
+  }: {
+    cacheKey: string;
+    unresolved?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{ hit: boolean; value?: unknown }> {
     if (signal?.aborted) return Promise.reject(new LLMError('LLM request aborted', 'aborted'));
+    if (unresolved) return Promise.resolve({ hit: false });
 
     // Taken before the read too: the write can finish while a read that missed is on its way back.
     const check = this.writes.reader(key);
@@ -154,7 +186,7 @@ export class CacheOrchestrator {
   }
 
   /** Where running work for a key and `join` is found. */
-  private flightAt({ cacheKey, join }: { cacheKey: string; join?: string }) {
+  private flightAt({ cacheKey, join }: FlightKey) {
     return join
       ? { registry: this.scopedInFlight, key: JSON.stringify([join, cacheKey]) }
       : { registry: this.inFlight, key: cacheKey };
@@ -162,14 +194,18 @@ export class CacheOrchestrator {
 
   /**
    * Returns the flight for `key` a new caller can still join, or `undefined`. One that was cancelled
-   * is doomed, and one running when its key was deleted has an outdated answer, so the caller starts
-   * fresh work instead.
+   * is doomed, one running when its key was deleted has an outdated answer, and one that answered
+   * with no follower kept no copy of it, so the caller starts fresh work instead. Without a resolved
+   * key nothing is joined: equal raw keys can stand for different entries.
    */
-  private joinable<T>(params: { cacheKey: string; join?: string }): Flight<T> | undefined {
+  private joinable<T>(params: FlightKey): Flight<T> | undefined {
+    if (params.unresolved) return undefined;
+
     const { registry, key } = this.flightAt(params);
     const promise = registry.get(key);
     const flight = promise && (this.flights.get(promise) as Flight<T>);
     if (!flight || flight.shared.signal.aborted || flight.claim.retired) return undefined;
+    if (flight.answered && !flight.followed) return undefined;
 
     return flight;
   }
@@ -178,7 +214,7 @@ export class CacheOrchestrator {
    * Creates and registers a flight synchronously, so a concurrent caller always sees it in time to
    * join. Whoever creates it leads it.
    */
-  private createFlight<T>(params: { cacheKey: string; join?: string }): Flight<T> {
+  private createFlight<T>(params: FlightKey): Flight<T> {
     const shared = createSharedAbort();
     const { promise, resolve, reject } = createDeferred<T>();
 
@@ -191,6 +227,12 @@ export class CacheOrchestrator {
       meta: {},
       started: false,
       succeeded: false,
+      followed: false,
+      answered: false,
+      answer: (value) => {
+        flight.answered = true;
+        if (flight.followed) flight.copy = snapshot(value, true);
+      },
       waiting: new Set(),
       settle: (succeeded) => {
         flight.succeeded ||= succeeded;
@@ -212,7 +254,7 @@ export class CacheOrchestrator {
     );
     this.flights.set(promise, flight as Flight<unknown>);
     const { registry, key } = this.flightAt(params);
-    registry.track(key, promise);
+    if (!params.unresolved) registry.track(key, promise);
 
     return flight;
   }
@@ -238,6 +280,7 @@ export class CacheOrchestrator {
     params: Pick<InternalCacheParams<T>, 'signal' | 'onShared'>,
   ): Promise<{ role: Role; release: () => void }> {
     params.onShared?.(flight.meta);
+    flight.followed = true;
     const release = flight.shared.join();
     if (flight.started) return { role: 'follow', release };
 
@@ -366,7 +409,10 @@ export class CacheOrchestrator {
     const result = withReservedUsage(
       params,
       true,
-      () => raceAbort(flight.promise, params.signal),
+      async () => {
+        const value = await raceAbort(flight.promise, params.signal);
+        return flight.copy ? (structuredClone(flight.copy.value) as T) : value;
+      },
       params.signal,
       (logMessage, error) => logError(this.logger, logMessage, error),
     );
@@ -402,7 +448,7 @@ export class CacheOrchestrator {
    * @returns The cached value on a hit, or `fn()`'s result on a miss.
    */
   async runCached<T>(params: InternalCacheParams<T>): Promise<T> {
-    const cached = await this.read(params.cacheKey, params.signal);
+    const cached = await this.read(params);
 
     if (cached.hit) {
       params.onOutcome?.('hit');
@@ -449,9 +495,15 @@ export class CacheOrchestrator {
   /** Runs `fn` and writes its result to the cache. */
   private async runAndCache<T>(
     params: InternalCacheParams<T>,
-    work: { shared: { signal: AbortSignal }; claim: CallClaim; meta: MetaHolder },
+    work: {
+      shared: { signal: AbortSignal };
+      claim: CallClaim;
+      meta: MetaHolder;
+      answer?: (value: unknown) => void;
+    },
   ): Promise<T> {
     const result = await params.fn(work.shared.signal, work.meta);
+    work.answer?.(result);
     this.writeCache(params, result, work);
     return result;
   }
@@ -462,11 +514,16 @@ export class CacheOrchestrator {
    * was cut off, one whose key was deleted while it was made, and one `mayStore` refuses.
    */
   private writeCache(
-    { cacheKey, ttl, mayStore }: { cacheKey: string; ttl: number; mayStore?: () => boolean },
+    {
+      cacheKey,
+      unresolved,
+      ttl,
+      mayStore,
+    }: { cacheKey: string; unresolved?: boolean; ttl: number; mayStore?: () => boolean },
     value: unknown,
     { claim, meta }: { claim: CallClaim; meta: MetaHolder },
   ): void {
-    if (claim.retired || meta.current?.finishReason === 'length') return;
+    if (unresolved || claim.retired || meta.current?.finishReason === 'length') return;
     if (mayStore && !mayStore()) return;
 
     // Never handed to the adapter: a custom one could turn a NaN expiry into
@@ -492,7 +549,7 @@ export class CacheOrchestrator {
     params: InternalCacheStreamParams<T>,
     hasTools: boolean,
   ): Promise<OpenedStream<T>> {
-    const cached = await this.read(params.cacheKey, params.signal);
+    const cached = await this.read(params);
 
     if (cached.hit) {
       params.onOutcome?.('hit');
@@ -582,6 +639,7 @@ export class CacheOrchestrator {
           throw error;
         });
       const finalResult = opened.finalResult.then((value) => {
+        flight.answer(value);
         // Failed calls aren't cached, matching `runAndCache`.
         this.writeCache(params, value, flight);
         return value;
