@@ -90,10 +90,15 @@ breaker.assertClosed(model);
 import { createClient } from 'redis';
 import { fromNodeRedis, fromNodeRedisSubscriber } from 'vern-llm-redis/clients';
 
-const raw = await createClient().connect();
+// Fail commands while disconnected instead of queuing them, so a Redis outage can't stall calls.
+const raw = createClient({ disableOfflineQueue: true });
+// Without an `error` listener, losing the Redis connection crashes the process.
+raw.on('error', (err) => console.error('Redis error', err));
+await raw.connect();
 const client = fromNodeRedis(raw);
 
-const rawSubscriber = raw.duplicate();
+const rawSubscriber = raw.duplicate(); // listeners are not copied
+rawSubscriber.on('error', (err) => console.error('Redis subscriber error', err));
 await rawSubscriber.connect();
 const subscriber = fromNodeRedisSubscriber(rawSubscriber);
 ```

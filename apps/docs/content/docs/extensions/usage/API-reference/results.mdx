@@ -172,7 +172,7 @@ Custom events with `v: 1`, kept by the logger's default `usage.*` allowlist.
   type={{
     'usage.budget_warning': {
       description:
-        'Once per threshold, budget and window, when spend plus holds reach a warnAt value.',
+        'Once per threshold, budget and window in each usageMiddleware, when spend plus holds reach a warnAt value.',
       type: '{ v: 1; scope: string; unit: "usd" | "tokens"; limit: number; threshold: number; mode: "hard" | "soft"; used: number }',
     },
     'usage.budget_exceeded': {

@@ -58,7 +58,7 @@ interface FallbackTarget {
   name?: string; // default `fallback[${index}]`
 
   // Every field below falls back to the parent instance's own option
-  // when omitted. circuitBreaker and rateLimit are never inherited.
+  // when omitted. circuitBreaker, rateLimit and retryBudget are never inherited.
   // Setting either reasoning default stops both from being inherited.
   maxRetries?: number;
   timeoutMs?: number;
@@ -71,6 +71,7 @@ interface FallbackTarget {
   nonRetryableStatus?: number[];
   circuitBreaker?: boolean | CircuitBreakerOptions | CircuitBreakerAdapter;
   rateLimit?: RateLimitOptions;
+  retryBudget?: RetryBudgetOptions | RetryBudgetAdapter;
 }
 ```
 
@@ -103,10 +104,11 @@ const llm = new VernLLM({
 
 ### Fields that don't inherit
 
-`circuitBreaker` and `rateLimit` are the exception: they are never inherited from the parent
-instance. Each target's breaker and limiter, if any, are entirely its own. See
-[Circuit Breaker](/docs/core/circuit-breaker#scope) and
-[Rate Limiting](/docs/core/rate-limiting) for their individual behavior.
+`circuitBreaker`, `rateLimit` and `retryBudget` are the exception: they are never inherited from
+the parent instance. Each target's breaker, limiter and retry budget, if any, are entirely its own.
+See [Circuit Breaker](/docs/core/circuit-breaker#scope),
+[Rate Limiting](/docs/core/rate-limiting) and [Retry Budget](/docs/core/retry-budget) for their
+individual behavior.
 
 A target's `circuitBreaker` also accepts a `CircuitBreakerAdapter`. Instances that pass the same
 adapter to the same fallback target share that target's health, for example across processes with
@@ -422,10 +424,10 @@ coalescing for concurrent misses on the same `cacheKey` covers the full chain to
 
 ## Options reference
 
-| Option       | Default             | Notes                                                                                                                                                                                                                 |
-| ------------ | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fallback`   | none                | A `FallbackTarget` or `FallbackTarget[]`, tried in order after the primary. Each target's `circuitBreaker`/`rateLimit` are independent; every other field inherits the parent instance's resolved value when omitted. |
-| `fallbackOn` | `defaultFallbackOn` | `(error, { isLastTarget, failed, next }) => 'next' \| 'stop'`, called once per failed target. See the decision table above.                                                                                           |
+| Option       | Default             | Notes                                                                                                                                                                                                                               |
+| ------------ | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fallback`   | none                | A `FallbackTarget` or `FallbackTarget[]`, tried in order after the primary. Each target's `circuitBreaker`/`rateLimit`/`retryBudget` are independent; every other field inherits the parent instance's resolved value when omitted. |
+| `fallbackOn` | `defaultFallbackOn` | `(error, { isLastTarget, failed, next }) => 'next' \| 'stop'`, called once per failed target. See the decision table above.                                                                                                         |
 
 See [Configuration](/docs/API-reference/configuration#fallback) for how `fallback` sits
 alongside every other constructor option, and

@@ -45,7 +45,7 @@ such as one a CommonJS middleware throws inside an ES module app.
 <Cards>
   <Card title="timeout">
     A single attempt exceeded `timeoutMs`, or a stream went quiet past `chunkIdleTimeoutMs`. Retried
-    like any other transient failure.
+    like any other transient failure, except `middleware_timeout`, which is never retried.
   </Card>
   <Card title="api">
     The provider returned an HTTP error with a status code. Retried unless the status is in
@@ -57,8 +57,8 @@ such as one a CommonJS middleware throws inside an ES module app.
     except that a stream is never retried after content reached you.
   </Card>
   <Card title="parse">
-    A response body, SSE frame, or tool call argument string was not valid JSON. Never retried
-    because a malformed response will not fix itself on retry.
+    A response body, SSE frame, or tool call argument string was not valid JSON. Not retried, since
+    a malformed response will not fix itself, except `response_truncated`.
   </Card>
   <Card title="validation">
     The model's or provider's own response failed a local contract check: JSON parsed successfully
@@ -87,10 +87,10 @@ such as one a CommonJS middleware throws inside an ES module app.
   </Card>
   <Card title="quota_exceeded">
     The usage reservation failed before the request was sent. This happens when `reserveUsage`
-    rejects and the original error is preserved on `err.cause`. It's retried like most other types,
-    but excluded from circuit breaker accounting: a caller or account level limit says nothing about
-    whether the provider itself is healthy. See [Circuit
-    Breaker](/docs/core/circuit-breaker#what-counts-as-a-failure).
+    rejects and the original error is preserved on `err.cause`. VernLLM does not retry it, since
+    `reserveUsage` runs once per call, before the first attempt. It's also excluded from circuit
+    breaker accounting: a caller or account level limit says nothing about whether the provider
+    itself is healthy. See [Circuit Breaker](/docs/core/circuit-breaker#what-counts-as-a-failure).
   </Card>
   <Card title="circuit_open">
     The circuit breaker is open because the provider has failed too many times in a row. Fails
@@ -167,6 +167,12 @@ The currently defined policy code is:
 | Code            | Error type       | Meaning                                                                                |
 | --------------- | ---------------- | -------------------------------------------------------------------------------------- |
 | `policy_denied` | `invalid_params` | A middleware policy refused the call before any provider was contacted. Never retried. |
+
+The currently defined middleware code is:
+
+| Code               | Error type       | Meaning                                                                                                                         |
+| ------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `middleware_threw` | `invalid_params` | A middleware hook threw an error VernLLM can't classify, or a `dispatch` hook returned without calling `next()`. Never retried. |
 
 The currently defined content codes are:
 
@@ -248,6 +254,29 @@ The currently defined stream reader code is:
 | Code                   | Error type | Meaning                                                                                                             |
 | ---------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------- |
 | `reader_stall_timeout` | `timeout`  | A `chunks` reader was detached after `readerStallTimeoutMs`. Only that reader sees it, `finalResult` is unaffected. |
+
+The currently defined timeout and deadline codes are:
+
+| Code                 | Error type | Meaning                                                                                                  |
+| -------------------- | ---------- | -------------------------------------------------------------------------------------------------------- |
+| `request_timeout`    | `timeout`  | An attempt took longer than `timeoutMs`.                                                                 |
+| `idle_timeout`       | `timeout`  | A stream sent no chunk for `chunkIdleTimeoutMs`.                                                         |
+| `middleware_timeout` | `timeout`  | A middleware `transform` ran past its time limit (`timeoutMs`, or `middlewareTimeoutMs`). Never retried. |
+| `deadline_exceeded`  | `aborted`  | The call's `deadlineMs` ran out. See [Cancellation](/docs/core/cancellation).                            |
+
+The currently defined circuit breaker codes are:
+
+| Code                      | Error type     | Meaning                                                 |
+| ------------------------- | -------------- | ------------------------------------------------------- |
+| `circuit_cooling_down`    | `circuit_open` | The breaker is open and its cooldown hasn't ended.      |
+| `circuit_trial_in_flight` | `circuit_open` | The breaker is half open and every trial slot is taken. |
+
+Two more parsing codes are:
+
+| Code                          | Error type | Meaning                                             |
+| ----------------------------- | ---------- | --------------------------------------------------- |
+| `tool_arguments_parse_failed` | `parse`    | A tool call's arguments were not valid JSON.        |
+| `stream_frame_invalid`        | `parse`    | A server sent event in a stream was not valid JSON. |
 
 The currently defined fallback codes are:
 
@@ -333,8 +362,8 @@ accumulated, and a soft failure rejects `finalResult` the same as any other post
 </Callout>
 
 `fallback` targets each accept their own `detectSoftFailure`. A target that leaves it unset
-inherits the parent instance's hook, unlike `circuitBreaker` and `rateLimit`, which are always
-independent per target and never inherited.
+inherits the parent instance's hook, unlike `circuitBreaker`, `rateLimit` and `retryBudget`, which
+are always independent per target and never inherited.
 
 VernLLM already fails a call outright when a response arrives with no content and no tool calls at
 all, regardless of whether `detectSoftFailure` is configured. `detectSoftFailure` is for judgment
@@ -491,6 +520,7 @@ It is `false` when:
 - `code` is one of the local rate limit codes (`rate_limit_queue_full`,
   `rate_limit_queue_timeout`, `rate_limit_capacity_exceeded`, `retry_budget_exhausted`)
 - `code` is `budget_exceeded`, even though its type `quota_exceeded` is otherwise retryable
+- `code` is `middleware_timeout`, `payload_too_large` or `schema_enforcement_failed`
 - `code` is `provider_quota_exhausted`, since an account at a billing limit fails every resend
 
 <Callout type="info">
@@ -525,11 +555,14 @@ since `type: 'fallback_exhausted'` by itself says nothing about whether retrying
   target has already had too many retries recently; further retrying against it is refused until
   the trailing window's ratio drops. See [Retry Budget](/docs/core/retry-budget).
 - `error.code` is `'budget_exceeded'` because the budget stays spent until its window resets
+- `error.code` is `'middleware_timeout'` because a retry reruns the same slow middleware,
+  `'payload_too_large'` because the same body would be rejected again, or
+  `'schema_enforcement_failed'` because the same request fails to match again
 - `error.code` is `'provider_quota_exhausted'` because an account at a billing limit fails the same
   way until the limit is raised or the account is topped up
 - `error.status` is in `nonRetryableStatus` (default `[400, 401, 402, 403, 404, 413, 422]`)
 
-Everything else, including timeouts, 5xx errors, network failures, and unknown errors, is retried up to
+Everything else, including request and idle timeouts, 5xx errors, network failures, and unknown errors, is retried up to
 `maxRetries`. If the failed attempt's error carries a `Retry-After` header (delta seconds or
 HTTP date form), that value is honored for the wait, capped at the same maximum delay as backoff.
 Otherwise the wait falls back to exponential backoff with jitter.

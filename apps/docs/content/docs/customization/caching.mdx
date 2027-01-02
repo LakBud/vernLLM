@@ -29,11 +29,15 @@ interface CacheAdapter<T = unknown> {
 ```
 
 ```ts title="upstash-cache-adapter.ts"
-import type { CacheAdapter } from 'vern-llm';
+import { Redis } from '@upstash/redis';
+import { VernLLM, type CacheAdapter } from 'vern-llm';
+
+// The adapter parses the JSON itself, so the client must not.
+const redis = Redis.fromEnv({ automaticDeserialization: false });
 
 class UpstashCacheAdapter implements CacheAdapter {
   async get(key: string) {
-    const raw = await redis.get(key);
+    const raw = await redis.get<string>(key);
     if (raw === null) return { hit: false, value: null };
     return { hit: true, value: JSON.parse(raw) };
   }
