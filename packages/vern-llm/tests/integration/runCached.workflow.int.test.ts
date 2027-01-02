@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   InMemoryCacheAdapter,
+  NormalizedCacheAdapter,
   type CacheAdapter,
+  type CallMeta,
   type LLMClient,
+  type StreamCallResult,
   type VernLLMEvent,
   type VernLLMMiddleware,
 } from '../../src/types/index.js';
@@ -298,18 +301,6 @@ describe('cachedCall with a slow or dead cache read', () => {
       llm.cachedCall({ ...params(), signal: AbortSignal.abort() }),
     ).rejects.toMatchObject({ type: 'aborted' });
   });
-
-  it('passes on a resolveKey failure when nobody left', async () => {
-    const { llm } = build({
-      get: miss,
-      set: async () => {},
-      resolveKey: async () => {
-        throw new Error('embed down');
-      },
-    });
-
-    await expect(llm.cachedCall(params({ deadlineMs: 1_000 }))).rejects.toThrow('embed down');
-  });
 });
 
 describe('cachedCall does not wait for a cache write', () => {
@@ -514,7 +505,9 @@ describe('cachedCall does not wait for a cache write', () => {
     );
 
     await expect(llm.deleteCache('k')).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith('[VernLLM] cache delete failed: embed down');
+    expect(warn).toHaveBeenCalledWith(
+      '[VernLLM] cache resolveKey failed, the entry was not deleted',
+    );
     expect(remove).not.toHaveBeenCalled();
   });
 
@@ -2282,5 +2275,397 @@ describe('cachedCall deadlines end at the first content', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('cachedCall callers that share one call', () => {
+  const params = (stream = false) => ({
+    cacheKey: 'k',
+    ttl: 60,
+    call: { userContent: 'hi', jsonMode: true, stream },
+  });
+  const build = (cache?: CacheAdapter) => {
+    const create = vi.fn(async () => jsonResponse({ a: [1] }));
+    const createStream = vi.fn(async function* () {
+      yield { type: 'text-delta' as const, delta: '{"a":[1]}' };
+    });
+    const llm = new VernLLM({
+      client: { chat: { completions: { create, createStream } } },
+      model: 'm',
+      logger: 'silent',
+      ...(cache && { cache }),
+    });
+    return { llm, calls: () => create.mock.calls.length + createStream.mock.calls.length };
+  };
+  type Answer = { a: number[] };
+  const answerOf = async (llm: VernLLM, stream: boolean) => {
+    const result = (await llm.cachedCall(params(stream))) as unknown;
+    if (!stream) return result as Answer;
+    const { chunks, finalResult } = result as StreamCallResult<Answer>;
+    await drain(chunks);
+    return finalResult;
+  };
+
+  describe.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])('trigger streams %s, joiner streams %s', (triggerStreams, joinerStreams) => {
+    it('gives each joiner its own answer', async () => {
+      const { llm, calls } = build();
+
+      const trigger = answerOf(llm, triggerStreams).then((value) => {
+        value.a.push(2);
+        return value;
+      });
+      const joiners = [1, 2].map(() =>
+        answerOf(llm, joinerStreams).then((value) => {
+          expect(value).toEqual({ a: [1] });
+          value.a.push(3);
+          return value;
+        }),
+      );
+
+      await expect(Promise.all([trigger, ...joiners])).resolves.toEqual([
+        { a: [1, 2] },
+        { a: [1, 3] },
+        { a: [1, 3] },
+      ]);
+      expect(calls()).toBe(1);
+    });
+  });
+
+  it('runs one call for 50 callers', async () => {
+    const { llm, calls } = build();
+
+    const answers = await Promise.all(Array.from({ length: 50 }, () => answerOf(llm, false)));
+
+    expect(new Set(answers).size).toBe(50);
+    expect(calls()).toBe(1);
+  });
+
+  it('never hands a late joiner the object the first caller has changed', async () => {
+    // Releases the second read a varying number of microtasks after the provider answers.
+    for (let hops = 0; hops < 60; hops++) {
+      let reads = 0;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const create = vi.fn(async () => {
+        if (create.mock.calls.length === 1) {
+          void (async () => {
+            for (let i = 0; i < hops; i++) await null;
+            release();
+          })();
+        }
+        return jsonResponse({ a: [1] });
+      });
+      const llm = new VernLLM({
+        client: { chat: { completions: { create } } },
+        model: 'm',
+        logger: 'silent',
+        cache: {
+          get: async () => {
+            if (reads++ > 0) await held;
+            return { hit: false, value: null };
+          },
+          set: async () => {},
+        },
+      });
+
+      const first = answerOf(llm, false).then((value) => value.a.push(2));
+      const late = answerOf(llm, false);
+
+      await first;
+      await expect(late).resolves.toEqual({ a: [1] });
+    }
+  });
+
+  const transformed = async (make: () => unknown) => {
+    const { llm } = build();
+    const schema = { safeParse: () => ({ success: true as const, data: make() }) };
+    const ask = () =>
+      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi', schema } });
+    return Promise.all([ask(), ask()]);
+  };
+
+  it('copies a Date, Map, Set and an array with a field of its own for a joiner', async () => {
+    const [first, second] = await transformed(() => ({
+      list: Object.assign([1], { total: 1 }),
+      at: new Date(0),
+      map: new Map([['a', { n: 1 }]]),
+      set: new Set([1]),
+    }));
+
+    expect(second).not.toBe(first);
+    expect(second).toEqual(first);
+  });
+
+  class List extends Array {}
+  class Index extends Map {}
+  class Tags extends Set {}
+  class When extends Date {}
+
+  it.each<[string, () => unknown]>([
+    ['function', () => ({ run: () => 1 })],
+    ['Array subclass', () => List.from([1])],
+    ['Map subclass', () => new Index()],
+    ['Set subclass', () => new Tags()],
+    ['Date subclass', () => new When(0)],
+    ['Buffer', () => ({ bytes: Buffer.from('a') })],
+    ['object without a prototype', () => Object.create(null) as unknown],
+    ['subclass inside a Map', () => new Map([['list', List.from([1])]])],
+    ['hidden field', () => Object.defineProperty({ a: 1 }, 'hidden', { value: 2 })],
+    ['hidden field on an array', () => Object.defineProperty([1], 'hidden', { value: 2 })],
+    ['field added to a Date', () => Object.assign(new Date(0), { zone: 'UTC' })],
+    ['field added to a Map', () => Object.assign(new Map(), { total: 1 })],
+    ['field added to a Set', () => ({ tags: Object.assign(new Set(), { total: 1 }) })],
+  ])('shares an answer with a %s, which cannot be copied', async (_name, make) => {
+    const [first, second] = await transformed(make);
+
+    expect(second).toBe(first);
+  });
+
+  it('still stores a subclass answer, and shares the instance between joiners', async () => {
+    const { llm, calls } = build();
+    const schema = { safeParse: () => ({ success: true as const, data: List.from([1]) }) };
+    const ask = () =>
+      llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi', schema } });
+
+    const [first, second] = await Promise.all([ask(), ask()]);
+    await ask();
+    await ask();
+
+    expect(second).toBe(first);
+    expect(calls()).toBe(1);
+  });
+
+  it('shows a streamed leader and joiner the fallback and the final finish reason', async () => {
+    const llm = new VernLLM({
+      client: {
+        chat: {
+          completions: {
+            create: async () => textResponse('unused'),
+            // eslint-disable-next-line require-yield
+            createStream: async function* () {
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              throw Object.assign(new Error('boom'), { status: 500 });
+            },
+          },
+        },
+      },
+      model: 'primary-model',
+      maxRetries: 0,
+      logger: 'silent',
+      fallback: {
+        model: 'fallback-model',
+        client: {
+          chat: {
+            completions: {
+              create: async () => textResponse('unused'),
+              createStream: async function* () {
+                yield { type: 'text-delta' as const, delta: 'a' };
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                yield { type: 'finish' as const, reason: 'length' as const };
+              },
+            },
+          },
+        },
+      },
+    });
+    const open = async () => {
+      const meta: { current?: CallMeta } = {};
+      const result = (await llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 60,
+        call: { userContent: 'hi', jsonMode: false, stream: true, meta },
+      })) as StreamCallResult<string>;
+      return { result, meta, early: meta.current };
+    };
+
+    // The joiner arrives once the shared stream is open, before it has finished.
+    const leader = await open();
+    const joiner = await open();
+    expect(leader.early?.finishReason).toBeUndefined();
+    await drain(leader.result.chunks);
+    await Promise.all([leader.result.finalResult, joiner.result.finalResult]);
+
+    // The leader's early reference is updated in place, and the joiner ends with that same object.
+    expect(leader.early).toBe(leader.meta.current);
+    expect(joiner.meta.current).toBe(leader.early);
+    expect(leader.early).toMatchObject({ model: 'fallback-model', finishReason: 'length' });
+  });
+});
+
+describe('cachedCall with a cache adapter that gives no result or no key', () => {
+  const setup = (cache: CacheAdapter, held?: Promise<void>) => {
+    const warn = vi.fn();
+    const create = vi.fn(async () => {
+      await held;
+      return textResponse('fresh');
+    });
+    const createStream = vi.fn(async function* () {
+      yield { type: 'text-delta' as const, delta: 'fresh' };
+    });
+    const llm = new VernLLM({
+      client: { chat: { completions: { create, createStream } } },
+      model: 'm',
+      logger: { debug: vi.fn(), warn, error: vi.fn() },
+      cache,
+    });
+    const ask = async (stream = false, signal?: AbortSignal) => {
+      const result = (await llm.cachedCall({
+        cacheKey: 'k',
+        ttl: 60,
+        signal,
+        call: { userContent: 'hi', jsonMode: false, stream },
+      })) as unknown;
+      return stream ? (result as StreamCallResult<string>).finalResult : (result as string);
+    };
+    const calls = () => create.mock.calls.length + createStream.mock.calls.length;
+    return { llm, ask, calls, warn };
+  };
+
+  it.each([
+    [undefined, false],
+    [null, false],
+    [undefined, true],
+  ])('treats a get that gives %s as a miss, streaming %s', async (result, stream) => {
+    const { ask, warn } = setup({ get: async () => result as never, set: async () => {} });
+
+    await expect(ask(stream)).resolves.toBe('fresh');
+    expect(warn).toHaveBeenCalledWith('[VernLLM] cache get returned no result, treated as a miss');
+  });
+
+  const secret = () => new Error('token=sk-secret');
+  const broken: Array<[string, () => Promise<string>]> = [
+    [
+      'throws synchronously',
+      () => {
+        throw secret();
+      },
+    ],
+    ['rejects', () => Promise.reject(secret())],
+    ['gives no string', async () => undefined as never],
+  ];
+
+  describe.each(broken)('when resolveKey %s', (_name, resolveKey) => {
+    it.each([false, true])(
+      'gives each caller its own call and reads and writes nothing, streaming %s',
+      async (stream) => {
+        const get = vi.fn(async () => ({ hit: true, value: 'stored under the raw key' }));
+        const set = vi.fn(async () => {});
+        const { ask, calls, warn } = setup({ get, set, resolveKey });
+
+        await expect(Promise.all([ask(stream), ask(stream)])).resolves.toEqual(['fresh', 'fresh']);
+
+        expect(calls()).toBe(2);
+        expect(get).not.toHaveBeenCalled();
+        expect(set).not.toHaveBeenCalled();
+        expect(warn.mock.calls).toEqual([
+          ['[VernLLM] cache resolveKey failed, treated as a miss'],
+          ['[VernLLM] cache resolveKey failed, treated as a miss'],
+        ]);
+      },
+    );
+
+    it('rejects a caller that had already left, without logging', async () => {
+      const { ask, calls, warn } = setup({
+        get: async () => ({ hit: false, value: null }),
+        set: async () => {},
+        resolveKey,
+      });
+
+      await expect(ask(false, AbortSignal.abort())).rejects.toMatchObject({ type: 'aborted' });
+      expect(calls()).toBe(0);
+      expect(warn).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    [true, false],
+    [false, true],
+  ])('keeps a resolved and an unresolved call apart, first resolves %s', async (first, second) => {
+    const answers = [first, second];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const { ask, calls } = setup(
+      {
+        get: async () => ({ hit: false, value: null }),
+        set: async () => {},
+        resolveKey: async (key) => {
+          if (answers.shift()) return key;
+          throw new Error('down');
+        },
+      },
+      held,
+    );
+
+    // The second arrives while the first is at the provider.
+    const running = ask();
+    await vi.waitFor(() => expect(calls()).toBe(1));
+    const arriving = ask();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release();
+    await Promise.all([running, arriving]);
+
+    expect(calls()).toBe(2);
+  });
+
+  it('keeps entries apart whose resolved keys differ only in what normalizing drops', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const cache = new NormalizedCacheAdapter(
+      Object.assign(inner, {
+        resolveKey: async (key: string) => (key === 'padded' ? ' entry ' : 'entry'),
+      }),
+    );
+    const create = vi.fn(async () => textResponse(`answer ${create.mock.calls.length}`));
+    const llm = new VernLLM({
+      client: { chat: { completions: { create } } },
+      model: 'm',
+      logger: 'silent',
+      cache,
+    });
+    const ask = (cacheKey: string) =>
+      llm.cachedCall({ cacheKey, ttl: 60, call: { userContent: 'hi', jsonMode: false } });
+
+    await expect(ask('plain')).resolves.toBe('answer 1');
+    await expect(ask('padded')).resolves.toBe('answer 2');
+    await expect(ask(' plain ')).resolves.toBe('answer 1');
+    await expect(ask('padded')).resolves.toBe('answer 2');
+
+    await llm.deleteCache('padded');
+    await expect(ask('plain')).resolves.toBe('answer 1');
+    await expect(ask('padded')).resolves.toBe('answer 3');
+  });
+
+  it('writes nothing for a rerun either', async () => {
+    const set = vi.fn(async () => {});
+    const create = vi.fn(async () => textResponse('fresh'));
+    const llm = new VernLLM({
+      client: { chat: { completions: { create } } },
+      model: 'm',
+      logger: 'silent',
+      cache: {
+        get: async () => ({ hit: false, value: null }),
+        set,
+        resolveKey: () => Promise.reject(new Error('down')),
+      },
+      middleware: [
+        {
+          name: 'again',
+          reruns: true,
+          wrap: async (_ctx, next) => {
+            await next();
+            return next.again!();
+          },
+        },
+      ],
+    });
+
+    await llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { userContent: 'hi' } });
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(set).not.toHaveBeenCalled();
   });
 });

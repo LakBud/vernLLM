@@ -19,6 +19,8 @@ export type SharedCallProbe = () => Promise<unknown> | undefined;
  */
 export interface InternalCacheParams<T> extends UsageHooks {
   cacheKey: string;
+  /** `resolveKey` gave no key, so `cacheKey` is the raw one: nothing is read or written. */
+  unresolved?: boolean;
   ttl: number;
   fn: (sharedSignal: AbortSignal, meta: MetaHolder) => Promise<T>;
   signal?: AbortSignal;
@@ -45,6 +47,8 @@ export interface InternalCacheParams<T> extends UsageHooks {
  */
 export interface InternalCacheStreamParams<T> extends UsageHooks {
   cacheKey: string;
+  /** As in `InternalCacheParams`. */
+  unresolved?: boolean;
   ttl: number;
   openStream: (
     sharedSignal: AbortSignal,

@@ -499,15 +499,12 @@ export class VernLLM {
     const participantSignal = deadline.signal;
     // Cleared here once handed to a stream that may still be waiting for content.
     let deadlineTimer = deadline.timer;
-    // Resolved once, for every read, join and write of this call. Ending early falls back to the raw
-    // key, so the aborted call still reaches middleware.
-    const resolvedCacheKey = await this.cacheOrchestrator
-      .resolveCacheKey(cacheParams.cacheKey, participantSignal)
-      .catch((error: unknown) => {
-        if (participantSignal?.aborted) return cacheParams.cacheKey;
-        clearTimeout(deadlineTimer);
-        throw error;
-      });
+    // Resolved once, for every read, join and write of this call. Without a key, because `resolveKey`
+    // failed or this caller ended first, nothing is read or written. The call still reaches middleware.
+    const resolvedCacheKey = await this.cacheOrchestrator.resolveCacheKey(
+      cacheParams.cacheKey,
+      participantSignal,
+    );
     // Where the shared call this caller is on writes its meta. A hit is on none, so it reports none.
     let metaHolder: MetaHolder = {};
     const onShared = (holder: MetaHolder) => {
@@ -525,7 +522,8 @@ export class VernLLM {
 
     const participantCacheParams = {
       ...cacheParams,
-      cacheKey: resolvedCacheKey,
+      cacheKey: resolvedCacheKey ?? cacheParams.cacheKey,
+      unresolved: resolvedCacheKey === undefined,
       signal: participantSignal,
     };
 
