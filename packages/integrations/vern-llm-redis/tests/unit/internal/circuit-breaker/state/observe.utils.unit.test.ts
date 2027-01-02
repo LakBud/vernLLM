@@ -79,7 +79,7 @@ describe('applyObservation', () => {
       }),
     );
 
-    applyObservation(local, 'k', seen({ state: 'open', version: 2 }));
+    applyObservation(local, 'k', seen({ state: 'open', failures: 2, version: 2 }));
     // Closed, but with failures, so its breakdown still stands.
     applyObservation(local, 'k', seen({ failures: 2, version: 3 }));
 
@@ -93,18 +93,17 @@ describe('applyObservation', () => {
 });
 
 describe('applyObservation, breakdown', () => {
-  it('drops it for a closed circuit without failures, as a published close carries none', () => {
-    const local = createLocalCircuitCache();
-    applyObservation(
-      local,
-      'k',
-      seen({ state: 'open', failures: 2, breakdown: { rate_limited: 2 } }),
-    );
+  it.each(['closed', 'open', 'half-open'] as const)(
+    'drops it for a newer %s circuit without failures, as a published change carries none',
+    (state) => {
+      const local = createLocalCircuitCache();
+      applyObservation(local, 'k', seen({ failures: 2, breakdown: { rate_limited: 2 } }));
 
-    applyObservation(local, 'k', seen({ version: 2 }));
+      applyObservation(local, 'k', seen({ state, version: 2 }));
 
-    expect(local.get('k').breakdown).toEqual({});
-  });
+      expect(local.get('k').breakdown).toEqual({});
+    },
+  );
 
   it('keeps a breakdown from the same version as a late close message', () => {
     const local = createLocalCircuitCache();

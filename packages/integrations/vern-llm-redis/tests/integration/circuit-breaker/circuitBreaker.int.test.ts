@@ -1060,6 +1060,26 @@ describe('redisCircuitBreaker, an open circuit or a success and the failure hist
     expect(breaker.getFailureBreakdown!('m')).toEqual({});
   });
 
+  it('drops old counts in a process that only hears of the open that followed a success', async () => {
+    const keyPrefix = ownPrefix();
+    const subscriber = redis.duplicate();
+    const listening = make(keyPrefix, { subscriber: fromIoredisSubscriber(subscriber) });
+    await waitForSubscribers(redis, `${keyPrefix}:events`);
+    listening.recordFailure('m', undefined, 'server_error');
+    await tracked.replied();
+    expect(listening.getFailureBreakdown!('m')).toEqual({ server_error: 1 });
+
+    // Closed stays closed, so the success publishes nothing.
+    const other = make(keyPrefix);
+    other.recordSuccess('m');
+    other.open!('m');
+    await tracked.replied();
+    await waitUntil(() => listening.getState!('m') === 'open');
+
+    expect(listening.getFailureBreakdown!('m')).toEqual({});
+    await subscriber.quit();
+  });
+
   it('counts nothing for a call without context that fails while open', async () => {
     const breaker = make(ownPrefix(), { threshold: 1 });
     breaker.recordFailure('m', undefined, 'server_error');
