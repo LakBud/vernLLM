@@ -1,3 +1,4 @@
+import { isStreamResult } from '../../../types/stream.js';
 import { createDeferred, type Deferred } from '../../utils/deferred.utils.js';
 
 import type { CallMeta } from '../../../types/fallback.js';
@@ -16,10 +17,13 @@ export function noteContent(key: object, arrived: Promise<void>): void {
   arrivals.set(key, arrived);
 }
 
-/** Notes a chain's stream object too, under what its `meta` says. */
+/**
+ * Notes a chain's stream object too, under what its `meta` says. A plain caller that joined a stream
+ * has that `meta` with the answer itself, which may be no object, so it is left out.
+ */
 export function noteStream(result: CallResult): CallResult {
   const arrived = contentOf(result.meta);
-  if (arrived) noteContent(result.value as object, arrived);
+  if (arrived && isStreamResult(result.value)) noteContent(result.value, arrived);
 
   return result;
 }
