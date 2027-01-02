@@ -1,5 +1,6 @@
 import { isLLMError } from '../../types/errors.js';
 import { callFactsFor, callScopeFor, noopEmit } from '../utils/callScope.utils.js';
+import { chainSignal } from '../utils/chain.utils.js';
 import { logError } from '../utils/logger.utils.js';
 import { modelForTarget } from './logicalCall.js';
 import { describeTargets, narrowTargets, type ResolvedTarget } from './targetOrder.js';
@@ -80,21 +81,21 @@ function warnNoChainKept(logger: Logger, middleware: VernLLMMiddleware, label: s
   );
 }
 
-/** Told each stream the core opens inside a layer, as soon as it has it. */
-type OnStream = (stream: StreamCallResult<unknown>) => void;
+/** Told how to give up each core operation started inside a layer, as soon as it starts. */
+type OnStart = (drop: () => void) => void;
 
 /** One layer of the nesting: the order it may use, and the chain it runs in. */
 type Inner = (
   targets: readonly ResolvedTarget[],
   chain: Chain,
-  onStream: OnStream,
+  onStart: OnStart,
 ) => Promise<CallResult>;
 
 /**
  * Wraps one whole logical call in every applicable `wrap`, lower priority outermost. `ctx` is a
  * `PreDispatchContext` with a preview request from the primary, since no attempt has started yet.
- * A `wrap` that never calls `next()` skips everything inside it. One that fails the call drops the
- * streams opened inside it.
+ * A `wrap` that never calls `next()` skips everything inside it. One that fails the call cancels
+ * what is still pending inside it, and drops the streams opened there.
  *
  * `targets` is the order the call starts with. Each `wrap` sees it as `ctx.targets` and may
  * reorder or drop through `next({ targets })`, never widen it, and `coreOperation` runs the order
@@ -133,18 +134,29 @@ export async function runOperation(
   const reruns = { count: 0 };
 
   // Each level takes the order left by the levels outside it, and the chain it runs in.
-  let next: Inner = (current, chain, onStream) =>
-    coreOperation(current, chain).then((result) => {
-      if (params.stream) onStream(result.value as StreamCallResult<unknown>);
-      return noteStream(result);
-    });
+  let next: Inner = async (current, chain, onStart) => {
+    // Aborted only while the operation is pending. An open stream is dropped instead, which spares
+    // one that still has a reader.
+    const pending = new AbortController();
+    let drop = () => pending.abort();
+    onStart(() => drop());
+
+    const signal = chainSignal(chain.params.signal, pending.signal, chain.number);
+    const result = await coreOperation(current, { ...chain, params: { ...chain.params, signal } });
+    drop = () => {
+      if (params.stream) dropStream(result.value as StreamCallResult<unknown>);
+    };
+    // A cache or client that missed the abort can still hand back a stream.
+    if (pending.signal.aborted) drop();
+    return noteStream(result);
+  };
 
   for (let middlewareIndex = wrapOrder.length - 1; middlewareIndex >= 0; middlewareIndex--) {
     const middleware = wrapOrder[middlewareIndex]!;
     const label = middlewareLabel(middleware, transformIndexByEntry.get(middleware)!);
     const inner = next;
 
-    next = async (current, chain, onStream): Promise<CallResult> => {
+    next = async (current, chain, onStart): Promise<CallResult> => {
       const ctx: PreDispatchContext = {
         stage: 'pre-dispatch',
         requestId,
@@ -186,10 +198,10 @@ export async function runOperation(
             dependencies.logger,
           );
         }
-        return inner(current, chain, onStream);
+        return inner(current, chain, onStart);
       }
 
-      if (!middleware.wrap) return inner(current, chain, onStream);
+      if (!middleware.wrap) return inner(current, chain, onStart);
 
       // Only an entry with `reruns` gets chains of its own; every other entry passes the incoming
       // chain straight through, so it runs exactly as it always did.
@@ -206,18 +218,18 @@ export async function runOperation(
           ),
         );
 
-      // The streams opened inside this layer. Once it has failed the call, nobody will be handed
-      // one, so those still to come are dropped as they arrive.
-      const streams: StreamCallResult<unknown>[] = [];
+      // What was started inside this layer. Once it has failed the call, nobody will be handed a
+      // result, so anything that only starts after that is dropped right away.
+      const started: (() => void)[] = [];
       let failed = false;
-      const adopt: OnStream = (stream) => {
-        if (failed) dropStream(stream);
-        else streams.push(stream);
-        onStream(stream);
+      const adopt: OnStart = (drop) => {
+        if (failed) drop();
+        else started.push(drop);
+        onStart(drop);
       };
-      const dropStreams = () => {
+      const dropStarted = () => {
         failed = true;
-        streams.forEach(dropStream);
+        started.forEach((drop) => drop());
       };
 
       // The first `next()` call runs `inner` and reads this synchronously, so a later call's
@@ -286,7 +298,7 @@ export async function runOperation(
           // A deliberate refusal of the result, not a bug in post-processing: pass it through.
           if (isLLMError(error) && error.code === 'content_blocked') {
             chains?.keep(undefined);
-            dropStreams();
+            dropStarted();
             throw error;
           }
 
@@ -305,9 +317,9 @@ export async function runOperation(
         // Rules 1/2: thrown before next() was called, or before it
         // resolved. Passed through normalizeError first so a
         // recognizable status/network error, or an already-built
-        // LLMError, keeps its own classification. A chain still running is cancelled.
+        // LLMError, keeps its own classification. Whatever is still running is cancelled.
         chains?.keep(undefined);
-        dropStreams();
+        dropStarted();
         throw reclassifyMiddlewareThrow(error, label, ctx.signal);
       }
     };

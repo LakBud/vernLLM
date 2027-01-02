@@ -722,9 +722,6 @@ const rerunOnce: VernLLMMiddleware = {
 - **In `cachedCall()`** the main chain is the cache path, and a rerun is a fresh call for this
   caller: it never reads the cache or joins a shared call, and its answer is cached.
 
-`reruns: true` also helps a `wrap` that gives up early: if it throws while `next()` is still
-pending, the unfinished chain is cancelled instead of left running.
-
 ## Error handling
 
 1. A non `LLMError` thrown before `next()` resolves (or by `transform`) is passed through the same
@@ -742,6 +739,9 @@ pending, the unfinished chain is cancelled instead of left running.
    cancels the rest; `content_blocked` still passes through.
 4. A throwing, rejecting, or timed out `enabled` predicate is logged and treated as not applying.
 5. `dispatch` follows its own rules, see [`dispatch`](#dispatch).
+
+When a `wrap` throws while `next()` is still pending, the unfinished request is cancelled, unless
+another `cachedCall` caller waits for it.
 
 When a `wrap` fails a streamed call, by refusing the answer or by throwing before `next()`
 resolved, the stream is cancelled as if the caller had left `chunks` early. A reader already on

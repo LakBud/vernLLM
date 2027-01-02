@@ -3,8 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { LLMError } from '../../../src/types/errors.js';
 import { VernLLM } from '../../../src/vernLLM.js';
-import { drain } from '../../helpers.js';
-import { CALL, streamClient } from './middleware.int.helpers.js';
+import { createMockClient, drain } from '../../helpers.js';
+import { CALL, heldResponse, streamClient } from './middleware.int.helpers.js';
 
 import type {
   LLMClient,
@@ -28,14 +28,15 @@ const refuse: VernLLMMiddleware = {
   },
 };
 
-/** Fails without waiting for `next()`, so the stream opens after the call has failed. */
-const giveUp: VernLLMMiddleware = {
+/** Fails while `next()` is still pending, once `sent` says the request is on its way. */
+const giveUpOnceSent = (sent: () => boolean): VernLLMMiddleware => ({
   name: 'give-up',
   wrap: async (_request, next) => {
-    void next().catch(() => {});
+    void next();
+    await vi.waitFor(() => expect(sent()).toBe(true));
     throw new Error('gave up');
   },
-};
+});
 
 function build(client: LLMClient, middleware: VernLLMMiddleware[], options = {}) {
   return new VernLLM({
@@ -95,21 +96,85 @@ describe('a stream the call is failed around', () => {
     await vi.waitFor(() => expect(refundUsage).toHaveBeenCalledOnce());
   });
 
-  it('is cancelled when it only opens after the wrap has thrown', async () => {
-    let open!: () => void;
-    const gate = new Promise<void>((resolve) => (open = resolve));
-    const { client, signals } = streamClient([{ ...HELD, gate }]);
-    const llm = build(client, [giveUp]);
+  it('is cancelled before it opens, with no deadline or timeout to end it', async () => {
+    const { client, signals } = streamClient([{ ...HELD, gate: new Promise(() => {}) }]);
+    const llm = build(client, [giveUpOnceSent(() => signals.length > 0)], { timeoutMs: Infinity });
     const refundUsage = vi.fn();
 
     await expect(
       llm.call({ ...STREAM, reserveUsage: async () => {}, refundUsage }),
     ).rejects.toMatchObject({ code: 'middleware_threw' });
+    await released(llm);
+
+    expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+    await vi.waitFor(() => expect(refundUsage).toHaveBeenCalledOnce());
+  });
+
+  it('cancels a plain call that is still waiting too', async () => {
+    const held = heldResponse('late');
+    const { client, create } = createMockClient([held.entry]);
+    const llm = build(client, [giveUpOnceSent(() => create.mock.calls.length > 0)], {
+      timeoutMs: Infinity,
+      maxRetries: 2,
+    });
+
+    await expect(llm.call(CALL)).rejects.toMatchObject({ code: 'middleware_threw' });
+    await released(llm);
+
+    expect(held.aborted()).toBe(true);
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it('sends nothing when the wrap throws before the request went out', async () => {
+    const { client, signals } = streamClient([HELD]);
+    const giveUp: VernLLMMiddleware = {
+      name: 'give-up',
+      wrap: async (_request, next) => {
+        void next();
+        throw new Error('gave up');
+      },
+    };
+    let enable!: () => void;
+    const slow: VernLLMMiddleware = {
+      name: 'slow',
+      enabled: () => new Promise((resolve) => (enable = () => resolve(true))),
+      wrap: async (_request, next) => next(),
+    };
+    const llm = build(client, [giveUp, slow]);
+
+    await expect(llm.call(STREAM)).rejects.toMatchObject({ code: 'middleware_threw' });
+    enable();
+    // Long enough for a request to go out.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(signals).toHaveLength(0);
+    await released(llm);
+  });
+
+  it('keeps running for a reader when an outer wrap gives up on a wrap that is not done', async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const client = streamClient([{ text: 'audit' }]);
+    let read: Promise<unknown> | undefined;
+    const audit: VernLLMMiddleware = {
+      name: 'audit',
+      wrap: async (_request, next) => {
+        const result = await next();
+        const { chunks } = result.value as { chunks: AsyncIterable<StreamChunk> };
+        const reader = chunks[Symbol.asyncIterator]();
+        const first = await reader.next();
+        read = gate.then(() => reader.next()).then((rest) => [first.value, rest.done]);
+        await new Promise(() => {});
+        return result;
+      },
+    };
+    const llm = build(client.client, [giveUpOnceSent(() => read !== undefined), audit]);
+
+    await expect(llm.call(STREAM)).rejects.toMatchObject({ code: 'middleware_threw' });
     open();
 
-    await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true));
-    await released(llm);
-    await vi.waitFor(() => expect(refundUsage).toHaveBeenCalledOnce());
+    await expect(read).resolves.toEqual([{ type: 'text-delta', delta: 'audit' }, true]);
+    expect(client.signals[0]!.aborted).toBe(false);
   });
 
   it('does not count against the breaker or the retry budget, and gives back a half open trial', async () => {
@@ -343,6 +408,47 @@ describe('a cachedCall stream the call is failed around', () => {
     await released(llm);
     expect(signals[0]!.aborted).toBe(true);
     await vi.waitFor(() => expect(refundUsage).toHaveBeenCalledOnce());
+  });
+
+  it.each(['the caller that started it', 'a caller that joined it'])(
+    'keeps a plain call running for the others when %s gives up while waiting',
+    async (who) => {
+      const held = heldResponse('shared');
+      const { client, create } = createMockClient([held.entry]);
+      const giveUpMarked: VernLLMMiddleware = {
+        name: 'give-up-marked',
+        wrap: async (_request, next, ctx) => {
+          const result = next();
+          await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+          if (ctx.context?.giveUp) throw new Error('gave up');
+          return result;
+        },
+      };
+      const llm = build(client, [giveUpMarked]);
+      const leaderGivesUp = who === 'the caller that started it';
+      const start = (giveUp: boolean) =>
+        llm.cachedCall({ cacheKey: 'k', ttl: 60, call: { ...CALL, context: { giveUp } } });
+
+      const leader = start(leaderGivesUp);
+      const joiner = start(!leaderGivesUp);
+      const [bad, good] = leaderGivesUp ? [leader, joiner] : [joiner, leader];
+      good.catch(() => {});
+      await expect(bad).rejects.toMatchObject({ code: 'middleware_threw' });
+      held.release();
+
+      await expect(good).resolves.toBe('shared');
+      expect(held.aborted()).toBe(false);
+    },
+  );
+
+  it('is cancelled before it opens when its only caller gives up', async () => {
+    const { client, signals } = streamClient([{ ...HELD, gate: new Promise(() => {}) }]);
+    const llm = build(client, [giveUpOnceSent(() => signals.length > 0)], { timeoutMs: Infinity });
+
+    await expect(cached(llm)).rejects.toMatchObject({ code: 'middleware_threw' });
+
+    await released(llm);
+    expect(signals.map((signal) => signal.aborted)).toEqual([true]);
   });
 
   it.each(['the caller that started it', 'a caller that joined it'])(

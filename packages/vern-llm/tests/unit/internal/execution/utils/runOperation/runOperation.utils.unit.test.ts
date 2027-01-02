@@ -571,7 +571,7 @@ describe('runOperation', () => {
     expect(seenContext).not.toHaveProperty('requestedModel');
   });
 
-  it('hands coreOperation the main chain: number 0 and the call params object itself, with or without a wrap', async () => {
+  it('hands coreOperation the main chain: number 0 and the call params, with only a signal of its own added for a wrap', async () => {
     const coreOperation = vi.fn(
       async (_targets: readonly ResolvedTarget[], _chain: Chain) =>
         ({ value: 'ok' }) satisfies CallResult,
@@ -590,8 +590,11 @@ describe('runOperation', () => {
         coreOperation,
       );
 
-      expect(coreOperation).toHaveBeenCalledExactlyOnceWith(declared, { number: 0, params });
-      expect(coreOperation.mock.calls[0]![1].params).toBe(params);
+      const signal = middleware.length > 0 ? { signal: expect.any(AbortSignal) } : {};
+      expect(coreOperation).toHaveBeenCalledExactlyOnceWith(declared, {
+        number: 0,
+        params: { ...params, ...signal },
+      });
     }
 
     coreOperation.mockClear();
@@ -607,6 +610,34 @@ describe('runOperation', () => {
     );
 
     expect(coreOperation.mock.calls[0]![1]).toEqual({ number: 0, params });
+  });
+
+  it('drops a stream that still opens after the wrap failed, when the abort was missed', async () => {
+    let open!: (result: CallResult) => void;
+    const closed = vi.fn(async () => ({ done: true as const, value: undefined }));
+    const chunks = { [Symbol.asyncIterator]: () => ({ next: closed, return: closed }) };
+    const middleware: VernLLMMiddleware = {
+      name: 'mw',
+      wrap: async (_request, next) => {
+        void next();
+        throw new Error('gave up');
+      },
+    };
+
+    await expect(
+      runOperation(
+        dependencies({ middleware: [middleware] }),
+        { ...params, stream: true },
+        requestId,
+        createMiddlewareStateBag(),
+        declared,
+        () => new Promise<CallResult>((resolve) => (open = resolve)),
+      ),
+    ).rejects.toMatchObject({ code: 'middleware_threw' });
+    expect(closed).not.toHaveBeenCalled();
+    open({ value: { chunks, finalResult: Promise.resolve('late') } });
+
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
   });
 
   it('gives a wrap on the main chain the call signal and no chain field', async () => {
