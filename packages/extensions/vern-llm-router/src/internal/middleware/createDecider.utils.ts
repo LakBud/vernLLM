@@ -1,7 +1,7 @@
 import { decide, pinnedDecision, unknownTargetsOf } from '../decide/decide.js';
 import { gather } from '../gather.utils.js';
 import { createRequestFacts } from '../match/requestFacts.utils.js';
-import { chooseRoute, stickyUnitOf } from './chooseRoute.utils.js';
+import { chooseRoute, stickyKeyOf } from './chooseRoute.utils.js';
 
 import type { Decision, ResolvedConfig } from '../../types/index.js';
 import type { Guard } from '../guard.utils.js';
@@ -64,7 +64,7 @@ export function createDecider({ config, guard, state, stats }: DeciderDeps) {
       ),
       signals,
       rng: config.random,
-      stickyUnit: route ? stickyUnitOf(route, ctx) : undefined,
+      stickyKey: route ? stickyKeyOf(route, ctx) : undefined,
       now,
       deadlineAt: ctx.deadlineAt,
     });

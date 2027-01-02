@@ -36,8 +36,22 @@ describe('VernLLM, circuit state and manual control', () => {
     });
 
     expect(llm.getCircuitStates()).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: false, state: 'closed' },
-      { provider: 'fallback', index: 1, isFallback: true, isolateByModel: false, state: 'closed' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'primary-model',
+        isFallback: false,
+        isolateByModel: false,
+        state: 'closed',
+      },
+      {
+        provider: 'fallback',
+        index: 1,
+        model: 'fallback-model',
+        isFallback: true,
+        isolateByModel: false,
+        state: 'closed',
+      },
     ]);
   });
 
@@ -64,8 +78,22 @@ describe('VernLLM, circuit state and manual control', () => {
     );
 
     expect(llm.getCircuitStates()).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: false, state: 'open' },
-      { provider: 'fallback', index: 1, isFallback: true, isolateByModel: false, state: 'open' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'primary-model',
+        isFallback: false,
+        isolateByModel: false,
+        state: 'open',
+      },
+      {
+        provider: 'fallback',
+        index: 1,
+        model: 'fallback-model',
+        isFallback: true,
+        isolateByModel: false,
+        state: 'open',
+      },
     ]);
   });
 
@@ -87,8 +115,22 @@ describe('VernLLM, circuit state and manual control', () => {
     });
 
     expect(llm.getCircuitStates()).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: false, state: 'closed' },
-      { provider: 'fallback', index: 1, isFallback: true, isolateByModel: false, state: undefined },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'primary-model',
+        isFallback: false,
+        isolateByModel: false,
+        state: 'closed',
+      },
+      {
+        provider: 'fallback',
+        index: 1,
+        model: 'fallback-model',
+        isFallback: true,
+        isolateByModel: false,
+        state: undefined,
+      },
     ]);
   });
 
@@ -110,8 +152,22 @@ describe('VernLLM, circuit state and manual control', () => {
     });
 
     expect(llm.getCircuitStates()).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: true, state: 'closed' },
-      { provider: 'fallback', index: 1, isFallback: true, isolateByModel: false, state: 'closed' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'gpt-4o',
+        isFallback: false,
+        isolateByModel: true,
+        state: 'closed',
+      },
+      {
+        provider: 'fallback',
+        index: 1,
+        model: 'claude-sonnet',
+        isFallback: true,
+        isolateByModel: false,
+        state: 'closed',
+      },
     ]);
   });
 
@@ -326,10 +382,18 @@ describe('VernLLM, circuit state and manual control', () => {
     expect(llm.getCircuitState({ index: 0 })).toBe('closed');
 
     expect(llm.getCircuitStates()).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: true, state: 'closed' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'gpt-4o',
+        isFallback: false,
+        isolateByModel: true,
+        state: 'closed',
+      },
       {
         provider: 'fallback[0]',
         index: 1,
+        model: 'claude-sonnet',
         isFallback: true,
         isolateByModel: true,
         state: 'open',
@@ -358,8 +422,22 @@ describe('VernLLM, circuit state and manual control', () => {
     // is for. It must never throw just because one target ignores it.
     expect(() => llm.getCircuitStates('gpt-4o')).not.toThrow();
     expect(llm.getCircuitStates('gpt-4o')).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: true, state: 'closed' },
-      { provider: 'fallback', index: 1, isFallback: true, isolateByModel: false, state: 'closed' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'gpt-4o',
+        isFallback: false,
+        isolateByModel: true,
+        state: 'closed',
+      },
+      {
+        provider: 'fallback',
+        index: 1,
+        model: 'claude-sonnet',
+        isFallback: true,
+        isolateByModel: false,
+        state: 'closed',
+      },
     ]);
   });
 
@@ -421,14 +499,42 @@ describe('VernLLM, circuit state and manual control', () => {
 
     llm.openCircuit({ index: 1 });
     expect(llm.getCircuitStates()).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: false, state: 'closed' },
-      { provider: 'fallback', index: 1, isFallback: true, isolateByModel: false, state: 'open' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'primary-model',
+        isFallback: false,
+        isolateByModel: false,
+        state: 'closed',
+      },
+      {
+        provider: 'fallback',
+        index: 1,
+        model: 'fallback-model',
+        isFallback: true,
+        isolateByModel: false,
+        state: 'open',
+      },
     ]);
 
     llm.closeCircuit({ index: 1 });
     expect(llm.getCircuitStates()).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: false, state: 'closed' },
-      { provider: 'fallback', index: 1, isFallback: true, isolateByModel: false, state: 'closed' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'primary-model',
+        isFallback: false,
+        isolateByModel: false,
+        state: 'closed',
+      },
+      {
+        provider: 'fallback',
+        index: 1,
+        model: 'fallback-model',
+        isFallback: true,
+        isolateByModel: false,
+        state: 'closed',
+      },
     ]);
   });
 

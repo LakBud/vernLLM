@@ -44,6 +44,16 @@ policy.update({ version: '2026-10-24.2', targets, rules: nextRules });
 An update replaces everything except the logger, so settings you leave out go back to their
 defaults. Pass them all.
 
+An update does not clear cached answers, so one from a provider the new rules forbid is still served.
+Put the version in the `cacheKey`, and change both together:
+
+```ts title="policy-update-cache.ts"
+const version = '2026-10-24.2';
+policy.update({ version, targets, rules: nextRules });
+
+await llm.cachedCall({ cacheKey: `${version}:summary:${documentId}`, ttl: 60_000, call });
+```
+
 ## Test rules as data
 
 `policy.evaluate()` takes plain data, so a rule test is a table of calls and expected outcomes:

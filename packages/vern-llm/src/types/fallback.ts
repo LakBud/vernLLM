@@ -100,6 +100,8 @@ export interface TargetCircuitState {
   provider: string;
   /** Position in the chain: `0` for the primary, `1`+ for fallback targets. */
   index: number;
+  /** The target's configured model. A call's own `model` does not change it. */
+  model: string;
   isFallback: boolean;
   /** Whether this target tracks failures per model. `false` means `model` on `getCircuitStates` had no effect on this entry. */
   isolateByModel: boolean;

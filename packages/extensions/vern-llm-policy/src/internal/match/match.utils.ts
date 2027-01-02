@@ -8,6 +8,23 @@ import type { Matcher, MatcherOptions } from './types.js';
 const MAX_DEPTH = 8;
 
 /**
+ * Whether some check answers `settles`, in whatever order they were written. A check that cannot
+ * answer matters only when no other one settles it, and then the first such error is thrown.
+ */
+function anyAnswers(checks: readonly Matcher[], facts: unknown, settles: boolean): boolean {
+  let failure: { error: unknown } | undefined;
+  for (const check of checks) {
+    try {
+      if (check(facts) === settles) return true;
+    } catch (error) {
+      failure ??= { error };
+    }
+  }
+  if (failure) throw failure.error;
+  return false;
+}
+
+/**
  * Compiles a pattern once, so matching does no parsing. A missing fact never equals anything.
  *
  * @throws {PatternError} For an empty, too deep or unsupported pattern.
@@ -34,7 +51,8 @@ export function compileMatcher(
     throw new PatternError(`${path} is nested more than ${MAX_DEPTH} levels deep`);
   }
 
-  const keys = Object.keys(pattern);
+  // Sorted, so key order never picks which error is reported.
+  const keys = Object.keys(pattern).sort();
   if (keys.length === 0) {
     // An empty pattern would match everything.
     throw new PatternError(`${path} must have at least one key`);
@@ -43,7 +61,7 @@ export function compileMatcher(
   const checks = keys.map((key) =>
     compileKey(key, pattern[key], `${path}.${key}`, options, onValue, depth),
   );
-  return checks.length === 1 ? checks[0]! : (facts) => checks.every((check) => check(facts));
+  return checks.length === 1 ? checks[0]! : (facts) => !anyAnswers(checks, facts, false);
 }
 
 type KeyCompiler = (
@@ -72,7 +90,7 @@ const OPERATORS = new Map<string, KeyCompiler>([
       const inner = value.map((member, index) =>
         compileMatcher(member, `${path}[${index}]`, options, onValue, depth + 1),
       );
-      return (facts) => inner.some((check) => check(facts));
+      return (facts) => anyAnswers(inner, facts, true);
     },
   ],
   ['gte', compileBound((fact, bound) => fact >= bound)],

@@ -1,3 +1,4 @@
+import { hashUnit } from '../hash.utils.js';
 import { rank } from './rank.utils.js';
 import { HEALTHY, type Signals } from './signals.js';
 
@@ -9,8 +10,12 @@ export interface StrategyInput {
   strategy: ResolvedStrategy;
   signals: ReadonlyMap<string, Signals>;
   rng: () => number;
-  /** A number in `[0, 1)` from the call's `stickyBy` value, standing in for a draw. */
-  stickyUnit?: number;
+  /** The call's `stickyBy` value, hashed in place of a random draw. */
+  stickyKey?: string;
+  /** The tier as the route names it, which a sticky draw is made over. */
+  drawFrom: readonly string[];
+  /** Whether no breaker or limit would move a target back. */
+  staysPut: (name: string) => boolean;
   /** Whether a target may be picked to explore. Only `rank` explores. */
   usable: (name: string) => boolean;
 }
@@ -37,20 +42,43 @@ function pickIndex(weights: readonly number[], u: number): number {
   return weights.length - 1;
 }
 
+/**
+ * Draws over every target the tier names, and takes a drawn one out until the draw lands on one
+ * that is there. So a target that drops out moves only its own users, shared by weight. Returns
+ * the first one the call has, then the first that will not be moved back, which may be the same.
+ */
+function stickyHeads(
+  input: StrategyInput,
+  key: string,
+  weight: (name: string) => number,
+): string[] {
+  const left = [...input.drawFrom];
+  const present = new Set(input.names);
+  const heads: string[] = [];
+  for (let round = 0; left.length > 0; round++) {
+    const unit = hashUnit(round === 0 ? key : `${key}|${round}`);
+    const [name] = left.splice(pickIndex(left.map(weight), unit), 1) as [string];
+    if (!present.has(name)) continue;
+    if (heads.length === 0) heads.push(name);
+    if (input.staysPut(name)) return [...heads, name];
+  }
+  return heads;
+}
+
 function weighted(
   input: StrategyInput,
   strategy: ResolvedStrategy & { type: 'weighted' },
 ): string[] {
-  const { names } = input;
-  const weights = names.map((name) => weightOf(strategy.weights, name));
-  const first = pickIndex(weights, input.stickyUnit ?? input.rng());
+  const { names, stickyKey } = input;
+  const weight = (name: string): number => weightOf(strategy.weights, name);
+  const heads =
+    stickyKey === undefined
+      ? [names[pickIndex(names.map(weight), input.rng())] as string]
+      : stickyHeads(input, stickyKey, weight);
 
-  const rest = names
-    .map((name, index) => ({ name, index, weight: weights[index] as number }))
-    .filter((entry) => entry.index !== first)
-    .sort((a, b) => b.weight - a.weight || a.index - b.index)
-    .map((entry) => entry.name);
-  return [names[first] as string, ...rest];
+  // The sort is stable, so equal weights keep their declared order.
+  const byWeight = [...names].sort((a, b) => weight(b) - weight(a));
+  return [...new Set([...heads, ...byWeight])];
 }
 
 function leastBusy(
@@ -94,7 +122,7 @@ function leastBusy(
   return [names[winner] as string, ...rest];
 }
 
-/** Orders one tier. Pure: randomness comes in through `rng` and `stickyUnit`. */
+/** Orders one tier. Pure: randomness comes in through `rng` and `stickyKey`. */
 export function orderTier(input: StrategyInput): TierResult {
   const { strategy } = input;
   if (strategy.type === 'weighted') return { order: weighted(input, strategy) };

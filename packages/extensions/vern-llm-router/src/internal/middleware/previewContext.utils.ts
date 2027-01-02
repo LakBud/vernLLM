@@ -22,7 +22,8 @@ export function previewContext(
   const declared = source.getCircuitStates().map((entry) => ({
     name: entry.provider,
     index: entry.index,
-    model: input.request.model,
+    // A call's `model` reaches the primary only, so every other target keeps its own.
+    model: entry.index === 0 ? input.request.model : (entry.model ?? input.request.model),
     adapter,
   }));
   const targets = input.targets

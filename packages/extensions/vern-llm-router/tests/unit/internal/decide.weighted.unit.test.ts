@@ -19,15 +19,16 @@ const facts: RequestFacts = {
 
 function run(
   routeOptions: NonNullable<RouterOptions['routes']>[number],
-  extra: { rng?: () => number; stickyUnit?: number; targets?: string[] } = {},
+  extra: { rng?: () => number; stickyKey?: string; targets?: string[]; down?: string[] } = {},
 ) {
   return decide({
     targets: extra.targets ?? ['a', 'b', 'c'],
     route: normalizeOptions({ routes: [routeOptions] }).routes[0],
-    capabilities: new Map(),
+    // A window too small for the request, so the capability filter drops the target.
+    capabilities: new Map((extra.down ?? []).map((name) => [name, { contextWindow: 1 }])),
     facts,
     rng: extra.rng ?? (() => 0),
-    stickyUnit: extra.stickyUnit,
+    stickyKey: extra.stickyKey,
   });
 }
 
@@ -87,13 +88,80 @@ describe('weighted', () => {
     expect(run(route, { rng: () => 0.99 }).order).toEqual(['a', 'b', 'c']);
   });
 
-  it('uses the sticky unit instead of drawing', () => {
-    const route = weighted({ a: 1, b: 1, c: 1 }, 'user');
-    let draws = 0;
-    const rng = () => (draws++, 0);
-    expect(run(route, { rng, stickyUnit: 0.7 }).order[0]).toBe('c');
-    expect(run(route, { rng, stickyUnit: 0.1 }).order[0]).toBe('a');
-    expect(draws).toBe(0);
+  describe('with a sticky key', () => {
+    const users = Array.from({ length: 4000 }, (_, i) => `user-${i}`);
+    const firsts = (
+      route: Parameters<typeof run>[0],
+      { targets = ['a', 'b', 'c'], down }: { targets?: string[]; down?: string[] } = {},
+    ) => users.map((stickyKey) => run(route, { stickyKey, targets, down }).order[0] as string);
+    const share = (heads: string[], name: string) =>
+      heads.filter((head) => head === name).length / heads.length;
+
+    it('draws from the hash of the key, never from the random source', () => {
+      const route = weighted({ a: 1, b: 1, c: 1 }, 'user');
+      const rng = () => {
+        throw new Error('drew');
+      };
+      for (const stickyKey of users.slice(0, 50)) {
+        const expected = ['a', 'b', 'c'][Math.floor(hashUnit(stickyKey) * 3)];
+        expect(run(route, { rng, stickyKey }).order[0]).toBe(expected);
+      }
+    });
+
+    it('picks over what `exclude` leaves, by weight, as if the excluded target was not there', () => {
+      const route = { ...weighted({ a: 6, b: 3, c: 1 }, 'user'), exclude: ['b'] };
+      // The plain weighted pick over `a` and `c` alone.
+      const expected = users.map((key) => (hashUnit(key) * 7 < 6 ? 'a' : 'c'));
+      expect(firsts(route)).toEqual(expected);
+      expect(firsts({ ...route, targets: [['a', 'b', 'c']] } as never)).toEqual(expected);
+    });
+
+    it('moves only the users of a target that dropped out, and keeps shares by weight', () => {
+      const route = weighted({ a: 6, b: 3, c: 1 }, 'user');
+      const before = firsts(route);
+      for (const gone of ['a', 'b', 'c']) {
+        const left = ['a', 'b', 'c'].filter((name) => name !== gone);
+        const after = firsts(route, { down: [gone] });
+        before.forEach((head, i) => {
+          if (head !== gone) expect(after[i]).toBe(head);
+        });
+        const weights: Record<string, number> = { a: 6, b: 3, c: 1 };
+        const total = left.reduce((sum, name) => sum + weights[name]!, 0);
+        for (const name of left) {
+          expect(share(after, name)).toBeCloseTo(weights[name]! / total, 1);
+        }
+      }
+    });
+
+    it('keeps users in place when a named target is missing from the call', () => {
+      const route = {
+        ...weighted({ a: 1, b: 1, c: 1 }, 'user'),
+        targets: ['a', 'b', 'c'],
+      };
+      const before = firsts(route);
+      const after = firsts(route, { targets: ['a', 'b'] });
+      before.forEach((head, i) => {
+        if (head !== 'c') expect(after[i]).toBe(head);
+      });
+      expect(share(after, 'a')).toBeCloseTo(0.5, 1);
+    });
+
+    it('never moves a user onto a zero weight while a weighted target is left', () => {
+      const route = weighted({ a: 1, b: 1, c: 0 }, 'user');
+      expect(new Set(firsts(route, { down: ['a'] }))).toEqual(new Set(['b']));
+      expect(new Set(firsts(route, { down: ['a', 'b'] }))).toEqual(new Set(['c']));
+    });
+
+    it('draws over the whole tier that holds `*`', () => {
+      const route = { ...weighted({}, 'user'), targets: [['*'], ['d']] };
+      const targets = ['a', 'b', 'c', 'd'];
+      const before = firsts(route, { targets });
+      const after = firsts(route, { targets, down: ['a'] });
+      before.forEach((head, i) => {
+        if (head !== 'a') expect(after[i]).toBe(head);
+      });
+      expect(share(after, 'b')).toBeCloseTo(0.5, 1);
+    });
   });
 
   it('runs the strategy inside each tier and the next tier only after the previous one', () => {

@@ -69,8 +69,8 @@ export interface WeightedStrategy {
   weights: Readonly<Record<string, number>>;
   /**
    * A context key whose value is hashed instead of drawing at random, so one user keeps the same
-   * first target. That also keeps the provider's prompt cache warm for that user. A call without
-   * the key draws at random.
+   * first target. That also keeps the provider's prompt cache warm for that user. A user moves only
+   * while their own target is out of the call or moved back. A call without the key draws at random.
    */
   stickyBy?: string;
 }

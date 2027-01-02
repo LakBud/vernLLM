@@ -25,6 +25,12 @@ await llm.cachedCall({
 });
 ```
 
+## After an update
+
+[`policy.update()`](/docs/extensions/policy/features/rollout) does not clear the cache, so an answer
+from a provider the new rules forbid is still served. Put the policy version in the `cacheKey`, as
+[Rollout](/docs/extensions/policy/features/rollout#3-enforce-with-a-version) shows.
+
 ## Catching a mistake
 
 After `next()` on a join, policy checks the target that answered. If the joiner's own rules removed
