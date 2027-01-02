@@ -3,7 +3,7 @@ import { describe, it, expect } from 'vitest';
 import {
   DEADLINE_REASON,
   setupDeadline,
-  stampDeadlineCode,
+  stampAbort,
 } from '../../../../../src/internal/execution/utils/deadline.utils.js';
 import { LLMError } from '../../../../../src/types/errors.js';
 
@@ -86,13 +86,13 @@ describe('setupDeadline', () => {
   });
 });
 
-describe('stampDeadlineCode', () => {
+describe('stampAbort', () => {
   it('stamps code: deadline_exceeded on an aborted, code-less error when the signal reason is DEADLINE_REASON', () => {
     const error = new LLMError('LLM request aborted', 'aborted');
     const controller = new AbortController();
     controller.abort(DEADLINE_REASON);
 
-    const result = stampDeadlineCode(error, controller.signal);
+    const result = stampAbort(error, controller.signal);
 
     expect(result).toBe(error);
     expect((result as LLMError).code).toBe('deadline_exceeded');
@@ -103,7 +103,7 @@ describe('stampDeadlineCode', () => {
     const controller = new AbortController();
     controller.abort();
 
-    stampDeadlineCode(error, controller.signal);
+    stampAbort(error, controller.signal);
 
     expect(error.code).toBeUndefined();
   });
@@ -111,7 +111,7 @@ describe('stampDeadlineCode', () => {
   it('leaves code undefined when no signal is passed at all', () => {
     const error = new LLMError('LLM request aborted', 'aborted');
 
-    stampDeadlineCode(error, undefined);
+    stampAbort(error, undefined);
 
     expect(error.code).toBeUndefined();
   });
@@ -121,7 +121,7 @@ describe('stampDeadlineCode', () => {
     const controller = new AbortController();
     controller.abort(DEADLINE_REASON);
 
-    stampDeadlineCode(error, controller.signal);
+    stampAbort(error, controller.signal);
 
     expect(error.code).toBe('idle_timeout');
   });
@@ -131,9 +131,19 @@ describe('stampDeadlineCode', () => {
     const controller = new AbortController();
     controller.abort(DEADLINE_REASON);
 
-    stampDeadlineCode(error, controller.signal);
+    stampAbort(error, controller.signal);
 
     expect(error.code).toBeUndefined();
+  });
+
+  it('never makes an error its own cause', () => {
+    const error = new LLMError('LLM request aborted', 'aborted');
+    const controller = new AbortController();
+    controller.abort(error);
+
+    stampAbort(error, controller.signal);
+
+    expect(error.cause).toBeUndefined();
   });
 
   it('passes through a non-LLMError value unchanged', () => {
@@ -141,7 +151,7 @@ describe('stampDeadlineCode', () => {
     const controller = new AbortController();
     controller.abort(DEADLINE_REASON);
 
-    const result = stampDeadlineCode(error, controller.signal);
+    const result = stampAbort(error, controller.signal);
 
     expect(result).toBe(error);
   });

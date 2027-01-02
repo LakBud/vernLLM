@@ -101,7 +101,7 @@ such as one a CommonJS middleware throws inside an ES module app.
   </Card>
   <Card title="aborted">
     The caller's `AbortSignal` fired. This represents intentional cancellation by the caller, not a
-    timeout. See [Cancellation](/docs/core/cancellation).
+    timeout. The signal's reason is on `cause`. See [Cancellation](/docs/core/cancellation).
   </Card>
   <Card title="unknown">Anything that does not fit the above categories. Retried by default.</Card>
 </Cards>

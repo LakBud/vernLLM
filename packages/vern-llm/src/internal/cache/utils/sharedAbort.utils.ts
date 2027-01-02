@@ -1,4 +1,5 @@
 import { LLMError } from '../../../types/errors.js';
+import { stampAbort } from '../../execution/utils/deadline.utils.js';
 
 import type { StreamChunk } from '../../../types/stream.js';
 
@@ -52,8 +53,8 @@ export function createSharedAbort(): SharedAbort {
   };
 }
 
-function abortedError(): LLMError {
-  return new LLMError('LLM request aborted', 'aborted');
+function abortedError(signal: AbortSignal): unknown {
+  return stampAbort(new LLMError('LLM request aborted', 'aborted'), signal);
 }
 
 /**
@@ -67,11 +68,11 @@ export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefine
   if (signal.aborted) {
     // Observed so an unawaited rejection of the shared promise stays quiet.
     promise.catch(() => {});
-    return Promise.reject(abortedError());
+    return Promise.reject(abortedError(signal));
   }
 
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortedError());
+    const onAbort = () => reject(abortedError(signal));
     signal.addEventListener('abort', onAbort, { once: true });
 
     promise.then(

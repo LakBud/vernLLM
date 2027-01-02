@@ -26,6 +26,17 @@ Node versions before 24.16, and Node 22 so far, keep about 180 bytes for every c
 
 If the internal timeout fires, VernLLM throws `LLMError('timeout')`. If the signal you provide fires, VernLLM throws `LLMError('aborted')`. This lets callers distinguish between requests that exceeded their time limit and requests that were intentionally cancelled.
 
+The reason you abort with is on the error's `cause`:
+
+```ts title="abort-reason.ts"
+controller.abort(new Error('user left the page'));
+
+// in the catch around the call
+if (isLLMError(err) && err.type === 'aborted') console.log(err.cause); // Error: user left the page
+```
+
+Without a reason, `cause` is `undefined`. A passed `deadlineMs` has a `code` instead.
+
 The internal timer is always cleared afterward, whether the call succeeds, fails, or is aborted, so nothing is left running in the background.
 
 ## Fail-fast on an already-aborted signal
