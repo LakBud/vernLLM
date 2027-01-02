@@ -7,6 +7,37 @@ icon: TriangleAlert
 This page tracks breaking changes across `VernLLM` releases. Most releases are additive, this
 page only covers the ones that aren't.
 
+## 3.3.0: Cut off structured output fails
+
+With `jsonMode`, `schema` or `jsonSchema`, an answer that stopped at its token limit now fails with
+`response_truncated`, even if its JSON is complete or your `parseJson` could repair it. Raise
+`maxTokens` if calls start failing. Responses with tool calls and plain text are returned as before.
+
+A call that stopped at its limit with no output, plain text included, now fails with
+`response_truncated` instead of `empty_response`. It is still retried and can fall back, but no
+longer counts toward the circuit breaker. Check any code that tests for `empty_response`.
+
+Retries can cost more. Complete JSON that stopped at `max_tokens` used to succeed with one provider
+call. A call without streaming is now retried, so it can be billed again up to `maxRetries` times,
+and by default it does not fall back.
+
+With native structured output on Claude and Bedrock, text that filled the context window now fails
+with a `parse` error, even if its JSON is complete. It is not retried and by default does not fall
+back. With no output at all it fails with an `api` error and code `response_truncated` instead, which
+is retried and can fall back. A response with tool calls whose arguments are complete is still
+returned.
+
+Text that filled the context window and was stored by `cachedCall` before the upgrade is still served
+until its `ttl` ends. With a shared or persistent cache, do one of these when you upgrade:
+
+- Change the `cacheKey` of those calls. If your adapter has a
+  [`resolveKey`](/docs/core/caching#non-exact-matching-with-resolvekey), make sure the new keys also
+  resolve to different ones, since a match by meaning can still find an old entry.
+- Clear those entries, once nothing running an older version writes to the cache any more.
+
+If you only read `chunks` of a stream, also await `finalResult`. A cut off answer now rejects it,
+while `chunks` still ends normally.
+
 ## 3.3.0: `deadlineMs` runs until a stream has content
 
 A stream's deadline used to stop once `call()` returned it, which a keep alive ping was enough

@@ -7,6 +7,7 @@ import {
   type CallMeta,
   type FallbackOn,
   type LLMClient,
+  type LLMError,
   type CallResult,
   type VernLLMMiddleware,
   type VernLLMOptions,
@@ -1127,4 +1128,187 @@ describe('which chain a returned stream waits for', () => {
 
     await expect((await call(llm)).finalResult).resolves.toBe('late');
   });
+});
+
+describe('VernLLM output that stopped at the token limit, plain and streamed', () => {
+  const tool = { name: 'lookup', description: 'Looks up', parameters: { type: 'object' } };
+  const usage = { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 };
+
+  interface Answer {
+    content?: string;
+    toolArgs?: string;
+    refusal?: boolean;
+    reason?: string;
+    /** Where the refusal chunk comes on a stream. */
+    refusalLast?: boolean;
+  }
+
+  /** One client that gives the same answer to a plain and to a streamed call. */
+  function clientFor({ content, toolArgs, refusal, reason = 'length', refusalLast }: Answer) {
+    const create = vi.fn(async () => ({
+      choices: [
+        {
+          message: {
+            content: content ?? '',
+            ...(refusal ? { refusal: 'no' } : {}),
+            ...(toolArgs === undefined
+              ? {}
+              : {
+                  tool_calls: [
+                    {
+                      id: 'call_1',
+                      type: 'function' as const,
+                      function: { name: 'lookup', arguments: toolArgs },
+                    },
+                  ],
+                }),
+          },
+          finish_reason: reason,
+        },
+      ],
+      usage,
+    }));
+    const createStream = vi.fn(async function* (): AsyncGenerator<WireStreamChunk> {
+      if (refusal && !refusalLast) yield { type: 'refusal' };
+      if (content) yield { type: 'text-delta', delta: content };
+      if (toolArgs !== undefined) {
+        yield {
+          type: 'tool_call_delta',
+          index: 0,
+          id: 'call_1',
+          name: 'lookup',
+          argumentsDelta: toolArgs,
+        };
+      }
+      yield { type: 'finish', reason };
+      if (refusal && refusalLast) yield { type: 'refusal' };
+      yield { type: 'usage', usage };
+    });
+    const client: LLMClient = { chat: { completions: { create, createStream } } };
+
+    return { client, create, createStream };
+  }
+
+  async function settle(llm: VernLLM, stream: boolean, call: Record<string, unknown> = {}) {
+    try {
+      const result: unknown = await llm.call({ userContent: 'hi', ...call, stream } as never);
+      return {
+        value: stream ? await (result as { finalResult: Promise<unknown> }).finalResult : result,
+      };
+    } catch (error) {
+      const { type, code } = error as LLMError;
+      return { error: { type, code } };
+    }
+  }
+
+  const schema = z.object({ a: z.number() });
+  const jsonSchema = { name: 'A', schema: { type: 'object' } };
+  const partial = { error: { type: 'parse', code: 'response_truncated' } };
+  const empty = { error: { type: 'api', code: 'response_truncated' } };
+  const refused = { error: { type: 'invalid_params', code: 'model_refused' } };
+  const calls = {
+    value: { type: 'tool_calls', toolCalls: [{ id: 'call_1', name: 'lookup', arguments: {} }] },
+  };
+
+  it.each<[string, Answer, Record<string, unknown>, unknown]>([
+    ['complete JSON in JSON mode', { content: '{"a":1}' }, { jsonMode: true }, partial],
+    ['complete JSON with a schema', { content: '{"a":1}' }, { schema }, partial],
+    ['complete JSON with a jsonSchema', { content: '{"a":1}' }, { jsonSchema }, partial],
+    ['plain text', { content: 'par' }, {}, { value: 'par' }],
+    ['nothing for a plain call', {}, {}, empty],
+    ['nothing in JSON mode', {}, { jsonMode: true }, empty],
+    ['blank text', { content: '  ' }, {}, empty],
+    ['only a refusal', { refusal: true }, {}, refused],
+    ['a late refusal', { refusal: true, refusalLast: true }, { jsonMode: true }, refused],
+    ['blank text and a refusal', { content: ' ', refusal: true }, { jsonMode: true }, refused],
+    [
+      'a schema failure',
+      { content: '{', reason: 'schema_enforcement_failed' },
+      { jsonSchema },
+      { error: { type: 'validation', code: 'schema_enforcement_failed' } },
+    ],
+    ['tool calls', { toolArgs: '{}' }, { tools: [tool] }, calls],
+    ['tool calls in JSON mode', { toolArgs: '{}' }, { tools: [tool], jsonMode: true }, calls],
+    ['cut off arguments', { toolArgs: '{"q":' }, { tools: [tool], jsonMode: true }, partial],
+  ])('agree on %s', async (_, answer, call, expected) => {
+    for (const stream of [false, true]) {
+      const { client } = clientFor(answer);
+      const llm = new VernLLM({ client, model: 'm', maxRetries: 0 });
+
+      expect(await settle(llm, stream, call)).toEqual(expected);
+    }
+  });
+
+  it.each([false, true])(
+    'never counts empty cutoffs toward the breaker, and falls back (stream %s)',
+    async (stream) => {
+      const primary = clientFor({});
+      const backup = clientFor({ content: '{"a":1}', reason: 'stop' });
+      const parseJson = vi.fn(JSON.parse);
+      const detectSoftFailure = vi.fn(() => undefined);
+      const onUsage = vi.fn();
+      const onUsageFailure = vi.fn();
+      const warn = vi.fn();
+      const llm = new VernLLM({
+        client: primary.client,
+        model: 'm',
+        maxRetries: 1,
+        baseDelayMs: 0,
+        circuitBreaker: { threshold: 1 },
+        fallback: { client: backup.client, model: 'other' },
+        logger: { debug: vi.fn(), warn, error: vi.fn() },
+        parseJson,
+        detectSoftFailure,
+        onUsage,
+        onUsageFailure,
+      });
+
+      for (let i = 0; i < 5; i++) {
+        expect(await settle(llm, stream, { jsonMode: true })).toEqual({ value: { a: 1 } });
+      }
+
+      expect(stream ? primary.createStream : primary.create).toHaveBeenCalledTimes(10);
+      expect(llm.getCircuitStates()[0]?.state).toBe('closed');
+      expect(onUsageFailure).toHaveBeenCalledTimes(10);
+      expect(onUsage).toHaveBeenCalledTimes(5);
+      // Logged as attempts, not as a failure that nothing follows.
+      const failures = warn.mock.calls.flat().filter((line) => line.includes('usage failure'));
+      expect(failures).toHaveLength(10);
+      expect(failures[0]).toContain('attempt 1/2');
+      expect(failures[1]).toContain('attempt 2/2');
+      // Asked about the fallback answers only.
+      expect(parseJson).toHaveBeenCalledTimes(5);
+      expect(detectSoftFailure).toHaveBeenCalledTimes(5);
+    },
+  );
+
+  it.each([false, true])(
+    'gives a cachedCall and its joiner the same error and stores nothing (stream %s)',
+    async (stream) => {
+      const { client, create, createStream } = clientFor({ content: '{"a":1}' });
+      const onUsageFailure = vi.fn();
+      const llm = new VernLLM({ client, model: 'm', maxRetries: 0, onUsageFailure });
+      const run = async () => {
+        const result: unknown = await llm.cachedCall({
+          cacheKey: 'cut',
+          ttl: 60_000,
+          call: { userContent: 'hi', jsonMode: true, stream },
+        });
+        return stream ? (result as { finalResult: Promise<unknown> }).finalResult : result;
+      };
+      const provider = stream ? createStream : create;
+
+      const shared = await Promise.allSettled([run(), run()]);
+
+      expect(shared).toMatchObject([
+        { status: 'rejected', reason: { code: 'response_truncated' } },
+        { status: 'rejected', reason: { code: 'response_truncated' } },
+      ]);
+      expect(provider).toHaveBeenCalledOnce();
+      expect(onUsageFailure).toHaveBeenCalledOnce();
+
+      await expect(run()).rejects.toMatchObject({ code: 'response_truncated' });
+      expect(provider).toHaveBeenCalledTimes(2);
+    },
+  );
 });

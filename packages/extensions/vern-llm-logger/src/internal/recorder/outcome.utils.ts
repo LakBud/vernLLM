@@ -96,7 +96,11 @@ export function lastAttemptErrorOf(error: unknown): unknown {
 export function isQualityFailure(error: unknown): boolean {
   if (!isLLMErrorLike(error)) return false;
   if (error.type === 'validation' || error.type === 'parse') return true;
-  return error.code === 'soft_failure_detected' || error.code === 'empty_response';
+  return (
+    error.code === 'soft_failure_detected' ||
+    error.code === 'empty_response' ||
+    error.code === 'response_truncated'
+  );
 }
 
 // Codes the core and its adapters throw from inside the provider request before anything is

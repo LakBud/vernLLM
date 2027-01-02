@@ -245,9 +245,9 @@ The currently defined connectivity codes are:
 
 The currently defined parsing code is:
 
-| Code                 | Error type | Meaning                                                                                                                                                                                                                                                                                       |
-| -------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `response_truncated` | `parse`    | The provider stopped at its token limit and the output couldn't be parsed. Retryable, and never counts toward the breaker. The original parse error is on `cause`. The type is `api`, with no `cause`, when a forced schema tool was cut off before any output, and that one also falls back. |
+| Code                 | Error type       | Meaning                                                                                                                                                                                                                                                                                                                                                         |
+| -------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `response_truncated` | `parse` or `api` | The provider stopped at its token limit while JSON was expected, or before any output. Retryable, and never counts toward the breaker. With output, the type is `parse` and `cause` says it is incomplete. Cut off tool arguments give this code too, with their parse error on `cause`. With none, the type is `api`, with no `cause`, and it also falls back. |
 
 The currently defined stream reader code is:
 
