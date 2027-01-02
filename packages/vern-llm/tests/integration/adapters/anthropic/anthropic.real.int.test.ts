@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { fromAnthropic } from '../../../../src/adapters/claude/index.js';
-import { LLMError } from '../../../../src/types/index.js';
+import { LLMError, type VernLLMEvent } from '../../../../src/types/index.js';
 import { VernLLM } from '../../../../src/vernLLM.js';
 import { at, drain } from '../../../helpers.js';
 import { sseRaw, startRealSdkServer, type RealSdkServer } from '../../../realSdkServer.js';
@@ -505,6 +505,77 @@ describe('Anthropic adapter integration (real @anthropic-ai/sdk client)', () => 
       type: 'timeout',
       code: 'request_timeout',
     });
+  });
+
+  // The SDK refuses a large `max_tokens` without a stream or a timeout, before sending.
+  it.each([
+    { model: 'claude-haiku-4-5', params: { reasoningEffort: 'high' as const, maxTokens: 40000 } },
+    { model: 'claude-opus-4-1@20250805', params: { maxTokens: 9000 } },
+  ])('sends a plain $model call the SDK would refuse for its size', async ({ model, params }) => {
+    server = await startRealSdkServer([okResponse(model)]);
+    const anthropic = new Anthropic({ apiKey: 'test-key', baseURL: server.url });
+    const llm = new VernLLM({ client: fromAnthropic(anthropic), model, maxRetries: 0 });
+
+    await expect(llm.call({ userContent: 'hi', jsonMode: false, ...params })).resolves.toBe('ok');
+
+    expect(server.requests).toHaveLength(1);
+    expect(at(server.requests, 0).headers['x-stainless-timeout']).toBe('2147483');
+  });
+
+  it.each([
+    { name: 'a small call', options: {}, maxTokens: 1000, seconds: '600' },
+    {
+      name: "the client's own timeout",
+      options: { timeout: 90_000 },
+      maxTokens: 40000,
+      seconds: '90',
+    },
+  ])('leaves the SDK timeout alone for $name', async ({ options, maxTokens, seconds }) => {
+    server = await startRealSdkServer([okResponse('claude-haiku-4-5')]);
+    const anthropic = new Anthropic({ apiKey: 'test-key', baseURL: server.url, ...options });
+    const llm = new VernLLM({ client: fromAnthropic(anthropic), model: 'claude-haiku-4-5' });
+
+    await llm.call({ userContent: 'hi', jsonMode: false, maxTokens });
+
+    expect(at(server.requests, 0).headers['x-stainless-timeout']).toBe(seconds);
+  });
+
+  it.each([429, 500])('leaves the retry of a %i on such a call to VernLLM', async (status) => {
+    server = await startRealSdkServer([
+      { status, headers: { 'retry-after': '1' }, body: { type: 'error', error: {} } },
+      okResponse('claude-haiku-4-5'),
+    ]);
+    const onEvent = vi.fn<(event: VernLLMEvent) => void>();
+    const llm = new VernLLM({
+      client: fromAnthropic(new Anthropic({ apiKey: 'test-key', baseURL: server.url })),
+      model: 'claude-haiku-4-5',
+      maxRetries: 1,
+      baseDelayMs: 1,
+      maxRetryAfterMs: 20,
+      onEvent,
+    });
+
+    await llm.call({ userContent: 'hi', jsonMode: false, maxTokens: 40000 });
+
+    expect(server.requests).toHaveLength(2);
+    expect(onEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'retry', retryAfterHonored: true }),
+    );
+  });
+
+  it('still ends a call sent that way at timeoutMs', async () => {
+    server = await startRealSdkServer([{ hang: true }]);
+    const anthropic = new Anthropic({ apiKey: 'test-key', baseURL: server.url });
+    const llm = new VernLLM({
+      client: fromAnthropic(anthropic, { supportsWithResponse: true }),
+      model: 'claude-haiku-4-5',
+      maxRetries: 0,
+      timeoutMs: 200,
+    });
+
+    await expect(
+      llm.call({ userContent: 'hi', jsonMode: false, maxTokens: 40000 }),
+    ).rejects.toMatchObject({ type: 'timeout' });
   });
 });
 

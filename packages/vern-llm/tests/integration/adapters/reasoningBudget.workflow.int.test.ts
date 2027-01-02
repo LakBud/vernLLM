@@ -411,4 +411,24 @@ describe('Which reasoning setting wins', () => {
   ])('on a fallback: %s', async (_label, instance, call, fallback, expected) => {
     expect(await wire(instance, call, fallback)).toEqual(expected);
   });
+
+  it.each([
+    { model: 'gemini-3.7-flash', level: 'LOW' },
+    { model: 'gemini-3.8-flash', level: 'LOW' },
+    { model: 'gemini-4-argon', level: 'LOW' },
+    { model: 'gemini-3.6-flash', level: 'MINIMAL' },
+    { model: 'gemini-3.5-flash-lite', level: 'MINIMAL' },
+    { model: 'gemini-3.7-flash-lite', level: 'MINIMAL' },
+  ])("sends $level to $model for reasoningEffort 'minimal'", async ({ model, level }) => {
+    const generateContent = vi.fn<GeminiClient['models']['generateContent']>(async () => ({
+      candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+    }));
+    const llm = new VernLLM({ client: fromGemini({ models: { generateContent } }), model });
+
+    await llm.call({ userContent: 'hello', reasoningEffort: 'minimal', jsonMode: false });
+
+    expect(generateContent.mock.calls[0]![0].config?.thinkingConfig).toEqual({
+      thinkingLevel: level,
+    });
+  });
 });

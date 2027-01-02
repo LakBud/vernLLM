@@ -37,14 +37,17 @@ Gemini API, which `fromGemini` reports as the provider. `fromGemini(ai.models)` 
 <Callout>
   `jsonSchema` uses Gemini's native `responseSchema` + `responseMimeType: 'application/json'`.
   Gemini supports only its own JSON Schema subset rather than the full JSON Schema specification.
-  Use the client-side schema option when validation guarantees are required. On Gemini 3 series
+  Use the client-side schema option when validation guarantees are required. A schema with `$ref`,
+  in `jsonSchema` or in a tool's `parameters`, goes to `responseJsonSchema` or
+  `parametersJsonSchema` instead, since the other fields have no references. On Gemini 3 series
   models and later, `reasoningEffort`/`budgetTokens` map onto Gemini's native
   `thinkingConfig.thinkingLevel`; on Gemini 2.5 and earlier, they map onto
   `thinkingConfig.thinkingBudget` instead. `fromGemini` detects which path a model needs. See the
   [Call Params reference](/docs/API-reference/call-params#reasoning-budget) for the full behavior,
   `fromGemini`'s second argument for `reasoningEffortTokens`/`thinkingLevelModels` to override
   either. On Gemini 2.5 Flash and Flash-Lite, a budget converted from `reasoningEffort` is capped at
-  their maximum of 24576, while an explicit `budgetTokens` is sent as written.
+  their maximum of 24576, while an explicit `budgetTokens` is sent as written. `minimal` is sent as
+  `LOW` to models that don't take `MINIMAL`, such as Gemini 3.7 and 3.8 Flash.
   `thinkingConfig.thinkingLevel` on `GeminiClient` is typed `any`, not a string literal union, since
   `@google/genai`'s real `ThinkingLevel` is a TypeScript `enum` a matching string type can't
   satisfy; VernLLM builds the value internally through typed helpers regardless.
@@ -57,7 +60,8 @@ Gemini API, which `fromGemini` reports as the provider. `fromGemini(ai.models)` 
 for each `functionCall`; on earlier models, `fromGemini` synthesizes one for every call, unique
 across turns. Function responses use the original function name associated with each tool call.
 Consecutive function response messages from a multi-tool turn are merged back into a single `user`
-content entry, ordered like the calls they answer. See [Tool Calling](/docs/core/tool-calling) for
+content entry, ordered like the calls they answer. A result with `isError: true` is sent under an
+`error` key. See [Tool Calling](/docs/core/tool-calling) for
 the full reference.
 
 Gemini reports `STOP` for an answer that calls a function, so `fromGemini` sets

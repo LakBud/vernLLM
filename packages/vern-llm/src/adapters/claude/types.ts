@@ -60,7 +60,7 @@ export interface AnthropicClient {
         /** Manual budget thinking, or adaptive thinking paired with `output_config.effort`. */
         thinking?: { type: 'enabled'; budget_tokens: number } | { type: 'adaptive' };
       },
-      options: { signal: AbortSignal },
+      options: { signal: AbortSignal; timeout?: number; maxRetries?: number },
     ): Promise<{
       content: Array<{
         type: string;

@@ -912,4 +912,69 @@ describe('Gemini stream that ends before a finishReason (real @google/genai clie
     await expect(read()).rejects.toMatchObject({ type: 'aborted' });
     await expect(finalResult).rejects.toMatchObject({ type: 'aborted' });
   });
+
+  describe('which schema field the request uses', () => {
+    const answer = {
+      body: { candidates: [{ content: { parts: [{ text: '{}' }] }, finishReason: 'STOP' }] },
+    };
+
+    const send = async (schema: Record<string, unknown>) => {
+      server = await startRealSdkServer([answer]);
+      const ai = new GoogleGenAI({ apiKey: 'test-key', httpOptions: { baseUrl: server.url } });
+      const llm = new VernLLM({ client: fromGemini(ai), model: 'gemini-test' });
+
+      await llm.call({
+        userContent: 'hi',
+        jsonSchema: { name: 'r', schema },
+        tools: [{ name: 'f', description: 'd', parameters: schema }],
+      });
+
+      const body = at(server.requests, 0).body as {
+        generationConfig: Record<string, unknown>;
+        tools: Array<{ functionDeclarations: Array<Record<string, unknown>> }>;
+      };
+      return {
+        config: body.generationConfig,
+        declaration: body.tools[0]!.functionDeclarations[0]!,
+      };
+    };
+
+    it.each([
+      {
+        where: 'a property with $defs',
+        schema: {
+          type: 'object',
+          properties: { a: { $ref: '#/$defs/N' } },
+          $defs: { N: { type: 'number' } },
+        },
+      },
+      {
+        where: 'an anyOf inside items with definitions',
+        schema: {
+          type: 'object',
+          properties: { a: { type: 'array', items: { anyOf: [{ $ref: '#/definitions/N' }] } } },
+          definitions: { N: { type: 'number' } },
+        },
+      },
+    ])('sends JSON Schema as written for a reference in $where', async ({ schema }) => {
+      const { config, declaration } = await send(schema);
+
+      expect(config['responseJsonSchema']).toEqual(schema);
+      expect(config).not.toHaveProperty('responseSchema');
+      expect(declaration['parametersJsonSchema']).toEqual(schema);
+      expect(declaration).not.toHaveProperty('parameters');
+    });
+
+    it('keeps the usual fields when $ref is only the name of a property', async () => {
+      const { config, declaration } = await send({
+        type: 'object',
+        properties: { $ref: { type: 'string' } },
+      });
+
+      expect(config).toHaveProperty('responseSchema');
+      expect(config).not.toHaveProperty('responseJsonSchema');
+      expect(declaration).toHaveProperty('parameters');
+      expect(declaration).not.toHaveProperty('parametersJsonSchema');
+    });
+  });
 });
