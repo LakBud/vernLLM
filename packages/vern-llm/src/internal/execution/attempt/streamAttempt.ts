@@ -242,7 +242,7 @@ export async function executeStreamCall<T>(
             requestId,
             attempt,
             state,
-            finalizeDependencies(env, gateway, model),
+            { ...finalizeDependencies(env, gateway, model), afterContent: true },
             finishReason === 'length',
             thinking,
             // Only its presence is read, and the text is never shown.

@@ -147,6 +147,9 @@ and state inspection, see [Circuit Breaker](/docs/core/circuit-breaker).
 abandoned early, and returns `'next'` or `'stop'`. `'retry'` is never a valid return here, retrying
 already happened inside the target.
 
+A `fallbackOn` that throws, or returns a promise, is logged and `defaultFallbackOn` decides
+instead.
+
 ```ts title="provider-fallback-on-signature.ts"
 type FallbackOn = (
   error: LLMError,

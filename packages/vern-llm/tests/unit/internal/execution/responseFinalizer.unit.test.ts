@@ -135,6 +135,7 @@ describe('finalizeResponse, failure path', () => {
       expect.objectContaining({ code: 'empty_response' }),
       2,
       fakeAttemptContext,
+      undefined,
     );
   });
 
@@ -235,6 +236,7 @@ describe('finalizeResponse, detectSoftFailure', () => {
       expect.objectContaining({ code: 'empty_response' }),
       0,
       fakeAttemptContext,
+      undefined,
     );
   });
 

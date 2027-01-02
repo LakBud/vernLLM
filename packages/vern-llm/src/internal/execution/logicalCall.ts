@@ -1,5 +1,5 @@
 import { LLMError } from '../../types/errors.js';
-import { FallbackExhaustedError } from '../../types/fallback.js';
+import { defaultFallbackOn, FallbackExhaustedError } from '../../types/fallback.js';
 import { callFactsFor, callScopeFor, noopEmit } from '../utils/callScope.utils.js';
 import { chainFields } from '../utils/chain.utils.js';
 import { createDeferred } from '../utils/deferred.utils.js';
@@ -19,6 +19,7 @@ import type {
   CallWithToolsResult,
   FallbackAttempt,
   FallbackOn,
+  FallbackOnContext,
   FinishReason,
   MiddlewareStateBag,
   StreamChunk,
@@ -192,7 +193,7 @@ export async function runFallbackChain<R>(
         const [failed, next] = describeTargets(targets.slice(position, position + 2), (index) =>
           modelForTarget(params, index),
         ) as [TargetInfo, TargetInfo | undefined];
-        const policyDecision = dependencies.fallbackOn(normalizedError, {
+        const policyDecision = decideFallback(dependencies, requestId, normalizedError, {
           isLastTarget,
           failed,
           ...(next ? { next } : {}),
@@ -246,6 +247,34 @@ export async function runFallbackChain<R>(
       if (offline) executor.releaseBreakerTrial(model, context);
       else executor.recordBreakerFailure(model, context, 'connection_failed');
     }
+  }
+}
+
+/**
+ * What `fallbackOn` answers. One that throws, or returns a promise, leaves it to the default
+ * policy, so the provider's error is never replaced by the hook's.
+ */
+function decideFallback(
+  { fallbackOn, logger }: LogicalCallDependencies,
+  requestId: string,
+  error: LLMError,
+  context: FallbackOnContext,
+): ReturnType<FallbackOn> {
+  // The thrown or returned value is never logged, since it can hold secrets.
+  const unusable = (problem: string) => {
+    logger.warn(`[VernLLM:${requestId}] fallbackOn ${problem}; using defaultFallbackOn`);
+    return defaultFallbackOn(error, context);
+  };
+
+  try {
+    const decision = fallbackOn(error, context);
+    const { then } = Object(decision) as { then?: unknown };
+    if (typeof then !== 'function') return decision;
+
+    void Promise.resolve(decision).catch(() => {});
+    return unusable('returned a promise');
+  } catch {
+    return unusable('threw');
   }
 }
 
