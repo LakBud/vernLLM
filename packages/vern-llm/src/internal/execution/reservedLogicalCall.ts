@@ -1,4 +1,5 @@
 import { LLMError } from '../../types/errors.js';
+import { chainFields, chainSignal } from '../utils/chain.utils.js';
 import {
   executeLogicalCall,
   executeLogicalStreamCall,
@@ -66,20 +67,35 @@ export async function runReservedLogicalCall<T>(
     };
 
     if (params.stream) {
+      // Its own signal too, so a dropped stream leaves the rest of the call running.
+      const own = breakController && new AbortController();
+      const streamParams = own
+        ? {
+            ...params,
+            signal: chainSignal(params.signal, own.signal, chainFields(params.signal).chain ?? 0),
+          }
+        : params;
+
       // Refund and reporting wait on `finalResult`, since the outcome is only
       // known after `call()` has returned the stream.
       const value = await withReservedUsageForStream(
         params,
         () =>
           captureMeta(
-            executeLogicalStreamCall(dependencies, params, requestId, soleTarget, middlewareState),
+            executeLogicalStreamCall(
+              dependencies,
+              streamParams,
+              requestId,
+              soleTarget,
+              middlewareState,
+            ),
           ),
         params.signal,
         onRefundError,
       );
 
       // Wrapped inside `wrap`, so middleware hands back the same cancelling `chunks`.
-      return { value: cancelOnBreak(value, breakController), meta };
+      return { value: cancelOnBreak(value, breakController, own), meta };
     }
 
     const value = await withReservedUsage(

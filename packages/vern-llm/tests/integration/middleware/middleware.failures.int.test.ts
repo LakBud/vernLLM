@@ -362,3 +362,74 @@ describe('middleware failures', () => {
     );
   });
 });
+
+describe('a fallbackOn hook that cannot answer', () => {
+  const down = Object.assign(new Error('down'), { status: 503 });
+  const secret = 'sk-secret';
+  const hooks: Array<[string, () => never]> = [
+    [
+      'threw',
+      () => {
+        throw new Error(secret);
+      },
+    ],
+    ['returned a promise', (() => Promise.reject(new Error(secret))) as unknown as () => never],
+  ];
+
+  describe.each(hooks)('one that %s', (problem, fallbackOn) => {
+    const run = (error: Error, stream: boolean) => {
+      const warn = vi.fn();
+      const primary = createMockStreamingClient([error]);
+      primary.client.chat.completions.create = () => Promise.reject(error);
+      const fallback = createMockStreamingClient([[{ type: 'text-delta', delta: 'ok' }]]);
+      fallback.client.chat.completions.create = () => Promise.resolve(textResponse('ok'));
+      const llm = new VernLLM({
+        client: primary.client,
+        model: 'm',
+        maxRetries: 0,
+        fallback: { client: fallback.client, model: 'b' },
+        fallbackOn,
+        logger: { debug: () => {}, warn, error: () => {} },
+      });
+      const answer = stream
+        ? llm.call({ ...CALL, stream: true }).then(({ finalResult }) => finalResult)
+        : llm.call(CALL);
+
+      return { answer, warn };
+    };
+
+    it.each([false, true])(
+      'leaves the default policy to try the fallback (stream %s)',
+      async (stream) => {
+        const { answer, warn } = run(down, stream);
+
+        await expect(answer).resolves.toBe('ok');
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`fallbackOn ${problem}`));
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
+      },
+    );
+
+    it('keeps the provider error where the default policy stops', async () => {
+      const { answer } = run(new LLMError('no', 'quota_exceeded'), false);
+
+      await expect(answer).rejects.toMatchObject({ type: 'quota_exceeded', message: 'no' });
+    });
+  });
+
+  it('still ends as aborted when the hook aborts the call and then throws', async () => {
+    const controller = new AbortController();
+    const { primary, options } = fallbackChain([down], [textResponse('ok')]);
+    const llm = new VernLLM({
+      ...options,
+      fallbackOn: () => {
+        controller.abort();
+        throw new Error('boom');
+      },
+    });
+
+    await expect(llm.call({ ...CALL, signal: controller.signal })).rejects.toMatchObject({
+      type: 'aborted',
+    });
+    expect(primary.create).toHaveBeenCalledOnce();
+  });
+});

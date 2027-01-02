@@ -140,6 +140,11 @@ wrap: async (request, next, ctx) => {
 
 Useful for serving a canned answer, or testing against a fake `VernLLM` with no real client.
 
+A `wrap` that calls `next()` on a streamed call and returns something else still owns the stream it
+got, which keeps running. To end it, leave its `chunks` early with
+`await result.value.chunks[Symbol.asyncIterator]().return?.()`. Do that last, since it cancels the
+whole call.
+
 ### `dispatch`
 
 Wraps the provider request of one attempt, after the rate limiter granted capacity and every
@@ -737,6 +742,11 @@ pending, the unfinished chain is cancelled instead of left running.
    cancels the rest; `content_blocked` still passes through.
 4. A throwing, rejecting, or timed out `enabled` predicate is logged and treated as not applying.
 5. `dispatch` follows its own rules, see [`dispatch`](#dispatch).
+
+When a `wrap` fails a streamed call, by refusing the answer or by throwing before `next()`
+resolved, the stream is cancelled as if the caller had left `chunks` early. A reader already on
+`chunks`, or another `cachedCall` caller, keeps it running. A `wrap` that only waits for
+`finalResult`, or starts reading later, gets `aborted`.
 
 ```ts title="refuse-a-result.ts"
 const refuseEmpty: VernLLMMiddleware = {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { VernLLM } from '../../../src/vernLLM.js';
 import { createMockClient, createMockStreamingClient, drain, textResponse } from '../../helpers.js';
@@ -248,5 +248,42 @@ describe('detectSoftFailure end to end', () => {
     await finalResult;
 
     expect(seenUsage).toMatchObject({ promptTokens: 8, completionTokens: 3, totalTokens: 11 });
+  });
+
+  const usage = { prompt_tokens: 8, completion_tokens: 3, total_tokens: 11 };
+
+  it.each([
+    [
+      'says no attempt follows a soft failure once content was streamed',
+      async function* () {
+        yield { type: 'text-delta' as const, delta: PLACEHOLDER };
+        yield { type: 'usage' as const, usage };
+      },
+      'mid-stream failure (terminal, no further attempts)',
+    ],
+    [
+      'numbers the attempt of a stream that fails before any content',
+      async function* () {
+        yield { type: 'usage' as const, usage };
+        throw Object.assign(new Error('down'), { status: 500 });
+      },
+      'attempt 1/2',
+    ],
+  ])('%s', async (_name, first, label) => {
+    const { client } = createMockStreamingClient([first, [{ type: 'text-delta', delta: 'ok' }]]);
+    const warn = vi.fn();
+    const llm = new VernLLM({
+      client,
+      model: 'test-model',
+      maxRetries: 1,
+      baseDelayMs: 1,
+      logger: { debug: () => {}, warn, error: () => {} },
+      detectSoftFailure: flagPlaceholder,
+    });
+
+    const { finalResult } = await llm.call({ userContent: 'hi', jsonMode: false, stream: true });
+    await finalResult.catch(() => {});
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`usage failure, ${label}:`));
   });
 });

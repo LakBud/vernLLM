@@ -35,6 +35,8 @@ export interface FinalizeResponseDeps {
   model: string;
   /** See `AttemptArgs.onProviderFailure`. Absent for a stream, whose retries are over by now. */
   onProviderFailure?: (error: unknown) => void;
+  /** Set for a stream that has sent content, so no attempt can follow a failure. */
+  afterContent?: boolean;
 }
 
 /**
@@ -127,6 +129,7 @@ export function finalizeResponse<T>(
         normalized,
         attempt,
         gateway.buildAttemptContext(attempt, params.signal, state),
+        deps.afterContent,
       );
     }
 
