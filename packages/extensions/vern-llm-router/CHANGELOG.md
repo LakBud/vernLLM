@@ -1,5 +1,42 @@
 # vern-llm-router
 
+## 0.2.0
+
+### Minor Changes
+
+- dfd0e1c: `router.preview()` now prices and scores each fallback target with its own model, as reported by `health`, instead of using `request.model` for all of them. The primary still uses `request.model`, so set it to what the call would send.
+
+  A `HealthSource` may report `model` on each entry. Without it, as with an older `vern-llm`, `preview()` uses `request.model` as before.
+
+  ```ts
+  health: () => ({
+    getCircuitStates: () => [
+      { provider: 'main', index: 0, model: 'gpt-4o' },
+      { provider: 'small', index: 1, model: 'gpt-4o-mini' },
+    ],
+  });
+  ```
+
+### Patch Changes
+
+- ddfbadd: `capabilities: { jsonSchema: false }` now goes by the format each target would really be sent. Before, the primary's format decided for every target, so a call with only `schema` could reach a fallback that can't take a JSON schema, or skip one that would have used its JSON mode.
+- fe33940: Fixes for how the router spreads calls. No code change is needed.
+
+  - `least-busy` counts a stream as in flight until it ends or is cancelled, not only until its first content.
+  - `least-busy` breaks equal load by weight, or evenly without weights, instead of always picking the earlier target.
+  - A price of 0 is no longer treated as unknown. It ranks as one eighth of the cheapest price above 0, so failures on `effectiveCost` and other metrics still count against a free target.
+  - A warming target no longer hands its turn to a target with weight 0.
+  - With `isolateByModel` and a per call `model`, the primary's circuit is read for that model.
+  - A provider 429 now starts the cooldown when it comes from the last or only target, ends the call, or arrives mid stream. A local limiter rejection no longer starts one.
+
+- dfd0e1c: With `stickyBy`, a target that drops out now moves only its own users, spread over the rest by weight. Before, others could move too.
+
+  While every target is available, each user keeps the first target they had before. A call that lacks a target the route names, or that a target can't serve (tools, context size), can pick another first target for some users once on upgrade.
+
+  A target missing from the call keeps the other users in place only when the route names it in `targets`.
+
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.1.1
 
 ### Patch Changes

@@ -1,5 +1,34 @@
 # vern-llm-logger
 
+## 0.3.0
+
+### Minor Changes
+
+- c017bd5: `dispose()` now returns a promise that waits for pending async sink writes and `onSummary` calls, so the last entries are not lost on exit. It waits at most `timeoutMs` (default 5000) and never rejects.
+
+  ```ts
+  // Before: async writes still pending were lost
+  logger.dispose();
+  process.exit(0);
+
+  // After, letting Node end by itself so console output is written too
+  await logger.dispose({ timeoutMs: 2000 });
+  process.exitCode = 0;
+  ```
+
+  Code that does not await it keeps compiling and writes the pending error groups at once, as before. A sink that never answers can now keep the process running for up to `timeoutMs` after `dispose()`. A hand written stand in typed as `LoggerMiddleware` must return a promise from `dispose`.
+
+### Patch Changes
+
+- 6bba9d6: An answer cut off before any output, now reported as `response_truncated`, still counts as a quality failure.
+- eafd54e: Error grouping no longer drops the record that shows a circuit breaker change. A change that arrives after its call was recorded was lost, and is now written as its own `breaker` entry. `level` still applies, so at `warn` or `error` a successful fallback call that opened the breaker is still filtered out.
+
+  A sink, `onSummary`, enricher or dimension that keeps failing is now logged once each, instead of on every call. No code changes are needed.
+
+- c017bd5: A very long `window.durationMs` or `summary.everyMs` no longer turns the logger's timer into one that fires every millisecond. No code changes are needed.
+- 80f524b: An async `summary.onSummary` that rejects no longer crashes the process. The failure is logged once as `[VernLLM] logger: onSummary failed`, like a failing sink.
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.2.0
 
 ### Minor Changes

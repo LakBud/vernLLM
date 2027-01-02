@@ -1,6 +1,6 @@
 {
   "name": "vern-llm-guard",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Checks on what goes into an LLM call made through vern-llm or any SDK and what comes out: label, redact or block",
   "keywords": [
     "vern-llm",
