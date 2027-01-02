@@ -73,7 +73,9 @@ class RedisCircuitBreaker implements CircuitBreakerAdapter {
   // Refreshes the local copy from Redis, awaited right before assertClosed.
   // Only an open circuit's key expires, so no time left means closed.
   async prepare(model = 'default') {
-    this.openUntil.set(model, Date.now() + (await redis.pttl(`breaker:${model}:state`)));
+    const leftMs = await redis.pttl(`breaker:${model}:state`);
+    // The clock is read after the reply, or a slow Redis would end the cooldown early.
+    this.openUntil.set(model, Date.now() + leftMs);
   }
 
   // Synchronous: decides from the copy `prepare` just refreshed.
@@ -282,7 +284,9 @@ class RedisCircuitBreakerWithTripping implements CircuitBreakerAdapter {
   // Refreshes the local copy from Redis, awaited right before assertClosed.
   // Only an open circuit's key expires, so no time left means closed.
   async prepare(model = 'default') {
-    this.openUntil.set(model, Date.now() + (await redis.pttl(`breaker:${model}:state`)));
+    const leftMs = await redis.pttl(`breaker:${model}:state`);
+    // The clock is read after the reply, or a slow Redis would end the cooldown early.
+    this.openUntil.set(model, Date.now() + leftMs);
   }
 
   // Must be synchronous: an async one never blocks a call.
