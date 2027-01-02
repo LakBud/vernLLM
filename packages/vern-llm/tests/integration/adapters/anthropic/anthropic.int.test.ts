@@ -502,4 +502,33 @@ describe('Anthropic adapter integration', () => {
     // A search that restarts at _2 for every turn needs millions.
     expect(lookups).toBeLessThan(50_000);
   });
+
+  it('does not send again when create fails for another reason', async () => {
+    const create = vi.fn(() => {
+      throw new Error('broken client');
+    });
+    const llm = new VernLLM({
+      client: fromAnthropic({ messages: { create } }),
+      model: 'claude-test',
+      maxRetries: 0,
+    });
+
+    await expect(llm.call({ userContent: 'hi', jsonMode: false })).rejects.toThrow();
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends again when an async wrapper rejects with the SDK refusal', async () => {
+    const create = vi.fn(async (_body: unknown, options: { timeout?: number }) => {
+      if (options.timeout === undefined) throw new Error('Streaming is required for operations');
+      return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
+    });
+    const llm = new VernLLM({
+      client: fromAnthropic({ messages: { create } }),
+      model: 'claude-test',
+      maxRetries: 0,
+    });
+
+    await expect(llm.call({ userContent: 'hi', jsonMode: false })).resolves.toBe('ok');
+    expect(create).toHaveBeenCalledTimes(2);
+  });
 });

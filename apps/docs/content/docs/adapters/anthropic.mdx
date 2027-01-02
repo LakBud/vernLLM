@@ -167,6 +167,14 @@ const anthropic = new Anthropic({ defaultHeaders: { 'anthropic-version': '2023-0
 fromAnthropic(anthropic, { sendTemperature: true });
 ```
 
+## Long calls without streaming
+
+The Anthropic SDK refuses a large `maxTokens` without a stream unless a timeout is set, for example
+above 21,333, which `reasoningEffort: 'high'` needs on models with manual thinking. `fromAnthropic`
+sets one on such a call, unless your client has its own `timeout`. VernLLM's `timeoutMs` (25 seconds
+by default) still ends it, so raise it for long answers. Node's fetch cuts a plain call that stays
+silent for more than about 5 minutes, so use `stream: true` for those.
+
 ## Streaming
 
 `fromAnthropic` implements `createStream` on top of the Messages API's own streaming mode. Anthropic's

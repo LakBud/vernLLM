@@ -201,18 +201,22 @@ function parseGeminiMinorVersion(model: string): number {
 }
 
 /**
- * Gemini 3 Pro tier models reject some levels with a 400: Gemini 3 Pro
- * takes only LOW and HIGH, Gemini 3.1 Pro and later no MINIMAL. Clamped
+ * Some Gemini 3 and later models reject some levels with a 400: Gemini 3 Pro
+ * takes only LOW and HIGH. Gemini 3.1 Pro and later, and from 3.7 on every
+ * model but Flash-Lite, take no MINIMAL. Clamped
  * rather than left to fail, since the tier is per call and the failure
  * would look intermittent. Best effort: a later release may change this.
  */
 function clampGeminiThinkingLevel(model: string, level: GeminiThinkingLevel): GeminiThinkingLevel {
-  if (!model.includes('pro')) return level;
-
   const major = parseGeminiMajorVersion(model);
   if (major === null || major < 3) return level;
 
   const minor = parseGeminiMinorVersion(model);
+
+  if (!model.includes('pro')) {
+    const noMinimal = !model.includes('lite') && versionAtLeast(major, minor, 3, 7);
+    return level === 'MINIMAL' && noMinimal ? 'LOW' : level;
+  }
 
   if (minor === 0) {
     // Gemini 3 Pro: only LOW and HIGH are accepted.
