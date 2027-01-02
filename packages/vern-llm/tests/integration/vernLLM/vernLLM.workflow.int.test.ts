@@ -1248,6 +1248,7 @@ describe('VernLLM output that stopped at the token limit, plain and streamed', (
       const detectSoftFailure = vi.fn(() => undefined);
       const onUsage = vi.fn();
       const onUsageFailure = vi.fn();
+      const warn = vi.fn();
       const llm = new VernLLM({
         client: primary.client,
         model: 'm',
@@ -1255,6 +1256,7 @@ describe('VernLLM output that stopped at the token limit, plain and streamed', (
         baseDelayMs: 0,
         circuitBreaker: { threshold: 1 },
         fallback: { client: backup.client, model: 'other' },
+        logger: { debug: vi.fn(), warn, error: vi.fn() },
         parseJson,
         detectSoftFailure,
         onUsage,
@@ -1269,6 +1271,11 @@ describe('VernLLM output that stopped at the token limit, plain and streamed', (
       expect(llm.getCircuitStates()[0]?.state).toBe('closed');
       expect(onUsageFailure).toHaveBeenCalledTimes(10);
       expect(onUsage).toHaveBeenCalledTimes(5);
+      // Logged as attempts, not as a failure that nothing follows.
+      const failures = warn.mock.calls.flat().filter((line) => line.includes('usage failure'));
+      expect(failures).toHaveLength(10);
+      expect(failures[0]).toContain('attempt 1/2');
+      expect(failures[1]).toContain('attempt 2/2');
       // Asked about the fallback answers only.
       expect(parseJson).toHaveBeenCalledTimes(5);
       expect(detectSoftFailure).toHaveBeenCalledTimes(5);

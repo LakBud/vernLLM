@@ -400,7 +400,8 @@ listed above. On any other stop reason it fails as an empty response.
 
 A cut off answer where the forced tool never started also fails as `response_truncated`, but with
 type `api`. It is retried and falls back, and never counts toward the breaker. A response with tool
-calls of your own is not failed for being cut off.
+calls of your own is returned if their arguments are complete. Arguments that were cut off and don't
+parse still fail with a `parse` error.
 
 ## Multimodal input
 

@@ -228,6 +228,12 @@ stream rather than the whole response:
   it, or Node will report an unhandled rejection once the stream fails.
 </Callout>
 
+<Callout type="warn">
+  `chunks` ending without an error does not mean the answer is good. The checks on the whole answer,
+  such as parsing, `schema` and the token limit, run after the last chunk, and a failure there only
+  rejects `finalResult`. Await it before you save or act on what you streamed.
+</Callout>
+
 The circuit breaker, when configured, records a failure for the stream-opening step, matching
 this same before-first-chunk/after-first-chunk split. Success, correspondingly, is only recorded
 once the stream fully completes, not when the first chunk arrives, so a connection that opens and

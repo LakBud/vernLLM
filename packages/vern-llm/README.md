@@ -84,16 +84,18 @@ Most extensions work this way too, from logging and budgets to redaction. See [U
 
 Each row is a failure that looks fine from the outside, and what vern-llm does about it:
 
-| What goes wrong                                           | What vern-llm does                                                                                                        |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| A 200 with an empty body, or JSON cut off at `max_tokens` | Treats it as a failure and retries. An empty body can fall back and counts against the breaker, cut off JSON does neither |
-| A stream that errors after the 200 but before any content | Retries and falls back, even after a keep-alive ping opened the stream                                                    |
-| A primary that keeps failing                              | Opens its breaker, so calls skip it and go straight to the fallback instead of paying for failed attempts first           |
-| Retries tripling your traffic in the middle of an outage  | A retry budget caps retries at a share of each target's traffic                                                           |
-| A bad request, a schema mismatch, or a rejected budget    | Fails fast without tripping the breaker, since it says nothing about the provider's health                                |
-| A burst that would hit your account's rate limit          | Queues within requests, tokens, and concurrency limits per target, and shrinks them after a 429                           |
-| A cache that errors                                       | Treats a failing cache as a miss, and serves concurrent misses for one key with a single provider call                    |
-| Every provider failing at once                            | Fails fast with a `FallbackExhaustedError` that carries every attempt                                                     |
+| What goes wrong                                           | What vern-llm does                                                                                              |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| A 200 with an empty body                                  | Retries, falls back, and counts against that target's breaker                                                   |
+| A 200 cut off at `max_tokens` before any output           | Retries and falls back, without counting against the breaker                                                    |
+| JSON cut off at `max_tokens`                              | Retries instead of returning it, without counting against the breaker. By default it does not fall back         |
+| A stream that errors after the 200 but before any content | Retries and falls back, even after a keep-alive ping opened the stream                                          |
+| A primary that keeps failing                              | Opens its breaker, so calls skip it and go straight to the fallback instead of paying for failed attempts first |
+| Retries tripling your traffic in the middle of an outage  | A retry budget caps retries at a share of each target's traffic                                                 |
+| A bad request, a schema mismatch, or a rejected budget    | Fails fast without tripping the breaker, since it says nothing about the provider's health                      |
+| A burst that would hit your account's rate limit          | Queues within requests, tokens, and concurrency limits per target, and shrinks them after a 429                 |
+| A cache that errors                                       | Treats a failing cache as a miss, and serves concurrent misses for one key with a single provider call          |
+| Every provider failing at once                            | Fails fast with a `FallbackExhaustedError` that carries every attempt                                           |
 
 ## Usage
 
