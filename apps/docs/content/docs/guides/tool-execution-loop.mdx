@@ -134,7 +134,7 @@ if (final.type === 'content') {
 
 VernLLM validates this shape before sending anything. A `tool` turn must immediately follow an
 `assistant` turn that requested tools, and every requested `toolCallId` needs exactly one matching
-result, no more, no fewer. An invalid history throws `LLMError('validation')` before a request is
+result, no more, no fewer. An invalid history throws `LLMError('invalid_params')` before a request is
 made.
 
 ## Parallel tool calls

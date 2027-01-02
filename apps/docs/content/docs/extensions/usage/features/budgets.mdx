@@ -122,9 +122,10 @@ usageMiddleware({
 ```
 
 A soft budget tracks spend and holds exactly like a hard one and never rejects a call. The first
-time spend plus holds reach its limit in a window, `usage.budget_exceeded` is emitted once, with
-`mode: 'soft'` and `blocked: false`. The call that crosses the limit completes, and the event comes
-with it. A hard budget's rejection event carries `mode: 'hard'` and `blocked: true`.
+time spend plus holds reach its limit in a window, `usage.budget_exceeded` is emitted once by each
+`usageMiddleware`, with `mode: 'soft'` and `blocked: false`. The call that crosses the limit
+completes, and the event comes with it. A hard budget's rejection event carries `mode: 'hard'` and
+`blocked: true`.
 
 `remaining()` keeps reporting a soft budget, with `mode`, `remaining` never below 0, and `overBy`
 for how far past the limit it is. `warnAt` thresholds apply to soft budgets too, ahead of the alert.
@@ -148,10 +149,11 @@ usageMiddleware({
 });
 ```
 
-Each value is strictly between 0 and 1. Every threshold is emitted once per budget and window, with
-a `threshold` field saying which one. When a single call jumps past several at once, from 60% to
-95% say, only the highest one is emitted and the lower ones count as done, so there is no burst of
-stale alerts. A budget that has emitted its top threshold is not read again that window.
+Each value is strictly between 0 and 1. Each `usageMiddleware` emits every threshold once per budget
+and window, with a `threshold` field saying which one, so processes that share a store each emit
+their own, and a restarted one can emit it again. When a single call jumps past several at once,
+from 60% to 95% say, only the highest one is emitted and the lower ones count as done, so there is no
+burst of stale alerts. A budget that has emitted its top threshold is not read again that window.
 
 ## When the store fails
 

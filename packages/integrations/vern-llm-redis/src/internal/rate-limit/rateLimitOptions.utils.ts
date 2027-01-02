@@ -5,7 +5,7 @@ import {
   invalidParams,
   resolveKeyPrefix,
 } from '../shared/errors/validate.utils.js';
-import { assertValidAimd, type AimdOptions } from './aimd.utils.js';
+import { resolveAimd, type AimdOptions } from './aimd.utils.js';
 
 import type { RedisRateLimitOptions } from '../../rateLimit.js';
 
@@ -85,7 +85,7 @@ export function resolveRateLimitOptions(options: RedisRateLimitOptions): Resolve
   assertPositiveFinite('concurrencyLeaseMs', concurrencyLeaseMs);
   assertPositiveFinite('pollIntervalMs', pollIntervalMs);
 
-  if (options.aimd) assertValidAimd(options.aimd, options.requestsPerMinute);
+  const aimd = options.aimd && resolveAimd(options.aimd, options.requestsPerMinute);
 
   return {
     keyPrefix,
@@ -99,6 +99,6 @@ export function resolveRateLimitOptions(options: RedisRateLimitOptions): Resolve
     fairQueue: options.fairQueue ?? true,
     estimateFraction,
     estimateTokens: options.estimateTokens ?? defaultEstimateTokens,
-    aimd: options.aimd,
+    aimd,
   };
 }

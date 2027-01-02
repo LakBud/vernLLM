@@ -3,7 +3,12 @@ import { RateLimiter } from 'vern-llm';
 import { describe, expect, vi } from 'vitest';
 
 import { fromIoredisSubscriber } from '../../../src/clients/ioredis.js';
-import { GIVE_LEASE_SCRIPT, GIVE_SCRIPT } from '../../../src/internal/rate-limit/scripts.js';
+import {
+  GIVE_LEASE_SCRIPT,
+  GIVE_SCRIPT,
+  TAKE_SCRIPT,
+  UNDO_TAKE_SCRIPT,
+} from '../../../src/internal/rate-limit/scripts.js';
 import { it } from '../../fixtures.js';
 import { uniquePrefix, waitForRedisValue, waitUntil } from '../../helpers.js';
 
@@ -481,6 +486,101 @@ describe.concurrent('redisRateLimit, real Redis, AIMD shared across two processe
       const cap = await redisB.hget(`{${keyPrefix}:rpm}:aimd`, 'cap');
       return Number(cap) === 6;
     });
+  });
+});
+
+describe.concurrent('redisRateLimit, real Redis, clamped AIMD values', () => {
+  const cases = [
+    { increaseBy: -1, decreaseFactor: 1.5, shrunk: 10, grown: 10 },
+    { increaseBy: 0, decreaseFactor: 0, shrunk: 1, grown: 1 },
+  ];
+
+  for (const { increaseBy, decreaseFactor, shrunk, grown } of cases) {
+    it(`accepts increaseBy ${increaseBy} and decreaseFactor ${decreaseFactor} like core`, async ({
+      redis,
+      makeLimiter,
+    }) => {
+      const keyPrefix = uniquePrefix('rl');
+      const options = {
+        requestsPerMinute: 10,
+        aimd: { increaseBy, decreaseFactor, minCapacity: 1, maxCapacity: 100 },
+      };
+      expect(() => new RateLimiter(options)).not.toThrow();
+      const limiter = makeLimiter({ ...options, keyPrefix });
+      const cap = async () => Number(await redis.hget(`{${keyPrefix}:rpm}:aimd`, 'cap'));
+
+      limiter.signalRateLimit();
+      await waitUntil(async () => (await cap()) === shrunk);
+
+      (await limiter.acquire(1)).release(undefined, true);
+      // Answered after the grow, which was sent first on the same connection.
+      await limiter.readState();
+      expect(await cap()).toBe(grown);
+    });
+  }
+});
+
+describe.concurrent('redisRateLimit, real Redis, a token debt outlives two idle minutes', () => {
+  it('keeps the key until the bucket has refilled whole', async ({ redis, makeLimiter }) => {
+    const keyPrefix = uniquePrefix('rl');
+    const key = `${keyPrefix}:tpm`;
+    const limiter = makeLimiter({ tokensPerMinute: 1000, keyPrefix });
+
+    const held = await limiter.acquire(100);
+    expect(await redis.pttl(key)).toBeLessThanOrEqual(120_000);
+
+    // Nearly 9000 tokens of debt, so about 10 minutes until full.
+    held.release(10_000);
+    await waitUntil(async () => Number(await redis.hget(key, 'avail')) < -8000);
+    expect(await redis.pttl(key)).toBeGreaterThan(590_000);
+
+    // A take that is refused rewrites the key, and must not cut it short.
+    const controller = new AbortController();
+    const waiting = limiter.acquire(100, controller.signal).catch(() => undefined);
+    await waitUntil(async () => (await redis.exists(`${keyPrefix}:queue`)) === 1);
+    expect(await redis.pttl(key)).toBeGreaterThan(590_000);
+    controller.abort();
+    await waiting;
+  });
+
+  it('repays a debt charged after the bucket expired from when it was charged', async ({
+    redis,
+    makeLimiter,
+  }) => {
+    const keyPrefix = uniquePrefix('rl');
+    const key = `${keyPrefix}:tpm`;
+    const limiter = makeLimiter({ tokensPerMinute: 1000, keyPrefix });
+
+    const held = await limiter.acquire(100);
+    await redis.del(key);
+    held.release(5000);
+
+    await waitUntil(async () => (await redis.exists(key)) === 1);
+    expect(await redis.hexists(key, 'last')).toBe(1);
+    expect(await redis.pttl(key)).toBeGreaterThan(290_000);
+  });
+
+  it('keeps a debt too large to repay for one day', async ({ redis, makeLimiter }) => {
+    const keyPrefix = uniquePrefix('rl');
+    const key = `${keyPrefix}:tpm`;
+    const limiter = makeLimiter({ tokensPerMinute: 1000, keyPrefix });
+
+    (await limiter.acquire(100)).release(Number.MAX_VALUE);
+
+    await waitUntil(async () => (await redis.pttl(key)) > 86_000_000);
+    expect(await redis.pttl(key)).toBeLessThanOrEqual(86_400_000);
+  });
+
+  it('keeps the debt that is left after a take is undone', async ({ redis }) => {
+    const key = `${uniquePrefix('rl')}:tpm`;
+
+    await redis.eval(TAKE_SCRIPT, 1, key, 1000, 100, 'take');
+    await redis.eval(GIVE_SCRIPT, 1, key, 1000, -5000);
+    await redis.eval(UNDO_TAKE_SCRIPT, 1, key, 1000, 'take');
+
+    // 4000 tokens of debt are left, so about 5 minutes until full.
+    expect(Number(await redis.hget(key, 'avail'))).toBeLessThan(-3900);
+    expect(await redis.pttl(key)).toBeGreaterThan(290_000);
   });
 });
 

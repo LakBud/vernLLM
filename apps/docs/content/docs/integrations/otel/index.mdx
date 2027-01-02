@@ -83,11 +83,12 @@ Then add `otelMiddleware` to your `VernLLM`:
 import OpenAI from 'openai';
 import { VernLLM } from 'vern-llm';
 import { otelMiddleware } from 'vern-llm-otel';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   middleware: [otelMiddleware({ providerNames: { primary: 'openai' } })],
 });

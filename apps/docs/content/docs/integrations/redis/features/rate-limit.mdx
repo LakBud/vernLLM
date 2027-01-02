@@ -125,7 +125,8 @@ const limiter = redisRateLimit(client, {
 `aimd` requires `requestsPerMinute` to be set, it's the ceiling AIMD adjusts. `increaseBy` is how much
 the ceiling rises over one minute of calls at that ceiling, counted across every process: each
 recorded successful release adds `increaseBy` divided by the ceiling; `decreaseFactor` (greater than 0, at most 1) is multiplied
-against the ceiling on a rate-limit signal; `minCapacity`/`maxCapacity` bound how far it can shrink
+against the ceiling on a rate-limit signal. Like core, a negative `increaseBy` is clamped to 0 and a
+`decreaseFactor` outside that range is clamped into it; `minCapacity`/`maxCapacity` bound how far it can shrink
 or grow. Set `proactiveFloor` to shrink ahead of a hard limit once a provider hint reports
 `remainingRequests` at or below that number.
 
@@ -139,6 +140,11 @@ curve itself works, that math is identical to the in-process limiter.
 Each process holds the stored ceiling inside its own `minCapacity` and `maxCapacity`, so a changed
 bound takes effect without deleting the key. While a deploy runs old and new bounds side by side,
 each process follows its own.
+
+## Token debt
+
+A call that used more tokens than estimated can leave the token bucket below zero. Its key is kept
+until the bucket has refilled, at most a day, so the debt is not lost while the limiter is idle.
 
 ## Errors
 

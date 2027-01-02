@@ -67,7 +67,7 @@ await llm.call({
 Budget reservation also works with `cachedCall`. Provide usage hooks at the cache level, not inside the
 nested `call` options. `CachedCallParams`'s `call` field doesn't type-permit `reserveUsage`/
 `refundUsage` at all, so this is a compile error for a normally-typed caller. A caller that bypasses
-the type system and sets them inside `call` anyway hits a runtime `LLMError('validation')` instead
+the type system and sets them inside `call` anyway hits a runtime `LLMError('invalid_params')` instead
 of having them silently stripped: reserving usage twice for the same logical request, or silently
 skipping reservation, are both worth failing loudly over.
 

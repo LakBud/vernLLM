@@ -34,6 +34,24 @@ describe('patterns', () => {
       expect(found(detect, 'it is jane@acme.com.')).toEqual([['email', 'jane@acme.com']]);
     });
 
+    it('finds addresses with Latin, Greek and Cyrillic letters, however they are composed', () => {
+      for (const address of [
+        'josé@example.com',
+        'jose\u0301@example.com',
+        'user@müller.de',
+        'иван@почта.рф',
+        'νίκος@παράδειγμα.ελ',
+      ]) {
+        expect(found(detect, `to ${address}, today`)).toEqual([['email', address]]);
+      }
+    });
+
+    it('leaves text in other scripts beside an address out of it', () => {
+      for (const text of ['メールはjane@acme.comです', '邮箱jane@acme.com。', '✉️jane@acme.com']) {
+        expect(found(detect, text)).toEqual([['email', 'jane@acme.com']]);
+      }
+    });
+
     it('leaves an at sign without an address alone', () => {
       expect(found(detect, 'meet @ noon, user@, @home, a@b')).toEqual([]);
     });
@@ -72,6 +90,32 @@ describe('patterns', () => {
 
     it('leaves one with a wrong check digit alone', () => {
       expect(found(detect, 'GB83 WEST 1234 5698 7654 32')).toEqual([]);
+      expect(found(detect, 'gb83 west 1234 5698 7654 32')).toEqual([]);
+    });
+
+    it('finds a lowercase one, and only it, when words follow', () => {
+      for (const iban of [
+        'de89370400440532013000',
+        'de89 3704 0044 0532 0130 00',
+        'no93 8601 1117 947',
+        'gb82 west 1234 5698 7654 32',
+      ]) {
+        expect(found(detect, `to ${iban} this week ok`)).toEqual([['iban', iban]]);
+      }
+      expect(found(detect, 'ab12 then de89 3704 0044 0532 0130 00 more')).toEqual([
+        ['iban', 'de89 3704 0044 0532 0130 00'],
+      ]);
+    });
+
+    it('takes a lowercase one only at the length its country has', () => {
+      // The checksum holds for both, and a hex id can pass it by chance.
+      expect(found(detect, 'ab12cdef0123456789abcdef01234516')).toEqual([]);
+      expect(found(detect, 'zz68370400440532013000')).toEqual([]);
+      expect(found(detect, 'de89370400440532013000abc')).toEqual([]);
+    });
+
+    it('leaves a mixed case one alone', () => {
+      expect(found(detect, 'De89370400440532013000')).toEqual([]);
     });
   });
 
@@ -82,6 +126,73 @@ describe('patterns', () => {
       expect(found(detect, 'call +47 912 34 567.')).toEqual([['phone', '+47 912 34 567']]);
       expect(found(detect, 'or 912 34 567')).toEqual([['phone', '912 34 567']]);
       expect(found(detect, '(415) 555-0132')).toEqual([['phone', '(415) 555-0132']]);
+    });
+
+    it.each([
+      '+1 415 555 2671',
+      '+1-555-12-12-2024',
+      '+1.415.555.2671',
+      '(415) 555-2671',
+      '415-555-2671',
+      '415.555.2671',
+      '1-800-555-0199',
+      '+44 20 7946 0958',
+      '+33 1 42 68 53 00',
+      '+33 1.42.68.53.00',
+      '+49 30 901820',
+      '+49-89-12-2034',
+      '+39 06 6982',
+      '+34 912 34 56 78',
+      '+31 20 624 1111',
+      '+46 8-123 456 78',
+      '+47 22 12 34 56',
+      '+45 33 12 34 56',
+      '+358 9 1234567',
+      '+41 44 668 18 00',
+      '+43-1-74-1916-03',
+      '+48 22 123-45-67',
+      '+7 (495) 123-45-67',
+      '+81 3-1234-5678',
+      '+86 10 6552 9988',
+      '+91 98765-43210',
+      '+82 2-312-3456',
+      '+61 2 9374 4000',
+      '+55 (11) 91234-5678',
+      '+54 9 11 2345-6789',
+      '+90 (212) 123 45 67',
+      '+380 44 123-45-67',
+      '+420 123 456 789',
+    ])('finds %s, alone and beside a date', (number) => {
+      for (const text of [
+        `call ${number} now`,
+        `2026-12-22 ${number} now`,
+        `22.12.2026 - ${number}`,
+        `call ${number} 2026-12-22`,
+      ]) {
+        const covered = found(detect, text).some(([, value]) => value.includes(number));
+        expect([text, covered]).toEqual([text, true]);
+      }
+    });
+
+    it('finds a number whose end reads as a date, though not after one', () => {
+      expect(found(detect, 'call 8-800-12-12-2000 now')).toHaveLength(1);
+      expect(found(detect, 'call 8-800-12-12-2000 2026-12-22')).toHaveLength(1);
+    });
+
+    it.each(['020 7946 0958', '(02) 9374 4000'])('finds %s, alone and before a date', (number) => {
+      for (const text of [`call ${number} now`, `call ${number} 2026-12-22`]) {
+        expect(found(detect, text)).toEqual([['phone', expect.stringContaining(number)]]);
+      }
+    });
+
+    it('reads a number after one date or two', () => {
+      for (const text of [
+        '2026-12-22 415-555-2671',
+        '2026-12-22 2026-12-23 415-555-2671',
+        '22/12/2026: 415-555-2671',
+      ]) {
+        expect(found(detect, text)).toEqual([['phone', '415-555-2671']]);
+      }
     });
 
     it('leaves dates, timestamps and bare digits alone', () => {
@@ -127,6 +238,38 @@ describe('patterns', () => {
     it('leaves ordinary words and short tokens alone', () => {
       expect(found(detect, 'a task-oriented sk-short and AKIA123')).toEqual([]);
     });
+  });
+
+  it('finds a phone number right after an IBAN, whatever the case of the IBAN', () => {
+    const detect = patterns(['iban', 'phone']);
+    for (const iban of ['de89 3704 0044 0532 0130 00', 'DE89 3704 0044 0532 0130 00']) {
+      for (const between of [' ', '-']) {
+        expect(found(detect, `${iban}${between}415-555-2671`)).toEqual([
+          ['iban', iban],
+          ['phone', '415-555-2671'],
+        ]);
+      }
+      // What is left of a match after the IBAN has to be a number by itself.
+      expect(found(detect, `${iban} 42`)).toEqual([['iban', iban]]);
+    }
+  });
+
+  it('reads the whole number after an IBAN whose end reads as part of it', () => {
+    const detect = patterns(['iban', 'phone']);
+    for (const iban of ['be68 5390 0754 7034', 'no93 8601 1117 947']) {
+      expect(found(detect, `${iban} 415-555-2671`)).toEqual([
+        ['iban', iban],
+        ['phone', '415-555-2671'],
+      ]);
+    }
+  });
+
+  it('joins a number read again with the match after it', () => {
+    const iban = 'de89 3704 0044 0532 0130 00';
+    expect(found(patterns(['iban', 'phone']), `${iban} 415 555 2671  - 912 345 678`)).toEqual([
+      ['iban', iban],
+      ['phone', '415 555 2671  - 912 345 678'],
+    ]);
   });
 
   it('keeps the first kind when matches overlap, so a card is not also a phone number', () => {
@@ -175,6 +318,9 @@ describe('patterns', () => {
       `${'a'.repeat(100_000)}@`,
       `${'1.'.repeat(30_000)}x`,
       `AB12${' ABCD'.repeat(50_000)}`,
+      'ab12 '.repeat(20_000),
+      'a@'.repeat(50_000),
+      '2026-12-22 '.repeat(10_000),
     ];
     const started = performance.now();
     for (const text of hostile) detect([user(text)], signal);
