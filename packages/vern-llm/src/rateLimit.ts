@@ -45,8 +45,8 @@ export interface RateLimitOptions {
   maxQueueSize?: number;
   /**
    * Pre-flight token estimate for `tokensPerMinute`. Defaults to a
-   * chars/4 heuristic over message text, a flat amount per image, plus
-   * `max_tokens`.
+   * chars/4 heuristic over message text, tool definitions, tool call
+   * arguments and JSON schemas, a flat amount per image, plus `max_tokens`.
    */
   estimateTokens?: (request: WireRequest) => number;
   /**

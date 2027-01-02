@@ -16,7 +16,8 @@ export function estimateRequestTokens(request: Readonly<WireCallRequest>): {
   input: number;
   output: number;
 } {
-  const base = defaultEstimateTokens(request);
+  // Left out of the core's estimate, which a newer core counts them in, and added here once.
+  const base = defaultEstimateTokens({ ...request, tools: undefined, response_format: undefined });
   const schemas = jsonTokens(request.tools) + jsonTokens(request.response_format);
   const total = base + schemas;
   const output = Math.min(Math.max(0, request.max_tokens), base);

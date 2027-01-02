@@ -83,6 +83,23 @@ describe('restore across chunks', () => {
     expect(results(events)).toHaveLength(1);
   });
 
+  it('puts a lowercase IBAN back exactly as it was written', async () => {
+    const iban = 'de89 3704 0044 0532 0130 00';
+    const { client } = createStreamClient((params) => {
+      const text = `Paid to ${tokenIn(params)} as agreed.`;
+      return (async function* () {
+        yield* textDeltas(text, 12, 5, 3);
+      })();
+    });
+    const check: Check = { id: 'bank', detect: patterns(['iban']), action: 'redact' };
+    const { llm } = harness({ checks: [check] }, { client });
+
+    const { text, final } = await read(llm, { ...call, userContent: `pay ${iban} today` });
+
+    expect(text).toBe(`Paid to ${iban} as agreed.`);
+    expect(final).toEqual({ value: text });
+  });
+
   it('turns a raw echo of a value into the same restored text', async () => {
     const { client } = createStreamClient(textDeltas('reply to jane@acme.com now', 12, 4));
     const { llm } = harness({ checks: [pii] }, { client });
@@ -162,6 +179,50 @@ describe('masking in a stream', () => {
 
     expect(text).toBe('Please write to [EMAIL] when you are ready to go ahead.');
     expect(final).toEqual({ value: text });
+  });
+
+  it.each([
+    ['email', 'jose\u0301@mu\u0308ller.de'],
+    ['iban', 'de89 3704 0044 0532 0130 00'],
+    ['phone', '415-555-2671'],
+  ] as const)('masks an %s wherever a chunk ends', async (kind, value) => {
+    const before = 'It was noted on the list from 2026-12-22 ';
+    const answer = `${before}${value} and that is all there is to say about it for now.`;
+    const out: Check = { id: 'out', detect: patterns([kind]), action: 'redact', on: 'output' };
+    const masked = answer.replace(value, `[${kind.toUpperCase()}]`);
+
+    for (let split = before.length; split <= before.length + value.length; split++) {
+      const { client } = createStreamClient(textDeltas(answer, split));
+      const { llm } = harness({ checks: [out], stream: { holdChars: 48 } }, { client });
+
+      const { text, final } = await read(llm);
+
+      expect(text).toBe(masked);
+      expect(final).toEqual({ value: masked });
+    }
+  });
+
+  it('masks an IBAN and the phone number after it wherever a chunk ends', async () => {
+    const value = 'de89 3704 0044 0532 0130 00 415-555-2671';
+    const before = 'It was noted on the list that ';
+    const answer = `${before}${value} and that is all there is to say about it for now.`;
+    const out: Check = {
+      id: 'out',
+      detect: patterns(['iban', 'phone']),
+      action: 'redact',
+      on: 'output',
+    };
+    const masked = answer.replace(value, '[IBAN] [PHONE]');
+
+    for (let split = before.length; split <= before.length + value.length; split++) {
+      const { client } = createStreamClient(textDeltas(answer, split));
+      const { llm } = harness({ checks: [out], stream: { holdChars: 48 } }, { client });
+
+      const { text, final } = await read(llm);
+
+      expect(text).toBe(masked);
+      expect(final).toEqual({ value: masked });
+    }
   });
 });
 
