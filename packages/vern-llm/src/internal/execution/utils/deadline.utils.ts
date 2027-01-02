@@ -4,7 +4,7 @@ import type { StreamChunk } from '../../../types/stream.js';
 
 /**
  * Identity, not a message: never read for its text, only compared by
- * reference in `stampDeadlineCode`, so it can't collide with a reason a
+ * reference in `stampAbort`, so it can't collide with a reason a
  * caller's own `AbortController` happens to use.
  */
 export const DEADLINE_REASON = Symbol('deadlineExceeded');
@@ -58,32 +58,31 @@ export function setupDeadline(
 }
 
 /**
- * Sets `code: 'deadline_exceeded'` on an aborted error without a code, only when the deadline
- * caused the abort rather than the caller's signal.
+ * Says on an aborted error what ended the call: `code: 'deadline_exceeded'` for the deadline, or
+ * else `signal`'s reason as its `cause`. Neither replaces one the error already has. An `AbortError`
+ * is skipped: it's what `abort()` gives without a reason, so it says nothing.
  */
-export function stampDeadlineCode(error: unknown, signal: AbortSignal | undefined): unknown {
-  if (
-    error instanceof LLMError &&
-    error.type === 'aborted' &&
-    error.code === undefined &&
-    signal?.reason === DEADLINE_REASON
-  ) {
-    error.code = 'deadline_exceeded';
-  }
+export function stampAbort(error: unknown, signal: AbortSignal | undefined): unknown {
+  if (!(error instanceof LLMError) || error.type !== 'aborted' || !signal?.aborted) return error;
+
+  const reason = signal.reason as { name?: unknown } | null | typeof DEADLINE_REASON;
+  if (reason === DEADLINE_REASON) error.code ??= 'deadline_exceeded';
+  // A `wrap` can throw the reason itself, which must not become its own cause.
+  else if (reason !== error && reason?.name !== 'AbortError') error.cause ??= reason;
 
   return error;
 }
 
 /**
- * `stream` with the deadline code on whatever `signal`'s deadline ends it with. Its other fields
- * stay, and its iterator can do what the source's can.
+ * `stream` with `stampAbort` on whatever `signal` ends it with. Its other fields stay, and its
+ * iterator can do what the source's can.
  */
-export function stampStreamDeadline<
+export function stampStreamAbort<
   T,
   S extends { chunks: AsyncIterable<StreamChunk>; finalResult: Promise<T> },
 >(stream: S, signal: AbortSignal | undefined): S {
   const rethrow = (error: unknown): never => {
-    throw stampDeadlineCode(error, signal);
+    throw stampAbort(error, signal);
   };
 
   const finalResult = stream.finalResult.catch(rethrow);

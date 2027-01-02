@@ -6,7 +6,7 @@ import { createDeferred } from '../utils/deferred.utils.js';
 import { middlewareContextNames } from '../utils/middlewareLabels.utils.js';
 import { describeTargets, type ResolvedTarget } from './targetOrder.js';
 import { noteContent } from './utils/contentArrival.utils.js';
-import { stampDeadlineCode } from './utils/deadline.utils.js';
+import { stampAbort } from './utils/deadline.utils.js';
 import { normalizeError } from './utils/errors.utils.js';
 import { emitEvent } from './utils/middleware/middleware.utils.js';
 
@@ -474,9 +474,9 @@ export async function executeLogicalStreamCall<T>(
     soleTarget,
   );
 
-  // Stamped here too, since the stream may already be with the caller when the deadline passes.
+  // Stamped here too, since the stream may already be with the caller when it is aborted.
   const chain = running.catch((error: unknown) => {
-    throw stampDeadlineCode(error, params.signal);
+    throw stampAbort(error, params.signal);
   });
 
   // Handled through `finalResult` and `chunks` once the stream has opened.

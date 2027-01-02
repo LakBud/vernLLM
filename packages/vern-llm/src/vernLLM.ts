@@ -18,8 +18,8 @@ import {
 } from './internal/execution/utils/contentArrival.utils.js';
 import {
   setupDeadline,
-  stampDeadlineCode,
-  stampStreamDeadline,
+  stampAbort,
+  stampStreamAbort,
 } from './internal/execution/utils/deadline.utils.js';
 import {
   createCallScope,
@@ -301,7 +301,7 @@ export class VernLLM {
     params: CallParams<T>,
   ): Promise<T | CallWithToolsResult<T> | StreamCallResult<T | CallWithToolsResult<T>>> {
     if (params.signal?.aborted) {
-      throw new LLMError('LLM request aborted', 'aborted');
+      throw stampAbort(new LLMError('LLM request aborted', 'aborted'), params.signal);
     }
 
     const requestId = params.requestId ?? globalThis.crypto.randomUUID();
@@ -363,7 +363,7 @@ export class VernLLM {
         | CallWithToolsResult<T>
         | StreamCallResult<T | CallWithToolsResult<T>>;
     } catch (error) {
-      throw stampDeadlineCode(error, effectiveSignal);
+      throw stampAbort(error, effectiveSignal);
     } finally {
       // Until the call returns the deadline runs as is. A returned stream keeps it until the chain
       // it came from has content, and no other chain has a say.
@@ -695,7 +695,7 @@ export class VernLLM {
           void Promise.race([content, ended]).then(() => clearTimeout(timer));
         }
 
-        return stampStreamDeadline(streamResult, participantSignal) as StreamCallResult<
+        return stampStreamAbort(streamResult, participantSignal) as StreamCallResult<
           T | CallWithToolsResult<T>
         >;
       }
@@ -704,7 +704,7 @@ export class VernLLM {
 
       return wrapped.value as T | CallWithToolsResult<T>;
     } catch (error) {
-      throw stampDeadlineCode(error, participantSignal);
+      throw stampAbort(error, participantSignal);
     } finally {
       clearTimeout(deadlineTimer);
     }
