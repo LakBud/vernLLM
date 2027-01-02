@@ -70,13 +70,14 @@ tells a cache hit from a shared in flight call.
 import OpenAI from 'openai';
 import { VernLLM } from 'vern-llm';
 import { jsonSink, loggerMiddleware } from 'vern-llm-logger';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
 const logger = loggerMiddleware({ sink: jsonSink() });
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   middleware: [logger],
 });

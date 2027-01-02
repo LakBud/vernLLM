@@ -63,7 +63,11 @@ The same `usage` meters a call made with any SDK. Reserve before the call, then 
 import OpenAI from 'openai';
 
 const openai = new OpenAI();
-const request = { model: 'gpt-6-sol', messages: [{ role: 'user' as const, content: prompt }] };
+const request = {
+  model: 'gpt-6-sol',
+  max_tokens: 500,
+  messages: [{ role: 'user' as const, content: prompt }],
+};
 
 // Rejects with `budget_exceeded` before OpenAI is called.
 const hold = await usage.reserve({
@@ -74,7 +78,9 @@ const hold = await usage.reserve({
 
 let res: OpenAI.ChatCompletion;
 try {
-  res = await openai.chat.completions.create(request);
+  // GPT-6 takes this limit as `max_completion_tokens`.
+  const { max_tokens, ...body } = request;
+  res = await openai.chat.completions.create({ ...body, max_completion_tokens: max_tokens });
 } catch (error) {
   await usage.release(hold);
   throw error;
