@@ -2,9 +2,20 @@
 const EXACT = new Set<unknown>([Object, Array, Map, Set, Date].map((type) => type.prototype));
 
 /**
+ * Whether `structuredClone` would leave out a field of `object`. It copies the enumerable ones of
+ * plain objects and arrays, and none that were added to a `Date`, `Map` or `Set`.
+ */
+function losesFields(object: object): boolean {
+  const plain = Array.isArray(object) || Object.getPrototypeOf(object) === Object.prototype;
+  const kept = plain ? Object.keys(object).length : 0;
+  // Every array has its own `length`, which is not enumerable.
+  return Reflect.ownKeys(object).length > kept + (Array.isArray(object) ? 1 : 0);
+}
+
+/**
  * Whether `structuredClone` copies `value` faithfully all the way down. A class instance would lose
  * its methods, and functions or symbols can't be cloned. `exact` accepts only the prototypes
- * above, so a subclass of `Array` or a `Buffer` is refused.
+ * above, so a subclass of `Array` or a `Buffer` is refused, and only values that keep every field.
  */
 export function isFaithfullyCloneable(
   value: unknown,
@@ -21,7 +32,7 @@ export function isFaithfullyCloneable(
   if (seen.has(object)) return true;
   seen.add(object);
 
-  if (exact && !EXACT.has(Object.getPrototypeOf(object))) return false;
+  if (exact && (!EXACT.has(Object.getPrototypeOf(object)) || losesFields(object))) return false;
 
   if (
     object instanceof Date ||

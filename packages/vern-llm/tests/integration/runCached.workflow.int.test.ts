@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   InMemoryCacheAdapter,
+  NormalizedCacheAdapter,
   type CacheAdapter,
   type CallMeta,
   type LLMClient,
@@ -2388,8 +2389,9 @@ describe('cachedCall callers that share one call', () => {
     return Promise.all([ask(), ask()]);
   };
 
-  it('copies a Date, Map and Set for a joiner', async () => {
+  it('copies a Date, Map, Set and an array with a field of its own for a joiner', async () => {
     const [first, second] = await transformed(() => ({
+      list: Object.assign([1], { total: 1 }),
       at: new Date(0),
       map: new Map([['a', { n: 1 }]]),
       set: new Set([1]),
@@ -2413,6 +2415,11 @@ describe('cachedCall callers that share one call', () => {
     ['Buffer', () => ({ bytes: Buffer.from('a') })],
     ['object without a prototype', () => Object.create(null) as unknown],
     ['subclass inside a Map', () => new Map([['list', List.from([1])]])],
+    ['hidden field', () => Object.defineProperty({ a: 1 }, 'hidden', { value: 2 })],
+    ['hidden field on an array', () => Object.defineProperty([1], 'hidden', { value: 2 })],
+    ['field added to a Date', () => Object.assign(new Date(0), { zone: 'UTC' })],
+    ['field added to a Map', () => Object.assign(new Map(), { total: 1 })],
+    ['field added to a Set', () => ({ tags: Object.assign(new Set(), { total: 1 }) })],
   ])('shares an answer with a %s, which cannot be copied', async (_name, make) => {
     const [first, second] = await transformed(make);
 
@@ -2603,6 +2610,33 @@ describe('cachedCall with a cache adapter that gives no result or no key', () =>
     await Promise.all([running, arriving]);
 
     expect(calls()).toBe(2);
+  });
+
+  it('keeps entries apart whose resolved keys differ only in what normalizing drops', async () => {
+    const inner = new InMemoryCacheAdapter();
+    const cache = new NormalizedCacheAdapter(
+      Object.assign(inner, {
+        resolveKey: async (key: string) => (key === 'padded' ? ' entry ' : 'entry'),
+      }),
+    );
+    const create = vi.fn(async () => textResponse(`answer ${create.mock.calls.length}`));
+    const llm = new VernLLM({
+      client: { chat: { completions: { create } } },
+      model: 'm',
+      logger: 'silent',
+      cache,
+    });
+    const ask = (cacheKey: string) =>
+      llm.cachedCall({ cacheKey, ttl: 60, call: { userContent: 'hi', jsonMode: false } });
+
+    await expect(ask('plain')).resolves.toBe('answer 1');
+    await expect(ask('padded')).resolves.toBe('answer 2');
+    await expect(ask(' plain ')).resolves.toBe('answer 1');
+    await expect(ask('padded')).resolves.toBe('answer 2');
+
+    await llm.deleteCache('padded');
+    await expect(ask('plain')).resolves.toBe('answer 1');
+    await expect(ask('padded')).resolves.toBe('answer 3');
   });
 
   it('writes nothing for a rerun either', async () => {

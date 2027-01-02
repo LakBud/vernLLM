@@ -969,6 +969,22 @@ describe('TieredCacheAdapter, reads that overlap a write or delete', () => {
 });
 
 describe('NormalizedCacheAdapter over an adapter with its own resolveKey', () => {
+  it('remembers a bounded number of resolved keys, dropping the oldest', async () => {
+    const inner = Object.assign(new InMemoryCacheAdapter<string>(), {
+      resolveKey: async (key: string) => ` ${key} `,
+    });
+    const get = vi.spyOn(inner, 'get');
+    const cache = new NormalizedCacheAdapter<string>(inner);
+
+    for (let i = 0; i < 10_000; i++) await cache.resolveKey(`k${i}`);
+    // Resolved again, so it is no longer the oldest.
+    await cache.resolveKey('k0');
+    await cache.resolveKey('one more');
+    for (const key of [' k0 ', ' k1 ', ' one more ']) await cache.get(key);
+
+    expect(get.mock.calls.flat()).toEqual([' k0 ', 'k1', ' one more ']);
+  });
+
   const lowercasing = () => {
     const inner = new InMemoryCacheAdapter<string>();
     return Object.assign(inner, { resolveKey: async (key: string) => key.toLowerCase() });

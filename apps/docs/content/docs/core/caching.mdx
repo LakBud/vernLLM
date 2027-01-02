@@ -77,7 +77,8 @@ before the first one has populated the cache.
 
 An answer made only of plain objects, arrays, maps, sets, dates and simple values is copied for each
 caller that joins, so changing one leaves the others alone. Anything else, such as a class instance,
-a subclass of `Array` or a function, is shared between them.
+a subclass of `Array` or a function, is shared between them. So is a value with fields a copy would
+lose, such as a property added to a `Date` or one that is not enumerable.
 
 Each coalesced caller has its own `signal` and its own usage-hook lifecycle. Aborting one coalesced
 caller does not cancel the shared in-flight operation for other callers; that caller's top-level
@@ -188,7 +189,7 @@ as-is, exactly like before.
 
 ### `NormalizedCacheAdapter`
 
-Wraps another adapter (defaults to `InMemoryCacheAdapter`) and normalizes keys across `get`, `set`, `delete`, and `resolveKey`. If that adapter has its own `resolveKey`, it is given the normalized key. It only drops what can't change meaning: Unicode composition, line endings, and outer whitespace. Case and punctuation stay, so `"2+2"` and `"2-2"` never share an answer.
+Wraps another adapter (defaults to `InMemoryCacheAdapter`) and normalizes keys across `get`, `set`, `delete`, and `resolveKey`. If that adapter has its own `resolveKey`, it is given the normalized key, and the key it returns is used as it is. It only drops what can't change meaning: Unicode composition, line endings, and outer whitespace. Case and punctuation stay, so `"2+2"` and `"2-2"` never share an answer.
 
 ```ts title="normalized-cache.ts"
 import { NormalizedCacheAdapter } from 'vern-llm';

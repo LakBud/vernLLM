@@ -140,34 +140,56 @@ export class InMemoryCacheAdapter<T = unknown> implements CacheAdapter<T> {
   }
 }
 
+/** Upper bound on remembered resolved keys, so a long running process can't grow the set forever. */
+const MAX_RESOLVED_KEYS = 10_000;
+
 /**
  * Normalizes keys to avoid duplicates from formatting that can't change a prompt's meaning: Unicode
  * composition, line endings and outer whitespace. Case, punctuation and inner whitespace are kept,
  * since `"2+2"` and `"2-2"` must never share an answer.
  */
 export class NormalizedCacheAdapter<T = unknown> implements CacheAdapter<T> {
+  /** Keys the inner `resolveKey` gave that normalizing would change, oldest first. */
+  private readonly resolvedKeys = new Set<string>();
+
   constructor(private readonly inner: CacheAdapter<T> = new InMemoryCacheAdapter<T>()) {}
 
   private normalize(key: string): string {
     return key.normalize('NFC').replace(/\r\n?/g, '\n').trim();
   }
 
+  /** The key for the inner adapter. One that adapter resolved goes back to it unchanged. */
+  private innerKey(key: string): string {
+    return this.resolvedKeys.has(key) ? key : this.normalize(key);
+  }
+
   /** Normalizes, then asks the inner adapter's `resolveKey` if it has one. */
   async resolveKey(key: string): Promise<string> {
     const normalized = this.normalize(key);
-    return this.inner.resolveKey ? this.inner.resolveKey(normalized) : normalized;
+    if (!this.inner.resolveKey) return normalized;
+
+    const resolved = await this.inner.resolveKey(normalized);
+    // A broken adapter can give no string, which the caller handles.
+    if (typeof resolved === 'string' && this.normalize(resolved) !== resolved) {
+      this.resolvedKeys.delete(resolved);
+      this.resolvedKeys.add(resolved);
+      if (this.resolvedKeys.size > MAX_RESOLVED_KEYS) {
+        this.resolvedKeys.delete(this.resolvedKeys.values().next().value!);
+      }
+    }
+    return resolved;
   }
 
   async get(key: string): Promise<{ hit: boolean; value: T | null }> {
-    return this.inner.get(this.normalize(key));
+    return this.inner.get(this.innerKey(key));
   }
 
   async set(key: string, value: T, ttl: number): Promise<void> {
-    await this.inner.set(this.normalize(key), value, ttl);
+    await this.inner.set(this.innerKey(key), value, ttl);
   }
 
   async delete(key: string): Promise<void> {
-    await this.inner.delete?.(this.normalize(key));
+    await this.inner.delete?.(this.innerKey(key));
   }
 }
 
