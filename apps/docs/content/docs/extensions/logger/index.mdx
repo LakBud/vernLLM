@@ -92,19 +92,22 @@ share its stats.
 
 Await `dispose()` on shutdown. It stops the timer, writes any error groups still pending, then waits
 for async sink writes and `onSummary` calls, for at most 5 seconds (`{ timeoutMs }` changes that).
-It never rejects. A `SIGTERM` handler replaces Node's default exit, so end the process yourself:
+It never rejects. A `SIGTERM` handler replaces Node's default exit, so the process then ends once
+nothing keeps it running:
 
 ```ts title="logger-dispose.ts"
 process.once('SIGTERM', async () => {
   await logger.dispose();
-  process.exit(0);
+  // Not process.exit(), which can drop lines console.log has not written yet.
+  process.exitCode = 0;
 });
 ```
 
 If you serve requests, close the server first and dispose in its callback, so calls still running are
-logged too.
-A sink whose `write` returns nothing but buffers, such as a winston File transport, has to be flushed
-before `process.exit`, see [Sinks](/docs/extensions/logger/features/sinks).
+logged too. Close database and Redis connections as well, since an open one keeps the process alive.
+If you do call `process.exit`, a sink that buffers but whose `write` returns nothing, such as
+`console.log` to a pipe or a winston File transport, has to be flushed before it, see
+[Sinks](/docs/extensions/logger/features/sinks).
 
 ## What one call looks like
 

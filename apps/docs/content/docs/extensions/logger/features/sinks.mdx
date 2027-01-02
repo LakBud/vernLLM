@@ -111,8 +111,9 @@ loggerMiddleware({
 });
 ```
 
-A winston File transport buffers, and `dispose()` cannot see that, so before `process.exit` end the
-logger and wait for it with `await new Promise((resolve) => log.on('finish', resolve).end());`.
+A winston File transport buffers, and `dispose()` cannot see that. If you call `process.exit`, first
+end the logger and wait for it with
+`await new Promise((resolve) => log.on('finish', resolve).end());`.
 
   </Tab>
 </Tabs>

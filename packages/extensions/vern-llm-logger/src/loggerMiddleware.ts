@@ -70,11 +70,9 @@ export function loggerMiddleware(options?: LoggerMiddlewareOptions): LoggerMiddl
       scheduler.dispose();
       // A sink that called this from its own `write` has not been watched yet.
       await undefined;
-      const writes = guard.pending();
-      if (!writes) return;
       const timeoutMs = options?.timeoutMs;
       await waitAtMost(
-        writes,
+        guard,
         typeof timeoutMs === 'number' && timeoutMs >= 0 ? timeoutMs : DISPOSE_TIMEOUT_MS,
       );
     },

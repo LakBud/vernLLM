@@ -1,16 +1,26 @@
 import { MAX_TIMER_MS } from './timers.utils.js';
 
+import type { Guard } from './guard.utils.js';
+
 /**
- * Waits until `pending` settles or `timeoutMs` passes, whichever is first. The timer keeps the
- * process alive while it waits, and is cleared when `pending` settles.
+ * Waits until nothing `guard` watches is pending or `timeoutMs` passes, whichever is first. The
+ * timer keeps the process alive while it waits. Once it ends, nothing of this wait is kept.
  */
-export function waitAtMost(pending: Promise<unknown>, timeoutMs: number): Promise<void> {
+export function waitAtMost(guard: Pick<Guard, 'onIdle'>, timeoutMs: number): Promise<void> {
   return new Promise((resolve) => {
-    const end = () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const forget = guard.onIdle(() => {
       clearTimeout(timer);
       resolve();
-    };
-    const timer = setTimeout(end, Math.min(timeoutMs, MAX_TIMER_MS));
-    void pending.then(end, end);
+    });
+    if (!forget) return resolve();
+
+    timer = setTimeout(
+      () => {
+        forget();
+        resolve();
+      },
+      Math.min(timeoutMs, MAX_TIMER_MS),
+    );
   });
 }

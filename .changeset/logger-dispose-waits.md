@@ -9,9 +9,9 @@
 logger.dispose();
 process.exit(0);
 
-// After
+// After, letting Node end by itself so console output is written too
 await logger.dispose({ timeoutMs: 2000 });
-process.exit(0);
+process.exitCode = 0;
 ```
 
 Code that does not await it keeps compiling and writes the pending error groups at once, as before. A sink that never answers can now keep the process running for up to `timeoutMs` after `dispose()`. A hand written stand in typed as `LoggerMiddleware` must return a promise from `dispose`.
