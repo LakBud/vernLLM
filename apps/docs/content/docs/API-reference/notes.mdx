@@ -1,9 +1,9 @@
 ---
 title: Notes & Caveats
-description: Requirements and caveats for vern-llm, including Node 20 support, non retryable status codes, abort behavior and JSON mode.
+description: Requirements and caveats for vern-llm, including Node 22 support, non retryable status codes, abort behavior and JSON mode.
 ---
 
-- Requires Node 20+ for `AbortSignal.any`.
+- Requires Node 22.22 or newer.
 - Non retryable status codes (default `400, 401, 402, 403, 404, 413, 422`) fail fast instead of consuming a retry and are reported as `LLMError('api', status)`.
 - An already aborted `signal` rejects immediately with `LLMError('aborted')` before any request is dispatched.
 - Per attempt timeouts throw `LLMError('timeout')` and can be retried like other transient failures.
