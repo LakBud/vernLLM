@@ -26,16 +26,16 @@ function lacksCapability(
   return false;
 }
 
-/** The route's tiers against this call's targets: `*` expands, and names the call lacks drop. */
-function routeTiers(targets: readonly string[], route: ResolvedRoute): string[][] {
+/**
+ * The route's tiers as it names them, with `*` standing for every target of the call the route
+ * does not name. Names the call lacks stay.
+ */
+export function namedTiers(targets: readonly string[], route: ResolvedRoute): string[][] {
   if (route.tiers === undefined) return [[...targets]];
 
-  const available = new Set(targets);
   const named = new Set(route.tiers.flat());
-  const expand = (name: string): string[] => {
-    if (name === ANY_TARGET) return targets.filter((target) => !named.has(target));
-    return available.has(name) ? [name] : [];
-  };
+  const expand = (name: string): string[] =>
+    name === ANY_TARGET ? targets.filter((target) => !named.has(target)) : [name];
   return route.tiers.map((tier) => tier.flatMap(expand));
 }
 
@@ -48,8 +48,9 @@ export function applyRoute(
   route: ResolvedRoute,
   excluded: ExcludedTarget[],
 ): string[][] {
-  const kept = routeTiers(targets, route).map((tier) =>
-    tier.filter((name) => !route.exclude.has(name)),
+  const available = new Set(targets);
+  const kept = namedTiers(targets, route).map((tier) =>
+    tier.filter((name) => available.has(name) && !route.exclude.has(name)),
   );
   const keptSet = new Set(kept.flat());
   // Whatever did not make it, whether excluded or never named, is out by the route's choice.

@@ -76,7 +76,7 @@ const router = routerMiddleware({
 });
 
 const { order } = router.preview({
-  request: { model: 'main', messages },
+  request: { model: 'main', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1024 },
   context: { tier: 'free' },
 });
 // order is ['small'], so try the targets in that order with your own SDK

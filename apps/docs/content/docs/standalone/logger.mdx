@@ -105,7 +105,7 @@ const router = routerMiddleware({
 logger.record({ provider: 'anthropic', model: 'claude-sonnet-4', durationMs: 900 });
 
 const { order } = router.preview({
-  request: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+  request: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1024 },
 });
 ```
 

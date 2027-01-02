@@ -32,7 +32,8 @@ The event `router.decision` is a `Decision` plus `v: 1` and `applied`. See
 <TypeTable
   type={{
     request: {
-      description: 'The request to route. Its model stands in for every target when pricing.',
+      description:
+        'The request to route. Its model is what the primary would be sent. Other targets use the model health reports, or this one.',
       type: 'WireCallRequest',
     },
     context: { description: 'The call context, for routes that match on it.', type: 'CallContext' },

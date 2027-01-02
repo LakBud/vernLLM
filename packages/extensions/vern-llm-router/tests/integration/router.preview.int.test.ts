@@ -1,4 +1,4 @@
-import { VernLLM } from 'vern-llm';
+import { VernLLM, type FallbackTarget } from 'vern-llm';
 import { describe, expect, it } from 'vitest';
 
 import { routerMiddleware, type HealthSource, type RouterOptions } from '../../src/index.js';
@@ -80,6 +80,65 @@ describe('router.preview', () => {
     const { router } = setup({ routes: [{ name: 'all' }] });
 
     expect(router.preview({ request, deadlineMs: 5000 }).order).toEqual(['primary', 'b', 'c']);
+  });
+
+  describe('target models', () => {
+    const price: Record<string, number> = { big: 0.01, small: 0.001 };
+    const cheapest: RouterOptions = {
+      cost: (target) => price[target.model],
+      routes: [{ name: 'cheap', strategy: { type: 'rank', weights: { cost: 1 }, explore: 0 } }],
+    };
+
+    it('prices each target with its own model, and the primary with the call model', async () => {
+      const chain = targetChain();
+      const holder: { llm?: VernLLM } = {};
+      const router = routerMiddleware({
+        logger: 'silent',
+        health: () => holder.llm,
+        ...cheapest,
+      });
+      const [b, c] = chain.options.fallback as FallbackTarget[];
+      const llm = new VernLLM({
+        ...chain.options,
+        model: 'big',
+        fallback: [
+          { ...b!, model: 'small' },
+          { ...c!, model: 'big' },
+        ],
+        middleware: [router],
+      });
+      holder.llm = llm;
+
+      expect(router.preview({ request: { ...request, model: 'big' } }).order[0]).toBe('b');
+      await llm.call(call);
+      expect(chain.tried()).toEqual(['b']);
+
+      // A call's own `model` applies to the primary alone.
+      price.tiny = 0.0001;
+      expect(router.preview({ request: { ...request, model: 'tiny' } }).order[0]).toBe('primary');
+      await llm.call({ ...call, model: 'tiny' });
+      expect(chain.tried()).toEqual(['b', 'primary']);
+    });
+
+    it('falls back to the request model for a source that reports none', () => {
+      const router = routerMiddleware({
+        logger: 'silent',
+        health: () => ({
+          getCircuitStates: () => [
+            { provider: 'a', index: 0 },
+            { provider: 'b', index: 1, model: 'small' },
+            { provider: 'c', index: 2 },
+          ],
+        }),
+        ...cheapest,
+      });
+
+      const { scores } = router.preview({ request: { ...request, model: 'big' } });
+
+      expect(scores).toMatchObject({ b: 0 });
+      expect(scores!.a).toBe(scores!.c);
+      expect(scores!.a).toBeGreaterThan(0);
+    });
   });
 
   describe('without a VernLLM', () => {

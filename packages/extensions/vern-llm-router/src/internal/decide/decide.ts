@@ -7,7 +7,7 @@ import {
   type TargetCapabilities,
 } from '../../types/index.js';
 import { demote } from './demote.utils.js';
-import { applyCapabilities, applyRoute } from './filter.utils.js';
+import { applyCapabilities, applyRoute, namedTiers } from './filter.utils.js';
 import { overLimits } from './limits.utils.js';
 import { HEALTHY, type Signals } from './signals.js';
 import { orderTier } from './strategies.utils.js';
@@ -27,8 +27,8 @@ export interface DecideInput {
   signals?: ReadonlyMap<string, Signals>;
   /** Random draws, for warming and the strategies. */
   rng?: () => number;
-  /** A number in `[0, 1)` from the call's `stickyBy` value, standing in for a draw. */
-  stickyUnit?: number;
+  /** The call's `stickyBy` value, hashed in place of a random draw. */
+  stickyKey?: string;
   /** The time of the decision, in epoch ms, for the deadline. */
   now?: number;
   /** When the call's deadline runs out, in epoch ms. */
@@ -58,6 +58,10 @@ export function decide(input: DecideInput): Decision {
     return signal.circuit !== 'open' && !signal.limited && !over.has(name);
   };
 
+  const staysPut = (name: string): boolean =>
+    usable(name) || (route?.health === false && !over.has(name));
+  const named = route ? namedTiers(targets, route) : [targets];
+
   const explored = new Set<string>();
   const scores: Record<string, number> = {};
   const ordered = tiers.flatMap((names) => {
@@ -66,7 +70,12 @@ export function decide(input: DecideInput): Decision {
       strategy,
       signals,
       rng,
-      stickyUnit: input.stickyUnit,
+      stickyKey: input.stickyKey,
+      // `exclude` is configuration, not a target that dropped out, so it is never drawn.
+      drawFrom: (named.find((tier) => tier.includes(names[0] as string)) as string[]).filter(
+        (name) => !route?.exclude.has(name),
+      ),
+      staysPut,
       usable,
     });
     if (result.explored !== undefined) explored.add(result.explored);

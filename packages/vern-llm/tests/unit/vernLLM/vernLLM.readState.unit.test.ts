@@ -41,7 +41,14 @@ describe('VernLLM.readCircuitStates', () => {
     const states = await llm.readCircuitStates();
 
     expect(states).toEqual([
-      { provider: 'primary', index: 0, isFallback: false, isolateByModel: false, state: 'open' },
+      {
+        provider: 'primary',
+        index: 0,
+        model: 'm',
+        isFallback: false,
+        isolateByModel: false,
+        state: 'open',
+      },
     ]);
     expect(readState).toHaveBeenCalledWith('m');
     expect(getState).not.toHaveBeenCalled();

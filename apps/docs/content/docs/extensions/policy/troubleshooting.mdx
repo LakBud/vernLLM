@@ -45,7 +45,7 @@ description: Symptoms and fixes for a policy that removes too much, removes noth
   </Accordion>
   <Accordion title="An exception is not lifting the rule">
     It may have ended: `until` is exclusive, and a date means midnight UTC. Check the `when` of the
-    exception, which is separate from the rule's. An exception whose `when` throws covers nothing.
+    exception, which is separate from the rule's. An exception whose `when` throws, with no other part to settle it, covers nothing.
     A warning is logged once when one has ended.
   </Accordion>
   <Accordion title="A policy.cross_join event appeared">
