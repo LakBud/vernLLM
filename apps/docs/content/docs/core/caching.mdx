@@ -117,8 +117,11 @@ An answer cut off at the token limit (`finishReason: 'length'`) that passes resp
 returned to every caller that waited for it, and is not cached, so the next call asks again. This
 needs an adapter that reports a finish reason.
 
-With `jsonMode`, cut off JSON usually can't be parsed. The request is then retried, and once retries
-run out every caller gets an `LLMError` with code `response_truncated` instead of an answer.
+With `jsonMode`, `schema` or `jsonSchema`, an attempt cut off at the limit fails with code
+`response_truncated`, unless it has tool calls whose arguments are complete. A call without streaming
+is retried, while a stream that already sent content is not. With no output at all, the next fallback
+is then tried, and a custom `fallbackOn` can allow that for a cut off answer too. Only if none of
+them answers does every caller get the error.
 
 ## Slow or failing caches
 
@@ -296,7 +299,7 @@ off or the key was deleted while it ran.
 Usage hooks are applied at the cache level. `reserveUsage`/`refundUsage` no longer type-check inside
 the nested `call` options at all. `CachedCallParams`'s `call` field omits them, so putting them
 there is a compile error, not just a mistake caught later. If a caller bypasses that (plain JS, or
-an explicit type cast) and sets them inside `call` anyway, `cachedCall` throws `LLMError('validation')`
+an explicit type cast) and sets them inside `call` anyway, `cachedCall` throws `LLMError('invalid_params')`
 before doing anything else, rather than silently ignoring them and continuing: silently dropping a
 cost-control hook fails open, not safe, and a caller may never see a warning-level log. Set them at
 the top level instead. When `reserveUsage` and `refundUsage` are provided, they run once per

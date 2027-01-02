@@ -25,7 +25,7 @@ const router = routerMiddleware({
 });
 
 const decision = router.preview({
-  request: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+  request: { model: 'gpt-4o', max_tokens: 1000, messages: [{ role: 'user', content: 'hi' }] },
   context: { tier: 'free' },
 });
 // decision.route is 'bulk', decision.order is ['small']

@@ -7,6 +7,37 @@ icon: TriangleAlert
 This page tracks breaking changes across `VernLLM` releases. Most releases are additive, this
 page only covers the ones that aren't.
 
+## 3.3.0: Cut off structured output fails
+
+With `jsonMode`, `schema` or `jsonSchema`, an answer that stopped at its token limit now fails with
+`response_truncated`, even if its JSON is complete or your `parseJson` could repair it. Raise
+`maxTokens` if calls start failing. Responses with tool calls and plain text are returned as before.
+
+A call that stopped at its limit with no output, plain text included, now fails with
+`response_truncated` instead of `empty_response`. It is still retried and can fall back, but no
+longer counts toward the circuit breaker. Check any code that tests for `empty_response`.
+
+Retries can cost more. Complete JSON that stopped at `max_tokens` used to succeed with one provider
+call. A call without streaming is now retried, so it can be billed again up to `maxRetries` times,
+and by default it does not fall back.
+
+With native structured output on Claude and Bedrock, text that filled the context window now fails
+with a `parse` error, even if its JSON is complete. It is not retried and by default does not fall
+back. With no output at all it fails with an `api` error and code `response_truncated` instead, which
+is retried and can fall back. A response with tool calls whose arguments are complete is still
+returned.
+
+Text that filled the context window and was stored by `cachedCall` before the upgrade is still served
+until its `ttl` ends. With a shared or persistent cache, do one of these when you upgrade:
+
+- Change the `cacheKey` of those calls. If your adapter has a
+  [`resolveKey`](/docs/core/caching#non-exact-matching-with-resolvekey), make sure the new keys also
+  resolve to different ones, since a match by meaning can still find an old entry.
+- Clear those entries, once nothing running an older version writes to the cache any more.
+
+If you only read `chunks` of a stream, also await `finalResult`. A cut off answer now rejects it,
+while `chunks` still ends normally.
+
 ## 3.3.0: `deadlineMs` runs until a stream has content
 
 A stream's deadline used to stop once `call()` returned it, which a keep alive ping was enough
@@ -36,6 +67,19 @@ const rateLimit = {
 Review your value. A small one that worked before, such as `1`, now recovers far more slowly. About a
 tenth of the provider's limit is a good start. The ceiling can now be fractional. See
 [AIMD](/docs/core/rate-limiting#aimd).
+
+## 3.3.0: The default token estimate counts tools and schemas
+
+`defaultEstimateTokens` counted tool definitions, tool call arguments and JSON schemas as nothing.
+It now counts them, so with `tokensPerMinute` set, calls that use them wait sooner. One whose estimate
+is above the whole limit now fails with `rate_limit_capacity_exceeded`. Raise the limit if it was
+tuned around the old estimate, or set `estimateFraction`.
+
+If you use `vern-llm-usage`, update it together with `vern-llm`. An older version adds tools and
+schemas on top of this estimate, so its budget holds count them twice.
+
+A custom `estimateTokens` is not changed. See [Tokenizer](/docs/customization/tokenizer) if yours
+should count them too.
 
 ## 3.3.0: Gemini tool calls report `tool_calls`
 
@@ -713,9 +757,9 @@ for the current reference.
 
 ## 2.1.1: `fromOpenAI`: wrap raw OpenAI clients
 
-Passing `client: new OpenAI(...)` straight into `VernLLM` isn't a hard requirement, `LLMClient` is
-shaped to structurally match `chat.completions.create`, so a bare SDK instance satisfies it for
-basic non-streaming, text-only calls. But it silently skips two things that only live inside the
+Passing `client: new OpenAI(...)` straight into `VernLLM` does not type check with current `openai`
+versions. `LLMClient` is shaped after `chat.completions.create`, so at runtime a bare SDK instance
+still works for basic non-streaming, text-only calls. But it silently skips two things that only live inside the
 adapter layer:
 
 - **Multimodal translation.** `ContentBlock[]` `userContent` (VernLLM's provider-agnostic image
@@ -723,7 +767,7 @@ adapter layer:
   raw client gets VernLLM's internal shape passed straight through, not OpenAI's.
 - **Streaming.** The OpenAI SDK's `create` returns an async iterable when called with
   `stream: true` rather than exposing a separate `createStream` method, so a bare client has no
-  `createStream` at all. `stream: true` against an unwrapped client throws `LLMError('validation')`.
+  `createStream` at all. `stream: true` against an unwrapped client throws `LLMError('invalid_params')`.
 
 Separately, newer `openai` SDK majors (v7+) widened `ChatCompletionContentPart` to include a `file`
 variant, which can make `new OpenAI(...)` fail to typecheck against `LLMClient` even for plain
@@ -739,7 +783,7 @@ providers:
 const llm = new VernLLM({ client: new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) });
 
 // After
-import { fromOpenAI } from 'vern-llm';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const llm = new VernLLM({ client: fromOpenAI(new OpenAI({ apiKey: process.env.OPENAI_API_KEY })) });
 ```

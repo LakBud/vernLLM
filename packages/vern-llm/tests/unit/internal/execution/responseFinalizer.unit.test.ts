@@ -366,6 +366,7 @@ describe('finalizeResponse, detectSoftFailure', () => {
 });
 
 describe('finalizeResponse, output cut off at max_tokens', () => {
+  const deps = () => baseDeps();
   const run = (rawContent: string, truncated: boolean, deps = baseDeps()) =>
     finalizeResponse(
       rawContent,
@@ -394,7 +395,7 @@ describe('finalizeResponse, output cut off at max_tokens', () => {
     expect(error.type).toBe('parse');
     expect(error.code).toBe('response_truncated');
     expect(error.retryable).toBe(true);
-    expect((error.cause as LLMError).message).toBe('Invalid JSON response');
+    expect((error.cause as LLMError).message).toBe('The structured output is incomplete');
   });
 
   it('reports the truncation error, not the parse error, as the usage failure', () => {
@@ -412,15 +413,26 @@ describe('finalizeResponse, output cut off at max_tokens', () => {
     );
   });
 
-  it('still returns output that parses even when it was cut off', () => {
-    expect(run('{"answer": 4}', true)).toEqual({ answer: 4 });
+  it('fails output that parses when it was cut off, without parsing it', () => {
+    const parseJson = vi.fn(JSON.parse);
+    const detectSoftFailure = vi.fn();
+
+    expect(() => run('{"answer": 4}', true, baseDeps({ parseJson, detectSoftFailure }))).toThrow(
+      expect.objectContaining({ type: 'parse', code: 'response_truncated' }),
+    );
+    expect(parseJson).not.toHaveBeenCalled();
+    expect(detectSoftFailure).not.toHaveBeenCalled();
   });
 
-  it('leaves a non parse failure alone when the response was cut off', () => {
-    const deps = baseDeps();
-
+  it('reports an empty cut off response as response_truncated, not an empty one', () => {
     expect(() =>
-      finalizeResponse('', undefined, baseParams(), false, usage, 'req-1', 0, state, deps, true),
-    ).toThrow(expect.objectContaining({ code: 'empty_response' }));
+      finalizeResponse('', undefined, baseParams(), false, usage, 'req-1', 0, state, deps(), true),
+    ).toThrow(expect.objectContaining({ type: 'api', code: 'response_truncated' }));
+  });
+
+  it('keeps cut off plain text', () => {
+    expect(
+      finalizeResponse('par', undefined, baseParams(), false, usage, 'r', 0, state, deps(), true),
+    ).toBe('par');
   });
 });

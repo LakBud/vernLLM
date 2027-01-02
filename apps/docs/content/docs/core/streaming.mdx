@@ -210,8 +210,9 @@ stream rather than the whole response:
     Treated like any other transient failure: retried per the configured backoff policy, then falls
     back to the next target. This holds even after a keep-alive ping has opened the stream, so
     `chunks` and `finalResult` quietly follow whichever attempt produces content. A stream that ends
-    with only pings is an empty response and is retried too. It fails as `empty_response`, and any
-    usage it reported reaches `onUsageFailure`.
+    with only pings is an empty response and is retried too. It fails as `empty_response`, or as
+    `response_truncated` if it stopped at the token limit, and any usage it reported reaches
+    `onUsageFailure`.
   </Card>
   <Card title="Failure after content">
     Not retried. Once chunks have started arriving, the caller may already be rendering them, so
@@ -225,6 +226,12 @@ stream rather than the whole response:
   over `chunks` throws that same error once the chunks already delivered have been read. If you only
   iterate `chunks` and never await or otherwise observe `finalResult`, attach a no-op `.catch()` to
   it, or Node will report an unhandled rejection once the stream fails.
+</Callout>
+
+<Callout type="warn">
+  `chunks` ending without an error does not mean the answer is good. The checks on the whole answer,
+  such as parsing, `schema` and the token limit, run after the last chunk, and a failure there only
+  rejects `finalResult`. Await it before you save or act on what you streamed.
 </Callout>
 
 The circuit breaker, when configured, records a failure for the stream-opening step, matching
@@ -435,5 +442,5 @@ streaming through the raw HTTP escape hatch.
   Whether a client passed to an adapter needs to implement anything extra for streaming to work
   depends on the adapter, most SDKs already expose a streaming method the adapter can call directly.
   A client that lacks streaming support entirely makes `stream: true` throw a clear
-  `LLMError('validation')` rather than a confusing runtime failure.
+  `LLMError('invalid_params')` rather than a confusing runtime failure.
 </Callout>

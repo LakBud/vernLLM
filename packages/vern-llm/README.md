@@ -86,7 +86,9 @@ Each row is a failure that looks fine from the outside, and what vern-llm does a
 
 | What goes wrong                                           | What vern-llm does                                                                                              |
 | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| A 200 with an empty body, or JSON cut off at `max_tokens` | Treats it as a failure, so it retries, falls back, and counts against that target's breaker                     |
+| A 200 with an empty body                                  | Retries, falls back, and counts against that target's breaker                                                   |
+| A 200 cut off at `max_tokens` before any output           | Retries and falls back, without counting against the breaker                                                    |
+| JSON cut off at `max_tokens`                              | Retries instead of returning it, without counting against the breaker. By default it does not fall back         |
 | A stream that errors after the 200 but before any content | Retries and falls back, even after a keep-alive ping opened the stream                                          |
 | A primary that keeps failing                              | Opens its breaker, so calls skip it and go straight to the fallback instead of paying for failed attempts first |
 | Retries tripling your traffic in the middle of an outage  | A retry budget caps retries at a share of each target's traffic                                                 |
@@ -210,7 +212,7 @@ try {
 
 - **One event stream**: `onEvent` reports retries, fallbacks, breaker transitions, rate limit waits, usage, and middleware events from `ctx.emit`
 - **Usage on success and failure**: `onUsage` and `onUsageFailure`, with prompt cache reads and writes split out
-- **Typed errors**: 12 error types and 38 codes, and each `LLMError` carries every attempt with its request snapshot, auth headers stripped
+- **Typed errors**: 12 error types and 46 codes, and each `LLMError` carries every attempt with its request snapshot, auth headers stripped
 - **Live health state**: `getCircuitStates()`, `getFailureBreakdown()`, `getRetryBudgetState()`, and `readRateLimitState()`
 
 ### Control

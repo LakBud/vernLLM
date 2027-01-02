@@ -56,8 +56,8 @@ message arrives, typically within a few ms, so `subscriber` is strongly recommen
   `subscriber` must be a separate connection from `client`. Both `ioredis` and `node-redis` put a
   client that has issued `SUBSCRIBE` into a restricted mode where ordinary commands are rejected, so
   reusing one connection for both roles fails as soon as the breaker needs to read or write state.
-  Use `client.duplicate()` (ioredis) or a second, connected client (node-redis) before wrapping it
-  with `fromIoredisSubscriber`/`fromNodeRedisSubscriber`.
+  Use `client.duplicate()` (ioredis) or a second, connected client with its own `error` listener
+  (node-redis) before wrapping it with `fromIoredisSubscriber`/`fromNodeRedisSubscriber`.
 </Callout>
 
 At startup a new process seeds its local copy with the circuits already open in Redis, reading only

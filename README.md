@@ -73,7 +73,11 @@ const usage = usageMiddleware({
   budgets: [{ key: 'tenantId', limitUsd: 50, per: 'day' }],
 });
 
-const request = { model: 'gpt-6-sol', messages: [{ role: 'user' as const, content: prompt }] };
+const request = {
+  model: 'gpt-6-sol',
+  max_tokens: 500,
+  messages: [{ role: 'user' as const, content: prompt }],
+};
 
 // Rejects with `budget_exceeded` before OpenAI is called.
 const hold = await usage.reserve({
@@ -84,7 +88,9 @@ const hold = await usage.reserve({
 
 let res: OpenAI.ChatCompletion;
 try {
-  res = await openai.chat.completions.create(request);
+  // GPT-6 takes this limit as `max_completion_tokens`.
+  const { max_tokens, ...body } = request;
+  res = await openai.chat.completions.create({ ...body, max_completion_tokens: max_tokens });
 } catch (error) {
   await usage.release(hold);
   throw error;
@@ -108,7 +114,9 @@ Each row is a failure that looks fine from the outside, and what VernLLM does ab
 
 | What goes wrong                                           | What VernLLM does                                                                                               |
 | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| A 200 with an empty body, or JSON cut off at `max_tokens` | Treats it as a failure, so it retries, falls back, and counts against that target's breaker                     |
+| A 200 with an empty body                                  | Retries, falls back, and counts against that target's breaker                                                   |
+| A 200 cut off at `max_tokens` before any output           | Retries and falls back, without counting against the breaker                                                    |
+| JSON cut off at `max_tokens`                              | Retries instead of returning it, without counting against the breaker. By default it does not fall back         |
 | A stream that errors after the 200 but before any content | Retries and falls back, even after a keep-alive ping opened the stream                                          |
 | A primary that keeps failing                              | Opens its breaker, so calls skip it and go straight to the fallback instead of paying for failed attempts first |
 | Retries tripling your traffic in the middle of an outage  | A retry budget caps retries at a share of each target's traffic                                                 |
@@ -179,7 +187,7 @@ The same stream answers the questions that come up during an incident:
 | Is a breaker open right now?           | `getCircuitStates()`, `getFailureBreakdown()`, and `getRetryBudgetState()`            |
 | What exactly was sent?                 | Every `LLMError` keeps each attempt with a request snapshot, auth headers stripped    |
 
-Errors are typed, with 12 error types and 38 codes, so your code can tell a timeout from a schema failure from an open circuit. [`vern-llm-otel`](./packages/integrations/vern-llm-otel) turns the whole stream into OpenTelemetry traces and metrics.
+Errors are typed, with 12 error types and 46 codes, so your code can tell a timeout from a schema failure from an open circuit. [`vern-llm-otel`](./packages/integrations/vern-llm-otel) turns the whole stream into OpenTelemetry traces and metrics.
 
 ### Structured output
 
@@ -307,9 +315,10 @@ Extensions add a capability inside the call. Each one is a [middleware](https://
 ```ts
 import { guardMiddleware, patterns } from 'vern-llm-guard';
 import { jsonSink, loggerMiddleware } from 'vern-llm-logger';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-6-sol',
   middleware: [
     loggerMiddleware({ sink: jsonSink() }),

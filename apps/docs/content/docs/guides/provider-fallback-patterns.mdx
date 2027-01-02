@@ -262,7 +262,8 @@ const llm = new VernLLM({
   // 429 is retryable by default, which would burn a full backoff cycle
   // against a key that's already over its limit. Treating it as
   // non-retryable here means the first 429 moves straight to key b.
-  nonRetryableStatus: [429],
+  // This list replaces the default one, so it repeats the defaults and adds 429.
+  nonRetryableStatus: [400, 401, 402, 403, 404, 413, 422, 429],
 
   fallback: {
     client: fromOpenAI(new OpenAI({ apiKey: process.env.OPENAI_KEY_SECONDARY, maxRetries: 0 })),

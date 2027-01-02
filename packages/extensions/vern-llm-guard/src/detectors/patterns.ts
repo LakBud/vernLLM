@@ -14,8 +14,9 @@ function globalCopy(regex: RegExp): RegExp {
  * cards, mod 97 for IBANs, an address check for IPs. Pass kinds, or your own `{ label: RegExp }`.
  * Synchronous, so it is cheap enough to run on every stream chunk.
  *
- * These are heuristics. A phone number is any run of eight to fifteen digits that is not a date and
- * either starts with `+` or has separators, so measure with `evaluate` before you enforce.
+ * These are heuristics. Email addresses are found in Latin, Greek and Cyrillic letters. A phone
+ * number is any run of eight to fifteen digits that either starts with `+` or has separators, and a
+ * match does not start with a date, so measure with `evaluate` before you enforce.
  */
 export function patterns(
   kinds: readonly PatternKind[] | Readonly<Record<string, RegExp>>,

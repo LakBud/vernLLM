@@ -42,10 +42,11 @@ description: Symptoms and fixes for missing records, empty percentiles, absent t
     `model`, `streaming`, `metric`) throw at construction instead.
   </Accordion>
   <Accordion title="Pending error groups and summaries are lost on shutdown">
-    Plain records are written the moment a call ends, so they are never at risk. Error groups and
-    summaries are written by a timer that never keeps the process alive, so a short lived process
-    can exit before the next tick. Call `logger.dispose()` before the process ends, or before a
-    serverless handler returns, and it writes every pending error group.
+    A plain record reaches the sink the moment its call ends, but an async sink may still be writing
+    it when the process exits. Error groups and summaries are written by a timer that never keeps
+    the process alive, so a short lived process can also exit before the next tick. Call `await
+    logger.dispose()` before the process ends, or before a serverless handler returns, and it writes
+    every pending error group and waits for async writes.
   </Accordion>
 </Accordions>
 

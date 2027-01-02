@@ -71,6 +71,7 @@ it, so nothing here goes stale without telling you.
 import OpenAI from 'openai';
 import { VernLLM } from 'vern-llm';
 import { usageMiddleware } from 'vern-llm-usage';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
@@ -82,7 +83,7 @@ const usage = usageMiddleware({
   warnAt: 0.8,
 });
 
-const llm = new VernLLM({ client: openai, model: 'gpt-6-sol', middleware: [usage] });
+const llm = new VernLLM({ client: fromOpenAI(openai), model: 'gpt-6-sol', middleware: [usage] });
 
 await llm.call({
   userContent: 'Summarize this',

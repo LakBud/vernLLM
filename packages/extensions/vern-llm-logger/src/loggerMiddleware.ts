@@ -20,17 +20,24 @@ import { Scheduler } from './internal/scheduler.js';
 import { attachTallies } from './internal/stats/attemptTally.utils.js';
 import { SeriesRegistry } from './internal/stats/seriesRegistry.js';
 import { createStatsApi } from './internal/stats/statsApi.utils.js';
+import { waitAtMost } from './internal/waitAtMost.utils.js';
 
 import type { FinishedCall, LoggerMiddlewareOptions, StatsApi } from './types/index.js';
 
 /** One module level ref, so registering two instances hits the core's duplicate ref check. */
 export const loggerMiddlewareRef = createMiddlewareRef('logger');
 
+const DISPOSE_TIMEOUT_MS = 5000;
+
 /** The middleware plus the rolling stats it keeps. */
 export type LoggerMiddleware = VernLLMMiddleware & {
   readonly stats: StatsApi;
-  /** Stops the timer and writes any pending error groups. Call it on shutdown. */
-  dispose(): void;
+  /**
+   * Stops the timer and writes any pending error groups, then waits for the async writes and
+   * `onSummary` calls still pending, for at most `timeoutMs` (default 5000). Never rejects. Await
+   * it on shutdown.
+   */
+  dispose(options?: { timeoutMs?: number }): Promise<void>;
   /** Logs a call made outside VernLLM, through the same stats and pipeline. Never throws. */
   record(call: FinishedCall): void;
 };
@@ -58,7 +65,17 @@ export function loggerMiddleware(options?: LoggerMiddlewareOptions): LoggerMiddl
   // asynchronously, and the record relies on `usage` landing before the call finishes.
   return {
     stats: createStatsApi(registry),
-    dispose: () => scheduler.dispose(),
+    dispose: async (options) => {
+      // Before the first `await`, so the error groups are written for a caller that never waits.
+      scheduler.dispose();
+      // A sink that called this from its own `write` has not been watched yet.
+      await undefined;
+      const timeoutMs = options?.timeoutMs;
+      await waitAtMost(
+        guard,
+        typeof timeoutMs === 'number' && timeoutMs >= 0 ? timeoutMs : DISPOSE_TIMEOUT_MS,
+      );
+    },
     record: (call) => {
       const record = guard(
         'record',

@@ -65,8 +65,11 @@ other. These members are added to it:
 | `stats.snapshot()`                   | Every live series with its quantiles and counters                                               |
 | `stats.quantile(filter, q, metric?)` | One quantile over the window, `undefined` below `minSamples`. `metric` defaults to `durationMs` |
 | `stats.reset()`                      | Clears every series and counter                                                                 |
-| `dispose()`                          | Stops the timer and writes pending error groups. Call it on shutdown                            |
+| `dispose(options?)`                  | Stops the timer, writes pending error groups and waits for async writes. Await it on shutdown   |
 | `record(call)`                       | Logs a call made outside VernLLM through the same stats and pipeline. Never throws              |
+
+`dispose()` waits at most `timeoutMs` (default 5000) for pending async sink writes and `onSummary`
+calls, and never rejects.
 
 ## FinishedCall
 

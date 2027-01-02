@@ -24,6 +24,13 @@ if KEYS[2] then
 end
 `;
 
+/**
+ * How long a per minute bucket's key lives: until it has refilled whole, so a debt is not forgotten,
+ * and at least two minutes for the take records. At most a day: a debt that takes longer to repay is
+ * a wrong usage report, and would keep an idle bucket locked for years.
+ */
+const KEEP_FOR = 'math.min(86400000, math.max(120000, math.ceil((cap - avail) * 60000 / cap)))';
+
 /** How long a per minute bucket remembers a take, so it can be undone, in ms. A minute refills it whole. */
 export const TAKE_RECORD_MS = 60_000;
 
@@ -87,7 +94,7 @@ end
 
 redis.call('HSET', key,
   'avail', avail, 'last', last, 'seq', seq, 'repaid', repaid, 'oldest', oldest)
-redis.call('PEXPIRE', key, 120000)
+redis.call('PEXPIRE', key, ${KEEP_FOR})
 
 return { ok, tostring(avail), tostring(cap), tostring(waitMs), ${RAN_AT} }
 `;
@@ -104,7 +111,9 @@ ${READ_CAP}
 
 local avail = math.min(cap, (tonumber(redis.call('HGET', key, 'avail')) or cap) + amount)
 redis.call('HSET', key, 'avail', avail)
-redis.call('PEXPIRE', key, 120000)
+-- A debt on an expired bucket repays from now, not from the next take.
+redis.call('HSETNX', key, 'last', now)
+redis.call('PEXPIRE', key, ${KEEP_FOR})
 
 return ${RAN_AT}
 `;
@@ -130,7 +139,7 @@ ${READ_CAP}
 
 local avail = tonumber(redis.call('HGET', key, 'avail'))
 redis.call('HSET', key, 'avail', math.min(cap, avail + tonumber(amount)))
-redis.call('PEXPIRE', key, 120000)
+redis.call('PEXPIRE', key, ${KEEP_FOR})
 
 return ${RAN_AT}
 `;

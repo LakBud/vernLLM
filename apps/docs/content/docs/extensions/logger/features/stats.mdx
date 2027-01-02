@@ -104,7 +104,7 @@ quality failure rate = attempts rejected as unusable / attempts that got a respo
 
 An attempt is rejected as unusable when it fails with a `validation` or `parse` error (invalid
 structured output, a truncated reply, malformed tool arguments, a tool contract break), an
-`empty_response`, or a `soft_failure_detected`. Everything about reaching the provider is
+`empty_response`, a `response_truncated`, or a `soft_failure_detected`. Everything about reaching the provider is
 availability, and never counts: timeouts, network errors, 429s, 5xx, an open circuit, caller errors,
 budget and policy rejections, and aborts. The denominator is attempts that got a response, so an
 outage reads as neither good nor bad quality, and the rate is `undefined` until `minSamples` of

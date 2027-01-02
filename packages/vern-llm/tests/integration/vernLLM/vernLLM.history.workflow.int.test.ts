@@ -821,4 +821,32 @@ describe('VernLLM workflow, history the caller changes while the call runs', () 
     });
     expect(create).not.toHaveBeenCalled();
   });
+
+  it('counts tool definitions and replayed tool call arguments against tokensPerMinute', async () => {
+    const { client, create } = createMockClient([textResponse('ok')]);
+    const llm = new VernLLM({ client, model: 'test-model', rateLimit: { tokensPerMinute: 5_000 } });
+    const big = 'x'.repeat(40_000);
+    const tooLarge = { code: 'rate_limit_capacity_exceeded' };
+
+    await expect(
+      llm.call({
+        userContent: 'hi',
+        maxTokens: 10,
+        tools: [{ name: 't', description: big, parameters: { type: 'object' } }],
+      }),
+    ).rejects.toMatchObject(tooLarge);
+    await expect(
+      llm.call({
+        userContent: 'go on',
+        maxTokens: 10,
+        jsonMode: false,
+        history: [
+          { role: 'user', content: 'hi' },
+          { role: 'assistant', toolCalls: [{ id: '1', name: 't', arguments: { big } }] },
+          { role: 'tool', toolResults: [{ toolCallId: '1', content: 'done' }] },
+        ],
+      }),
+    ).rejects.toMatchObject(tooLarge);
+    expect(create).not.toHaveBeenCalled();
+  });
 });

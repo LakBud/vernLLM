@@ -215,9 +215,11 @@ With `jsonSchema`, these stop reasons can fail the call:
 - `schema_enforcement_failed`: Claude could not match the schema. The call fails with
   [`schema_enforcement_failed`](/docs/core/error-handling#error-codes), which is not retried and
   moves on to the next fallback, unless a stream already sent content.
-- `max_tokens`: a partial answer fails with the retryable `response_truncated`.
-- `model_context_window_exceeded`: a partial answer fails with a `parse` error that is not retried,
-  since the same request would fill the window again.
+- `max_tokens`: the answer fails with the retryable `response_truncated`, even if its JSON is
+  complete.
+- `model_context_window_exceeded`: the answer fails with a `parse` error that is not retried,
+  since the same request would fill the window again. With no output at all, plain text calls
+  included, it fails as `response_truncated`.
 
 A forced tool with no input is a `{}` answer only when the model stopped with `tool_use`,
 `end_turn` or `stop_sequence`. On `refusal` it fails as `model_refused`. `max_tokens`,
@@ -225,9 +227,9 @@ A forced tool with no input is a `{}` answer only when the model stopped with `t
 On any other stop reason it fails as an empty response.
 
 A cut off answer where the forced tool never started also fails as `response_truncated`, but with
-type `api`. It is retried and falls back, and never counts toward the breaker. Where the schema is
-sent as a forced tool, a call without streaming treats JSON that happens to be complete as partial,
-since the response can't show that it is.
+type `api`. It is retried and falls back, and never counts toward the breaker. A response with tool
+calls of your own is returned if their arguments are complete. Arguments that were cut off and don't
+parse still fail with a `parse` error.
 
 ## Multimodal input
 

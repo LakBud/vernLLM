@@ -43,6 +43,10 @@ interface StreamState {
   finish: WireFinishReason | undefined;
   /** The answer was cut off by the token limit or the context window. */
   cutOff: boolean;
+  /** Text other than whitespace was passed on. */
+  sawText: boolean;
+  /** A tool call was passed on. The forced tool is not one. */
+  sawToolCall: boolean;
 }
 
 function* onBlockStart(
@@ -62,6 +66,7 @@ function* onBlockStart(
       } else if (!state.toolName) {
         // With a forced tool in play, any other tool_use block is
         // unexpected and would corrupt the JSON the caller expects.
+        state.sawToolCall = true;
         yield { type: 'tool_call_delta', index: event.index, id: block.id, name: block.name };
       }
       return;
@@ -92,6 +97,7 @@ function* onBlockDelta(
       // Text next to a forced json-schema tool would corrupt its JSON
       // payload in the same buffer, so it is dropped then. A dropped delta still pings, so it
       // counts against the idle timeout as the live stream it is.
+      if (delta.text?.trim()) state.sawText = true;
       yield state.toolName ? { type: 'ping' } : { type: 'text-delta', delta: delta.text };
       return;
     case 'thinking_delta': {
@@ -222,6 +228,7 @@ function usageChunk(state: StreamState, event: StreamEvent<'message_delta'>): Wi
 export async function* toWireStreamChunks(
   stream: AsyncIterable<AnthropicStreamEvent>,
   toolName: string | undefined,
+  structured = false,
 ): AsyncGenerator<WireStreamChunk> {
   const state: StreamState = {
     toolName,
@@ -233,6 +240,8 @@ export async function* toWireStreamChunks(
     refused: false,
     finish: undefined,
     cutOff: false,
+    sawText: false,
+    sawToolCall: false,
   };
 
   for await (const event of stream) {
@@ -256,14 +265,17 @@ export async function* toWireStreamChunks(
         }
         if (event.delta?.stop_reason) {
           state.finish = claudeFinishReason(event.delta.stop_reason)!;
-          state.cutOff =
-            state.finish === 'length' ||
-            event.delta.stop_reason === 'model_context_window_exceeded';
+          const contextFull = event.delta.stop_reason === 'model_context_window_exceeded';
+          state.cutOff = state.finish === 'length' || contextFull;
+          // Core can't see a full context window, since the finish reason is `other`.
+          const incomplete = toolName
+            ? state.cutOff
+            : contextFull && !state.sawToolCall && (structured || !state.sawText);
           yield* heldToolInput(state, event.delta.stop_reason);
           yield {
             type: 'finish',
             reason: state.finish,
-            ...(toolName && state.cutOff ? { incomplete: true } : {}),
+            ...(incomplete ? { incomplete } : {}),
           };
         }
         yield usageChunk(state, event);
