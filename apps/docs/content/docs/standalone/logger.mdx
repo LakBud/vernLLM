@@ -48,9 +48,16 @@ export async function ask(prompt: string, tenantId: string): Promise<string> {
   }
 }
 
-// On shutdown, so pending error groups are written.
-process.on('SIGTERM', () => logger.dispose());
+// On shutdown, so pending entries are written. The handler replaces Node's default exit.
+process.once('SIGTERM', async () => {
+  await logger.dispose();
+  // Not process.exit(), which can drop lines console.log has not written yet.
+  process.exitCode = 0;
+});
 ```
+
+If you serve requests, close the server first and dispose in its callback, so calls still running are
+logged too. Close database and Redis connections as well, since an open one keeps the process alive.
 
 The record is the one a VernLLM call with the same facts writes, so sinks, dashboards and alerts
 need no change. Every field is listed in

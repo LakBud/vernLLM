@@ -42,6 +42,21 @@ describe('estimateRequestTokens', () => {
     expect(withSchema.total).toBe(withSchema.input + 100);
   });
 
+  it('counts tool definitions and the response schema once', () => {
+    const tools = [
+      { type: 'function' as const, function: { name: 'f', description: 'd', parameters: {} } },
+    ];
+    const response_format = {
+      type: 'json_schema' as const,
+      json_schema: { name: 's', schema: { type: 'object' } },
+    };
+    const asJson = (value: unknown) => Math.ceil(JSON.stringify(value).length / 4);
+
+    expect(estimateRequestTokens(request({ tools, response_format })).total).toBe(
+      102 + asJson(tools) + asJson(response_format),
+    );
+  });
+
   it('counts nothing for a schema that has no JSON form, and never throws', () => {
     const circular: Record<string, unknown> = {};
     circular.self = circular;

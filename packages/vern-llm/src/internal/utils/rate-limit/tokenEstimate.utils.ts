@@ -38,17 +38,37 @@ function safeJsonLength(value: unknown): number {
   }
 }
 
+/** Chars of the arguments of the tool calls a message replays. */
+function measureToolCalls(toolCalls: unknown): number {
+  if (!Array.isArray(toolCalls)) return 0;
+
+  let chars = 0;
+
+  for (const call of toolCalls as Array<{ function?: { arguments?: unknown } } | undefined>) {
+    const args = call?.function?.arguments;
+    // Already JSON on the wire, so encoding it again would count the escapes too.
+    chars += typeof args === 'string' ? args.length : safeJsonLength(args);
+  }
+
+  return chars;
+}
+
 /**
- * Default `estimateTokens`: chars/4 over every message's text, plus
- * `IMAGE_TOKEN_ESTIMATE` per image, plus the requested `max_tokens`.
+ * Default `estimateTokens`: chars/4 over every message's text and tool call arguments, the tool
+ * definitions and the JSON schema, plus `IMAGE_TOKEN_ESTIMATE` per image, plus the requested
+ * `max_tokens`.
  */
 export function defaultEstimateTokens(request: WireRequest): number {
-  let chars = 0;
+  const { response_format: format } = request;
+  let chars =
+    safeJsonLength(request.tools) +
+    safeJsonLength(format?.type === 'json_schema' ? format.json_schema : undefined);
   let images = 0;
 
   for (const message of request.messages) {
-    const measured = measureContent((message as { content?: unknown }).content);
-    chars += measured.chars;
+    const { content, tool_calls } = message as { content?: unknown; tool_calls?: unknown };
+    const measured = measureContent(content);
+    chars += measured.chars + measureToolCalls(tool_calls);
     images += measured.images;
   }
 

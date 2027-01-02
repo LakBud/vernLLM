@@ -137,6 +137,43 @@ describe('defaultEstimateTokens', () => {
     // 'hello' is 5 chars -> ceil(5/4) = 2, plus max_tokens 0
     expect(defaultEstimateTokens(req)).toBe(2);
   });
+
+  it('counts tool definitions, tool call arguments and the JSON schema', () => {
+    const tools = [
+      { type: 'function' as const, function: { name: 't', description: 'd', parameters: {} } },
+    ];
+    const json_schema = { name: 'answer', schema: { type: 'object' } };
+    const call = { id: '1', type: 'function' as const, function: { name: 't', arguments: '{}' } };
+    const req = request({
+      max_tokens: 0,
+      tools,
+      response_format: { type: 'json_schema', json_schema },
+      messages: [{ role: 'assistant', tool_calls: [call, call] }],
+    });
+
+    const chars = JSON.stringify(tools).length + JSON.stringify(json_schema).length + 2 * 2;
+    expect(defaultEstimateTokens(req)).toBe(Math.ceil(chars / 4));
+  });
+
+  it('adds nothing for plain json_object output', () => {
+    expect(defaultEstimateTokens(request({ response_format: { type: 'json_object' } }))).toBe(102);
+  });
+
+  it('measures tool calls built by hand without throwing', () => {
+    const req = request({
+      max_tokens: 0,
+      messages: [
+        {
+          role: 'assistant',
+          tool_calls: [undefined, {}, { function: { arguments: { a: 1 } } }] as never,
+        },
+        { role: 'assistant', tool_calls: 'none' as never },
+      ],
+    });
+
+    // Only '{"a":1}' counts, 7 chars.
+    expect(defaultEstimateTokens(req)).toBe(2);
+  });
 });
 
 describe('RateLimiter, estimateFraction', () => {

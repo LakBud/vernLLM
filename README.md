@@ -73,7 +73,11 @@ const usage = usageMiddleware({
   budgets: [{ key: 'tenantId', limitUsd: 50, per: 'day' }],
 });
 
-const request = { model: 'gpt-6-sol', messages: [{ role: 'user' as const, content: prompt }] };
+const request = {
+  model: 'gpt-6-sol',
+  max_tokens: 500,
+  messages: [{ role: 'user' as const, content: prompt }],
+};
 
 // Rejects with `budget_exceeded` before OpenAI is called.
 const hold = await usage.reserve({
@@ -84,7 +88,9 @@ const hold = await usage.reserve({
 
 let res: OpenAI.ChatCompletion;
 try {
-  res = await openai.chat.completions.create(request);
+  // GPT-6 takes this limit as `max_completion_tokens`.
+  const { max_tokens, ...body } = request;
+  res = await openai.chat.completions.create({ ...body, max_completion_tokens: max_tokens });
 } catch (error) {
   await usage.release(hold);
   throw error;
@@ -181,7 +187,7 @@ The same stream answers the questions that come up during an incident:
 | Is a breaker open right now?           | `getCircuitStates()`, `getFailureBreakdown()`, and `getRetryBudgetState()`            |
 | What exactly was sent?                 | Every `LLMError` keeps each attempt with a request snapshot, auth headers stripped    |
 
-Errors are typed, with 12 error types and 38 codes, so your code can tell a timeout from a schema failure from an open circuit. [`vern-llm-otel`](./packages/integrations/vern-llm-otel) turns the whole stream into OpenTelemetry traces and metrics.
+Errors are typed, with 12 error types and 46 codes, so your code can tell a timeout from a schema failure from an open circuit. [`vern-llm-otel`](./packages/integrations/vern-llm-otel) turns the whole stream into OpenTelemetry traces and metrics.
 
 ### Structured output
 
@@ -309,9 +315,10 @@ Extensions add a capability inside the call. Each one is a [middleware](https://
 ```ts
 import { guardMiddleware, patterns } from 'vern-llm-guard';
 import { jsonSink, loggerMiddleware } from 'vern-llm-logger';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-6-sol',
   middleware: [
     loggerMiddleware({ sink: jsonSink() }),

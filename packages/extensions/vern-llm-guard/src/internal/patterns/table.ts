@@ -1,6 +1,17 @@
 import { isIPv4, isIPv6 } from 'node:net';
 
-import { cardNumber, ibanValid, phoneValid } from './validators.utils.js';
+import { cardNumber, ibanLower, ibanValid, phoneValid } from './validators.utils.js';
+
+// Letters of the scripts that put spaces between words, and the marks a decomposed one ends in.
+// Others, such as Japanese, are written right against an address, so they are not part of one.
+const LETTERS = String.raw`\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\u0300-\u036f`;
+const LOCAL = `[${LETTERS}0-9_.%+-]`;
+const LABEL = `[${LETTERS}0-9-]`;
+
+// A date, with a year of two digits or four.
+const DATE = String.raw`(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{2,4})(?!\d)`;
+// Further in, only a year of four digits counts: `1.42.68` is part of a French number.
+const DATE_INSIDE = String.raw`(?<!\d)(?:(?:19|20)\d\d[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./](?:19|20)\d\d)(?!\d)`;
 
 /** The kinds `patterns` knows how to find. */
 export type PatternKind = 'email' | 'phone' | 'card' | 'iban' | 'ip' | 'secrets';
@@ -45,13 +56,21 @@ export const PATTERNS: Record<PatternKind, readonly Pattern[]> = {
   email: [
     {
       // Starts only where a run of address characters starts, so a long run is read once.
-      regex: /(?<![\w.%+-])[\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
+      regex: new RegExp(
+        String.raw`(?<!${LOCAL})${LOCAL}+@${LABEL}+(?:\.${LABEL}+)*\.[${LETTERS}]{2,}`,
+        'gu',
+      ),
     },
   ],
   iban: [
     {
       regex: /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b/g,
       valid: ibanValid,
+    },
+    {
+      // Words in lowercase look like more groups, so the match is cut to its country's length.
+      regex: /\b[a-z]{2}\d{2}(?: ?[a-z0-9]{4}){2,7}(?: ?[a-z0-9]{1,3})?\b/g,
+      leading: ibanLower,
     },
   ],
   card: [{ regex: /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g, leading: cardNumber }],
@@ -67,8 +86,13 @@ export const PATTERNS: Record<PatternKind, readonly Pattern[]> = {
     },
   ],
   phone: [
+    { regex: /(?<![\w.+-])[+(]?\d[\d ().-]{6,18}\d(?!\w)/g, valid: phoneValid },
     {
-      regex: /(?<![\w.+-])[+(]?\d[\d ().-]{6,18}\d(?!\w)/g,
+      // A number beside a date, which the match above reads as one with it and then rejects.
+      regex: new RegExp(
+        String.raw`(?<![\w.+-])(?!${DATE})[+(]?\d(?:(?!${DATE_INSIDE})[\d ().-]){6,18}\d(?!\w)`,
+        'g',
+      ),
       valid: phoneValid,
     },
   ],

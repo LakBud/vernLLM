@@ -51,6 +51,24 @@ send the source again. Managed Redis-compatible stores that
 don't support scripting, some serverless or proxy-based ones, cannot back these adapters even with a
 correct wrapper.
 
+`get` must resolve to the stored string. A client that parses JSON replies, as `@upstash/redis` does
+by default, has to have that turned off, or a cached value is never read back:
+
+```ts title="redis-custom-client-upstash.ts"
+import { Redis } from '@upstash/redis';
+import type { RedisClient } from 'vern-llm-redis';
+
+const redis = Redis.fromEnv({ automaticDeserialization: false });
+
+const myWrappedClient: RedisClient = {
+  get: (key) => redis.get<string>(key),
+  set: (key, value, _mode, durationMs) => redis.set(key, value, { px: durationMs }),
+  del: (...keys) => redis.del(...keys),
+  eval: (script, numKeys, ...args) =>
+    redis.eval(script, args.slice(0, numKeys).map(String), args.slice(numKeys)),
+};
+```
+
 Pass your wrapped client as the first argument to any adapter, the same way you'd pass
 `fromIoredis(...)` or `fromNodeRedis(...)`:
 

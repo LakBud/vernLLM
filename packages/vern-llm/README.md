@@ -212,7 +212,7 @@ try {
 
 - **One event stream**: `onEvent` reports retries, fallbacks, breaker transitions, rate limit waits, usage, and middleware events from `ctx.emit`
 - **Usage on success and failure**: `onUsage` and `onUsageFailure`, with prompt cache reads and writes split out
-- **Typed errors**: 12 error types and 38 codes, and each `LLMError` carries every attempt with its request snapshot, auth headers stripped
+- **Typed errors**: 12 error types and 46 codes, and each `LLMError` carries every attempt with its request snapshot, auth headers stripped
 - **Live health state**: `getCircuitStates()`, `getFailureBreakdown()`, `getRetryBudgetState()`, and `readRateLimitState()`
 
 ### Control

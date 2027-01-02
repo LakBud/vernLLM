@@ -15,6 +15,11 @@ export interface Guard {
    * ends the process. A rejection is logged once per `operation`. `true` when it was a promise.
    */
   watch(operation: string, value: unknown): boolean;
+  /**
+   * Calls `done` once, when nothing `watch` was given is pending any more. Returns what forgets it
+   * again, or `undefined` without keeping it if nothing is pending.
+   */
+  onIdle(done: () => void): (() => void) | undefined;
   /** Logs a configuration warning, not a failure. */
   warn(message: string): void;
 }
@@ -53,7 +58,25 @@ export function createGuard(option: LoggerOption | undefined): Guard {
     report(operation, error);
   };
 
+  // A count, not the promises, so one that never settles is not kept in memory.
+  let unsettled = 0;
+  const waiting = new Set<() => void>();
+  const wake = () => {
+    // Read again, since a new one can start before this runs.
+    if (unsettled > 0) return;
+    for (const done of waiting) done();
+    waiting.clear();
+  };
+  const settle = () => {
+    if (--unsettled === 0 && waiting.size > 0) queueMicrotask(wake);
+  };
+
   guard.report = report;
+  guard.onIdle = (done) => {
+    if (unsettled === 0) return undefined;
+    waiting.add(done);
+    return () => waiting.delete(done);
+  };
   guard.once = (operation, fn, fallback) => {
     try {
       return fn();
@@ -70,9 +93,22 @@ export function createGuard(option: LoggerOption | undefined): Guard {
       () => {
         const then: unknown = (value as { then?: unknown } | null | undefined)?.then;
         if (typeof then !== 'function') return false;
-        (then as PromiseLike<unknown>['then']).call(value, undefined, (error: unknown) =>
-          reportOnce(operation, error),
-        );
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          settle();
+        };
+        unsettled++;
+        try {
+          (then as PromiseLike<unknown>['then']).call(value, done, (error: unknown) => {
+            done();
+            reportOnce(operation, error);
+          });
+        } catch (error) {
+          done();
+          throw error;
+        }
         return true;
       },
       true,

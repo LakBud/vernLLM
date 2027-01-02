@@ -31,14 +31,14 @@ interface RateLimiterAdapter {
 ```
 
 ```ts title="redis-rate-limiter.ts"
-import { VernLLM } from 'vern-llm';
+import { defaultEstimateTokens, VernLLM } from 'vern-llm';
 import type { RateLimiterAdapter } from 'vern-llm';
 
 class RedisRateLimiter implements RateLimiterAdapter {
   private cachedRemaining = 0;
 
   estimate(request) {
-    return Math.ceil(JSON.stringify(request.messages).length / 4);
+    return defaultEstimateTokens(request);
   }
 
   async acquire(estimatedTokens, signal) {
