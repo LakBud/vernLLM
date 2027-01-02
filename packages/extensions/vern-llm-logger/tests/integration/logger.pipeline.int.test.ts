@@ -219,7 +219,7 @@ describe('the scheduler', () => {
     await llm.call(call);
     expect(vi.getTimerCount()).toBe(1);
 
-    logger.dispose();
+    void logger.dispose();
     expect(vi.getTimerCount()).toBe(0);
 
     await llm.call(call);
@@ -299,6 +299,302 @@ describe('the scheduler', () => {
 
     expect(onSummary).not.toHaveBeenCalled();
     expect(sink.entries).toHaveLength(0);
+  });
+});
+
+describe('a window longer than one timer can wait', () => {
+  const MAX_TIMER_MS = 2_147_483_647;
+  const day = 86_400_000;
+
+  it('never gives a timer a delay it cannot take', async () => {
+    const interval = vi.spyOn(globalThis, 'setInterval');
+    const { llm, logger } = setup([textResponse('ok')], { window: { durationMs: 365 * day } });
+
+    await llm.call(call);
+    await logger.dispose();
+
+    expect(interval).toHaveBeenCalledTimes(1);
+    expect(interval.mock.calls[0]![1]).toBeLessThanOrEqual(MAX_TIMER_MS);
+    interval.mockRestore();
+  });
+
+  it('still writes a summary and an error group when they are due', async () => {
+    vi.useFakeTimers();
+    const { llm, sink } = setup([new FakeApiError('down', 500)], {
+      window: { durationMs: 365 * day },
+      summary: { everyMs: 30 * day },
+    });
+    for (let i = 0; i < 3; i++) await llm.call(call).catch(() => {});
+
+    await vi.advanceTimersByTimeAsync(30 * day - 1000);
+    expect(kinds(sink)).toEqual(['call']);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(kinds(sink)).toContain('summary');
+    expect(kinds(sink)).not.toContain('error_group');
+
+    // The group closes after a year, and the next tick after that is on day 375.
+    await vi.advanceTimersByTimeAsync(345 * day);
+    expect(kinds(sink)).toContain('error_group');
+  });
+
+  it.each(['durationMs', 'everyMs'])('rejects an infinite %s', (name) => {
+    const options =
+      name === 'everyMs'
+        ? { summary: { everyMs: Infinity } }
+        : { window: { durationMs: Infinity } };
+
+    expect(() => loggerMiddleware(options)).toThrow(`${name} must be a positive number`);
+  });
+});
+
+describe('dispose()', () => {
+  /** A sink whose writes stay pending until the test settles them, in any order. */
+  function heldSink() {
+    const held: Array<{ kind: string; resolve(): void; reject(error: Error): void }> = [];
+    const write: NonNullable<LoggerMiddlewareOptions['sink']>['write'] = (_level, entry) =>
+      new Promise<void>((resolve, reject) => {
+        held.push({ kind: entry.kind, resolve, reject });
+      });
+    return { held, sink: { write } };
+  }
+
+  const record = { provider: 'openai', model: 'gpt-4o', durationMs: 5 };
+  const make = (options: LoggerMiddlewareOptions) =>
+    loggerMiddleware({ logger: 'silent', ...options });
+
+  /** Reads whether `promise` has resolved, without waiting for it. */
+  function watched(promise: Promise<void>) {
+    const state = { done: false };
+    void promise.then(() => {
+      state.done = true;
+    });
+    return state;
+  }
+
+  it('waits for every pending write, the last error groups included', async () => {
+    const { held, sink } = heldSink();
+    const { llm, logger } = setup([new FakeApiError('down', 500)], { sink });
+    for (let i = 0; i < 3; i++) await llm.call(call).catch(() => {});
+
+    const state = watched(logger.dispose());
+    // The group is handed over before the first await, so a caller that never waits keeps it.
+    expect(held.map(({ kind }) => kind)).toEqual(['call', 'error_group']);
+
+    held[1]!.resolve();
+    await sleep(0);
+    expect(state.done).toBe(false);
+
+    held[0]!.reject(new Error('refused'));
+    await sleep(0);
+    expect(state.done).toBe(true);
+  });
+
+  it('waits for a write that starts while it is waiting, also one a write made itself', async () => {
+    const { held, sink } = heldSink();
+    const logger = make({
+      sink: {
+        write: async (level, entry) => {
+          await sink.write(level, entry);
+          if (held.length === 1) logger.record(record);
+        },
+      },
+    });
+    logger.record(record);
+
+    const state = watched(logger.dispose());
+    held[0]!.resolve();
+    await sleep(0);
+    expect(held).toHaveLength(2);
+    expect(state.done).toBe(false);
+
+    held[1]!.resolve();
+    await sleep(0);
+    expect(state.done).toBe(true);
+  });
+
+  it('waits for the write it was called from', async () => {
+    const { held, sink } = heldSink();
+    let state!: { done: boolean };
+    const logger = make({
+      sink: {
+        write: (level, entry) => {
+          state = watched(logger.dispose());
+          return sink.write(level, entry);
+        },
+      },
+    });
+
+    logger.record(record);
+    await sleep(0);
+    expect(state.done).toBe(false);
+
+    held[0]!.resolve();
+    await sleep(0);
+    expect(state.done).toBe(true);
+  });
+
+  it('waits for a write that starts just as the last one settles', async () => {
+    const { held, sink } = heldSink();
+    const writes: Array<void | Promise<void>> = [];
+    const logger = make({
+      sink: {
+        write: (level, entry) => {
+          const written = sink.write(level, entry);
+          writes.push(written);
+          return written;
+        },
+      },
+    });
+    logger.record(record);
+    // Attached after the logger's own handler, so it runs once the count has reached zero.
+    void (writes[0] as Promise<void>).then(() => logger.record(record));
+
+    const state = watched(logger.dispose());
+    await sleep(0);
+    held[0]!.resolve();
+    await sleep(0);
+    expect(held).toHaveLength(2);
+    expect(state.done).toBe(false);
+
+    held[1]!.resolve();
+    await sleep(0);
+    expect(state.done).toBe(true);
+  });
+
+  it('waits for a call that ends while it is waiting', async () => {
+    const { held, sink } = heldSink();
+    let answer!: () => void;
+    const { llm, logger } = setup(
+      [
+        textResponse('ok'),
+        () => new Promise((resolve) => (answer = () => resolve(textResponse('late')))),
+      ],
+      { sink },
+    );
+    await llm.call(call);
+    const late = llm.call(call);
+    await sleep(0);
+
+    const state = watched(logger.dispose());
+    answer();
+    await late;
+    held[0]!.resolve();
+    await sleep(0);
+    expect(state.done).toBe(false);
+
+    held[1]!.resolve();
+    await sleep(0);
+    expect(state.done).toBe(true);
+  });
+
+  it('waits for an onSummary that is still running', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const { llm, logger } = setup([textResponse('ok')], {
+      summary: {
+        everyMs: 1000,
+        onSummary: () => new Promise<void>((resolve) => (finish = resolve)),
+      },
+    });
+    await llm.call(call);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const state = watched(logger.dispose());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.done).toBe(false);
+
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.done).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('resolves every one of two overlapping calls', async () => {
+    const { held, sink } = heldSink();
+    const logger = make({ sink });
+    logger.record(record);
+
+    const first = watched(logger.dispose());
+    const second = watched(logger.dispose());
+    held[0]!.resolve();
+    await sleep(0);
+
+    expect([first.done, second.done]).toEqual([true, true]);
+  });
+
+  it.each([
+    ['by default after 5 seconds', undefined, 5000],
+    ['after timeoutMs', { timeoutMs: 200 }, 200],
+    ['after 5 seconds when timeoutMs is not a number', { timeoutMs: NaN }, 5000],
+    ['after 5 seconds when timeoutMs is negative', { timeoutMs: -1 }, 5000],
+    ['as late as a timer can when timeoutMs is infinite', { timeoutMs: Infinity }, 2 ** 31 - 1],
+  ])('gives up on a sink that never answers %s', async (_how, options, after) => {
+    vi.useFakeTimers();
+    const logger = make({ sink: heldSink().sink });
+    logger.record(record);
+
+    const state = watched(logger.dispose(options));
+    await vi.advanceTimersByTimeAsync(after - 1);
+    expect(state.done).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.done).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not wait with a timeoutMs of 0', async () => {
+    const logger = make({ sink: heldSink().sink });
+    logger.record(record);
+
+    await expect(logger.dispose({ timeoutMs: 0 })).resolves.toBeUndefined();
+  });
+
+  it('holds no timer when every write is synchronous', async () => {
+    vi.useFakeTimers();
+    const { llm, logger } = setup([textResponse('ok')]);
+    await llm.call(call);
+
+    const done = logger.dispose();
+    await done;
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [
+      'calls both callbacks, twice',
+      (done: () => void, fail: (e: Error) => void) => {
+        done();
+        done();
+        fail(new Error('late'));
+      },
+    ],
+    [
+      'throws from then',
+      () => {
+        throw new Error('broken');
+      },
+    ],
+  ])('keeps its count right for a thenable that %s', async (_how, then) => {
+    const { held, sink } = heldSink();
+    let writes = 0;
+    const logger = make({
+      sink: {
+        write: (level, entry) =>
+          writes++ === 0 ? ({ then } as unknown as Promise<void>) : sink.write(level, entry),
+      },
+    });
+    logger.record(record);
+    logger.record(record);
+
+    const state = watched(logger.dispose());
+    await sleep(0);
+    expect(state.done).toBe(false);
+
+    held[0]!.resolve();
+    await sleep(0);
+    expect(state.done).toBe(true);
   });
 });
 

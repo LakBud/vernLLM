@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { createGuard } from '../../../src/internal/guard.utils.js';
+import { waitAtMost } from '../../../src/internal/waitAtMost.utils.js';
 
 function recordingLogger() {
   return { debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -62,6 +63,29 @@ describe('createGuard', () => {
 
     expect(logger.error).toHaveBeenCalledWith('[VernLLM] logger: flush failed', expect.anything());
     expect(logger.warn).toHaveBeenCalledWith('[VernLLM] logger: series cap reached');
+  });
+
+  it('forgets a wait that was given up on, and still ends the others', async () => {
+    const guard = createGuard('silent');
+    let settle!: () => void;
+    guard.watch('write', new Promise<void>((resolve) => (settle = resolve)));
+    const [kept, dropped] = [vi.fn(), vi.fn()];
+    guard.onIdle(kept);
+    guard.onIdle(dropped)!();
+
+    settle();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(kept).toHaveBeenCalledOnce();
+    expect(dropped).not.toHaveBeenCalled();
+    expect(guard.onIdle(dropped)).toBeUndefined();
+  });
+
+  it('is asked to forget a wait that ran out of time', async () => {
+    const forget = vi.fn();
+    await waitAtMost({ onIdle: () => forget }, 0);
+
+    expect(forget).toHaveBeenCalledOnce();
   });
 
   it('stays silent when asked to', () => {
