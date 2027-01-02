@@ -23,12 +23,17 @@ and by default it does not fall back.
 
 With native structured output on Claude and Bedrock, text that filled the context window now fails
 with a `parse` error, even if its JSON is complete. It is not retried and by default does not fall
-back. With no output at all it fails as `response_truncated` instead, which is retried and can fall
-back. A response with tool calls whose arguments are complete is still returned.
+back. With no output at all it fails with an `api` error and code `response_truncated` instead, which
+is retried and can fall back. A response with tool calls whose arguments are complete is still
+returned.
 
 Text that filled the context window and was stored by `cachedCall` before the upgrade is still served
-until its `ttl` ends. With a shared or persistent cache, change the `cacheKey` of those calls when you
-upgrade, so entries written by an older version are not read.
+until its `ttl` ends. With a shared or persistent cache, do one of these when you upgrade:
+
+- Change the `cacheKey` of those calls. If your adapter has a
+  [`resolveKey`](/docs/core/caching#non-exact-matching-with-resolvekey), make sure the new keys also
+  resolve to different ones, since a match by meaning can still find an old entry.
+- Clear those entries, once nothing running an older version writes to the cache any more.
 
 If you only read `chunks` of a stream, also await `finalResult`. A cut off answer now rejects it,
 while `chunks` still ends normally.
