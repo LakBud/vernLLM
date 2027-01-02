@@ -200,13 +200,15 @@ Nothing forces one adapter per `VernLLM` instance. If only some calls in your ap
 semantic matching, create two instances that share a client and swap between them per call site:
 
 ```ts
+import { fromOpenAI } from 'vern-llm/adapters';
+
 const exactLLM = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   cache: new InMemoryCacheAdapter(),
 });
 const semanticLLM = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   cache: new SemanticCacheAdapter(embed),
 });

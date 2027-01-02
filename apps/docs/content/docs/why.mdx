@@ -227,7 +227,7 @@ middleware that rewrote the request.
 | How much came from the prompt cache?    | `cacheReadTokens` and `cacheWriteTokens` on usage, and the GenAI cache attributes on spans                                                                  |
 | Is a breaker open right now?            | `getCircuitStates()`, `getFailureBreakdown()`, `getRetryBudgetState()`, `readRateLimitState()`, and the `vernllm.circuit.transitions` metric                |
 | What did our routing middleware decide? | Middleware reports its own events with `ctx.emit`, and each becomes a span event                                                                            |
-| Why was this call rejected?             | 12 error types and 38 codes. A breaker rejection says whether it is cooling down or waiting on a trial, and `getFailureBreakdown()` counts failures by code |
+| Why was this call rejected?             | 12 error types and 46 codes. A breaker rejection says whether it is cooling down or waiting on a trial, and `getFailureBreakdown()` counts failures by code |
 | What exactly was sent?                  | The `dispatch` hook sees each request after every transform. An `LLMError` keeps every attempt with a request snapshot, auth headers stripped               |
 
 All of it flows through one [`onEvent`](/docs/core/observability) stream tagged with a `requestId`, and

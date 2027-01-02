@@ -41,8 +41,9 @@ const llm = new VernLLM({
 
 <Cards>
   <Card title="client">
-    An `LLMClient`, an OpenAI SDK instance, or the result of wrapping another provider with an
-    adapter (`fromAnthropic`, `fromGemini`, `fromBedrock`, `fromFetch`, etc). See [Adapters](/docs/adapters).
+    An `LLMClient`, usually a provider wrapped with an adapter (`fromOpenAI`, `fromAnthropic`,
+    `fromGemini`, `fromBedrock`, `fromFetch`, etc). Wrap an OpenAI SDK instance with `fromOpenAI`,
+    passed as is it does not type check. See [Adapters](/docs/adapters).
   </Card>
   <Card title="model">
     The default model ID for calls that do not override it via `call({ model: '...' })`.
@@ -282,4 +283,4 @@ type ContentBlock = TextBlock | ImageBlock;
 Image blocks validate `mimeType` against VernLLM's supported image set before a provider request
 is created. Supported values are `image/png`, `image/jpeg`, `image/gif`, and `image/webp`.
 
-Unsupported values fail with `LLMError('validation')`.
+Unsupported values fail with `LLMError('invalid_params')`.
