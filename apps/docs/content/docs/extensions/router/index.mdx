@@ -95,7 +95,7 @@ The first route whose `when` matches decides the order. Register the middleware 
 
 ```ts title="router-preview.ts"
 const decision = router.preview({
-  request: { model: 'main', messages: [{ role: 'user', content: 'hi' }] },
+  request: { model: 'main', max_tokens: 1000, messages: [{ role: 'user', content: 'hi' }] },
   context: { tier: 'free' },
 });
 // { route: 'bulk', strategy: 'ordered', order: ['small'], excluded: [...], demoted: [], explored: false }

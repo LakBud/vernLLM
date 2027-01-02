@@ -13,6 +13,7 @@ description: Write your own VernLLM middleware as a plain object with transform 
 ```ts title="minimal-middleware.ts"
 import { VernLLM, type VernLLMMiddleware } from 'vern-llm';
 import { openai } from './openai-client'; // your configured OpenAI client
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const loggingMiddleware: VernLLMMiddleware = {
   name: 'logging',
@@ -25,7 +26,7 @@ const loggingMiddleware: VernLLMMiddleware = {
 };
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   middleware: [loggingMiddleware],
 });
@@ -119,11 +120,12 @@ import { openai } from './openai-client'; // your configured OpenAI client
 import { redact } from './redact'; // your redaction helper: (messages) => messages
 import { tracingWrap } from './tracing-wrap'; // your tracing `wrap` middleware fn
 import { costWrap } from './cost-wrap'; // your cost-tracking `wrap` middleware fn
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const redactionRef = createMiddlewareRef('redaction');
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   middleware: [
     {
@@ -148,11 +150,12 @@ still sets the log label and `'middleware'` event display name; it never partici
 ```ts title="required-ref.ts"
 import { VernLLM, createMiddlewareRef, requireRef } from 'vern-llm';
 import { openai } from './openai-client';
+import { fromOpenAI } from 'vern-llm/adapters';
 
 const moderationRef = createMiddlewareRef('moderation');
 
 const llm = new VernLLM({
-  client: openai,
+  client: fromOpenAI(openai),
   model: 'gpt-4o',
   middleware: [{ name: 'audit-log', runsAfter: [requireRef(moderationRef)] }],
 });

@@ -18,7 +18,7 @@ const llm = new VernLLM({
       prompt: params.messages.map((m) => m.content).join('\n\n'),
       max_tokens: params.max_tokens,
     }),
-    mapResponse: (json) => ({
+    mapResponse: (json: any) => ({
       content: json.output,
       usage: { promptTokens: json.usage?.input, completionTokens: json.usage?.output },
     }),
@@ -146,14 +146,14 @@ For streams, `mapStreamEvent` returns the same split on a `usage` chunk, in the 
 `stream: true` requires two additional config fields: `mapStreamEvent`, which turns one parsed
 stream event into zero, one, or more `WireStreamChunk`s, and optionally `requestStream`, which
 opens the streaming HTTP request and defaults to native `fetch`. Without `mapStreamEvent`,
-`stream: true` throws a clear `LLMError('validation')` rather than a confusing runtime failure or
+`stream: true` throws a clear `LLMError('invalid_params')` rather than a confusing runtime failure or
 a silently empty stream.
 
 <Callout type="warn">
   `requestStream` is only optional when `request` is left at its default too. If you've set a custom
   `request` transport, `stream: true` also requires `requestStream` (it needs an async-iterable byte
   stream, which `request`'s buffered response has no way to provide) or `fromFetch` throws
-  `LLMError('validation')` instead of silently falling back to native `fetch`.
+  `LLMError('invalid_params')` instead of silently falling back to native `fetch`.
 </Callout>
 
 By default, `fromFetch` assumes the provider frames its stream as Server-Sent Events, `data: ...`
@@ -174,7 +174,7 @@ const llm = new VernLLM({
       max_tokens: params.max_tokens,
       stream: true,
     }),
-    mapResponse: (json) => ({
+    mapResponse: (json: any) => ({
       content: json.output,
       usage: { promptTokens: json.usage?.input, completionTokens: json.usage?.output },
     }),
@@ -225,7 +225,7 @@ const llm = new VernLLM({
     url: 'https://api.example.com/v1/generate',
     headers: () => ({ Authorization: `Bearer ${process.env.EXAMPLE_API_KEY}` }),
     mapRequest: (params) => ({ ...params, stream: true }),
-    mapResponse: (json) => ({ content: json.output }),
+    mapResponse: (json: any) => ({ content: json.output }),
     parseStreamFrames: async function* (chunks) {
       const decoder = new TextDecoder();
       let buffer = '';
@@ -293,7 +293,7 @@ const llm = new VernLLM({
     url: 'https://api.example.com/v1/generate',
     headers: () => ({ Authorization: `Bearer ${process.env.EXAMPLE_API_KEY}` }),
     mapRequest: (params) => ({ ...params, stream: true }),
-    mapResponse: (json) => ({ content: json.output }),
+    mapResponse: (json: any) => ({ content: json.output }),
     requestStream: async (url, init) => {
       const res = await axios.request({
         url,
