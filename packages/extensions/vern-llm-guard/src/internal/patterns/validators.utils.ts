@@ -13,6 +13,35 @@ export function ibanValid(raw: string): boolean {
   return remainder === 1;
 }
 
+/** How long an IBAN is in each country, from the IBAN registry. */
+const IBAN_LENGTHS = new Map(
+  (
+    'ad24 ae23 al28 at20 az28 ba20 be16 bg22 bh22 bi27 br29 by28 ch21 cr22 cy28 cz24 de22 dj27 ' +
+    'dk18 do28 ee20 eg29 es24 fi18 fk18 fo18 fr27 gb22 ge22 gi23 gl18 gr27 gt28 hn28 hr21 hu28 ' +
+    'ie22 il23 iq23 is26 it27 jo30 kw30 kz20 lb28 lc32 li21 lt20 lu20 lv21 ly25 mc27 md24 me22 ' +
+    'mk19 mn20 mr27 mt31 mu30 ni28 nl18 no15 om23 pk24 pl28 ps29 pt25 qa29 ro24 rs22 ru33 sa24 ' +
+    'sc31 sd18 se24 si19 sk24 sm27 so23 st25 sv28 tl23 tn24 tr26 ua29 va22 vg24 xk20 ye30'
+  )
+    .split(' ')
+    .map((entry) => [entry.slice(0, 2), Number(entry.slice(2))]),
+);
+
+/**
+ * The lowercase IBAN a match starts with: as long as its country's are, ending where the match or a
+ * group does, with a checksum that holds. Without the length, a hex id could pass by chance.
+ */
+export function ibanLower(raw: string): string | undefined {
+  let left = IBAN_LENGTHS.get(raw.slice(0, 2));
+  if (left === undefined) return undefined;
+
+  let end = 0;
+  for (; end < raw.length && left > 0; end++) if (raw[end] !== ' ') left--;
+  if (left > 0 || (end < raw.length && raw[end] !== ' ')) return undefined;
+
+  const iban = raw.slice(0, end);
+  return ibanValid(iban.toUpperCase()) ? iban : undefined;
+}
+
 /**
  * A number written as cards are: a digit card networks start with, then one unbroken run, or groups
  * of 4-4-4-4 and maybe 3, or of 4-6-5 or 4-6-4, with the same separator throughout.

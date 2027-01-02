@@ -31,26 +31,45 @@ function* matchesOf(
   }
 }
 
+const SEPARATORS = /[\s.,)-]*/y;
+
 /**
  * What one pattern accepts in a text, as `[start, end)` pairs, in order. Accepted stretches that
  * overlap are one, so no part of either is left. One that overlaps what was `found` before is
- * dropped first, so it cannot take a stretch beside it along.
+ * dropped first, so it cannot take a stretch beside it along. With a `valid` check, the pattern is
+ * then tried once more right after that finding, such as for a phone number after an IBAN.
  */
 function* accepted(
   text: string,
   pattern: Pattern,
   found: readonly Finding[],
 ): Generator<[number, number]> {
-  const { valid, leading } = pattern;
+  const { regex, valid, leading } = pattern;
+  const again = valid && new RegExp(regex.source, `${regex.flags}y`);
   let pending: [number, number] | undefined;
   for (const { match, later } of matchesOf(text, pattern)) {
     const value = leading === undefined ? match[0] : leading(match[0], later);
     if (value === undefined || value.length === 0) continue;
     if (valid && !valid(value)) continue;
 
-    const start = match.index;
-    const end = start + value.length;
-    if (overlaps(found, start, end)) continue;
+    let start = match.index;
+    let end = start + value.length;
+    let after = 0;
+    for (const span of found) {
+      if (start < span.end! && end > span.start! && span.end! > after) after = span.end!;
+    }
+    if (after > 0) {
+      if (!again) continue;
+      SEPARATORS.lastIndex = after;
+      SEPARATORS.test(text);
+      start = SEPARATORS.lastIndex;
+      // On a slice, so what came before, such as a `-` after an IBAN, does not hold it back.
+      again.lastIndex = 0;
+      const next = again.exec(text.slice(start))?.[0];
+      if (next === undefined || !valid!(next)) continue;
+      end = start + next.length;
+      if (overlaps(found, start, end)) continue;
+    }
     if (pending !== undefined && start < pending[1]) pending[1] = Math.max(pending[1], end);
     else {
       if (pending !== undefined) yield pending;
