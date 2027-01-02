@@ -169,6 +169,7 @@ describe('isQualityFailure', () => {
     ['tool contract', new LLMError('x', 'validation', { code: 'unknown_tool' as never })],
     ['soft failure', new LLMError('x', 'api', { code: 'soft_failure_detected' as never })],
     ['empty response', new LLMError('x', 'api', { code: 'empty_response' as never })],
+    ['cut off before any output', new LLMError('x', 'api', { code: 'response_truncated' })],
   ])('counts %s', (_name, error) => {
     expect(isQualityFailure(error)).toBe(true);
   });

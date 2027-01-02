@@ -642,4 +642,120 @@ describe('Anthropic stop reasons that fail a call (real @anthropic-ai/sdk client
     await expect(run()).rejects.toBeInstanceOf(Error);
     expect(server.requests).toHaveLength(2);
   });
+
+  describe('a cutoff with native structured output, plain text or real tool calls', () => {
+    type Block = { type: 'text'; text: string } | { type: 'tool_use' };
+    const lookup = {
+      name: 'lookup',
+      description: 'Looks up',
+      parameters: { type: 'object', properties: {} },
+    };
+    const toolBlock = { type: 'tool_use', id: 'tu_1', name: 'lookup', input: {} };
+    const events = (stopReason: string, content: Block[]) =>
+      sseRaw(
+        [
+          { type: 'message_start', message: { usage: { input_tokens: 12 } } },
+          ...content.flatMap((block, index) => [
+            {
+              type: 'content_block_start',
+              index,
+              content_block: block.type === 'text' ? { type: 'text', text: '' } : toolBlock,
+            },
+            {
+              type: 'content_block_delta',
+              index,
+              delta:
+                block.type === 'text'
+                  ? { type: 'text_delta', text: block.text }
+                  : { type: 'input_json_delta', partial_json: '{}' },
+            },
+            { type: 'content_block_stop', index },
+          ]),
+          {
+            type: 'message_delta',
+            delta: { stop_reason: stopReason, stop_sequence: null },
+            usage: { output_tokens: 6 },
+          },
+          { type: 'message_stop' },
+        ].map((data) => ({ event: data.type, data })),
+      );
+
+    async function outcome(
+      stream: boolean,
+      stopReason: string,
+      content: Block[],
+      call: Record<string, unknown>,
+    ) {
+      server = await startRealSdkServer([
+        stream
+          ? { raw: events(stopReason, content) }
+          : {
+              body: message(
+                content.map((block) => (block.type === 'text' ? block : toolBlock)),
+                stopReason,
+              ),
+            },
+      ]);
+      const llm = new VernLLM({
+        client: fromAnthropic(
+          new Anthropic({ apiKey: 'test-key', baseURL: server.url, maxRetries: 0 }),
+        ),
+        model: 'claude-opus-5-6',
+        maxRetries: 0,
+        circuitBreaker: { threshold: 1 },
+      });
+
+      try {
+        const result: unknown = await llm.call({ userContent: 'hi', ...call, stream } as never);
+        const value = stream
+          ? await (result as { finalResult: Promise<unknown> }).finalResult
+          : result;
+        return { value, state: llm.getCircuitState() };
+      } catch (error) {
+        const { type, code } = error as LLMError;
+        return { error: { type, code }, state: llm.getCircuitState() };
+      } finally {
+        await server.close();
+        server = undefined;
+      }
+    }
+
+    const text = (value: string): Block => ({ type: 'text', text: value });
+    const tool: Block = { type: 'tool_use' };
+    const json = { jsonSchema: summarySchema };
+    const truncated = { error: { type: 'api', code: 'response_truncated' }, state: 'closed' };
+    const partial = { error: { type: 'parse', code: undefined }, state: 'closed' };
+    const calls = {
+      value: {
+        type: 'tool_calls',
+        toolCalls: [expect.objectContaining({ name: 'lookup', arguments: {} })],
+      },
+      state: 'closed',
+    };
+    const full = 'model_context_window_exceeded';
+
+    it.each([
+      ['complete JSON', full, [text('{"a":1}')], json, partial],
+      [
+        'complete JSON',
+        'max_tokens',
+        [text('{"a":1}')],
+        json,
+        { error: { type: 'parse', code: 'response_truncated' }, state: 'closed' },
+      ],
+      ['nothing', full, [], json, truncated],
+      ['nothing', full, [], {}, truncated],
+      ['blank text', full, [text('  ')], {}, truncated],
+      ['plain text', full, [text('Partial')], {}, { value: 'Partial', state: 'closed' }],
+      ['a tool call', full, [tool], { tools: [lookup] }, calls],
+      ['a tool call', full, [tool], { tools: [lookup], ...json }, calls],
+      ['a tool call', 'max_tokens', [tool], { tools: [lookup], ...json }, calls],
+    ])('treats %s at %s the same plain and streamed (%#)', async (...row) => {
+      const [, stopReason, content, call, expected] = row;
+
+      for (const stream of [false, true]) {
+        expect(await outcome(stream, stopReason, content, call)).toEqual(expected);
+      }
+    });
+  });
 });

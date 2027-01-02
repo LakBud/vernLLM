@@ -76,8 +76,11 @@ export async function executeStreamCall<T>(
     ? AbortSignal.any([params.signal, streamController.signal])
     : streamController.signal;
 
-  /** Reports the usage of a stream that failed before content, and frees its slot with it. */
-  const reportFailedOpen = (wireUsage: WireUsageChunk, error: unknown, terminal: boolean) => {
+  /**
+   * Reports the usage of a stream that failed before content, and frees its slot with it. Never as
+   * terminal, since another attempt can follow.
+   */
+  const reportFailedOpen = (wireUsage: WireUsageChunk, error: unknown) => {
     const usage = toTokenUsage(wireUsage, {
       requestId,
       model,
@@ -92,7 +95,6 @@ export async function executeStreamCall<T>(
         normalized,
         attempt,
         gateway.buildAttemptContext(attempt, params.signal, state),
-        terminal,
       );
     }
 
@@ -152,7 +154,7 @@ export async function executeStreamCall<T>(
         params.signal,
         env.limiter,
         env.logger,
-        (wireUsage, error) => reportFailedOpen(wireUsage, error, true),
+        reportFailedOpen,
       );
 
       // Said here, so a `dispatch` hook still working after `next()` does not count as waiting.
@@ -169,7 +171,7 @@ export async function executeStreamCall<T>(
     // Same error and report as an empty non-streaming response, so both are treated alike.
     if (head.done) {
       const error = emptyStreamError();
-      if (emptyUsage) reportFailedOpen(emptyUsage, error, false);
+      if (emptyUsage) reportFailedOpen(emptyUsage, error);
       throw error;
     }
 
@@ -226,6 +228,7 @@ export async function executeStreamCall<T>(
         finishReason,
         schemaFailed,
         incomplete,
+        refused,
       ) => {
         const actualTokens = env.usageReporter.actualTokensFor(usage);
 
@@ -242,7 +245,8 @@ export async function executeStreamCall<T>(
             finalizeDependencies(env, gateway, model),
             finishReason === 'length',
             thinking,
-            undefined,
+            // Only its presence is read, and the text is never shown.
+            refused ? 'refused' : undefined,
             schemaFailed,
             incomplete,
           );
@@ -310,7 +314,7 @@ async function readUntilContent(
   let current = first;
   let refused = false;
   let schemaFailed = false;
-  let incomplete = false;
+  let cutOff = false;
   const lastUsage = (): WireUsageChunk | undefined =>
     held.reduce<WireUsageChunk | undefined>(
       (last, chunk) => (chunk.type === 'usage' ? chunk.usage : last),
@@ -328,7 +332,8 @@ async function readUntilContent(
         if (chunk.type === 'refusal') refused = true;
         if (chunk.type === 'finish') {
           schemaFailed = isSchemaFailure(chunk.reason);
-          incomplete = chunk.incomplete === true;
+          // With no content, hitting the token limit is a cutoff too.
+          cutOff = chunk.incomplete === true || chunk.reason === 'length';
         }
         held.push(chunk);
       }
@@ -344,7 +349,7 @@ async function readUntilContent(
     // Read to the end first so the usage chunk after a refusal is reported. Content wins.
     if (current.done && refused) throw refusalError();
     if (current.done && schemaFailed) throw schemaEnforcementError();
-    if (current.done && incomplete) throw incompleteError(undefined);
+    if (current.done && cutOff) throw incompleteError(undefined);
   } catch (error) {
     closeIterator(iterator, streamController);
 

@@ -216,7 +216,7 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
     expect(meta.current?.finishReason).toBe(expected);
   });
 
-  it.each([['end_turn'], ['malformed_model_output'], ['max_tokens']])(
+  it.each([['end_turn'], ['malformed_model_output']])(
     'keeps failing as empty_response for stopReason %s with no content',
     async (stopReason) => {
       const llm = await single({ body: reply(stopReason) });
@@ -579,6 +579,119 @@ describe('Bedrock stop reasons that fail a call (real @aws-sdk/client-bedrock-ru
       expect(server?.requests).toHaveLength(1);
       expect(answered).not.toHaveBeenCalled();
       expect(failures).toHaveLength(1);
+    });
+  });
+
+  describe('a cutoff with native structured output, plain text or real tool calls', () => {
+    const lookup = {
+      name: 'lookup',
+      description: 'Looks up',
+      parameters: { type: 'object', properties: {} },
+    };
+    const events = (stopReason: string, content: Array<{ text?: string; tool?: boolean }>) => [
+      { eventType: 'messageStart', payload: { role: 'assistant' } },
+      ...content.flatMap((block, contentBlockIndex) => [
+        ...(block.tool
+          ? [
+              {
+                eventType: 'contentBlockStart',
+                payload: {
+                  contentBlockIndex,
+                  start: { toolUse: { toolUseId: 'tu_1', name: 'lookup' } },
+                },
+              },
+              {
+                eventType: 'contentBlockDelta',
+                payload: { contentBlockIndex, delta: { toolUse: { input: '{}' } } },
+              },
+            ]
+          : [
+              {
+                eventType: 'contentBlockDelta',
+                payload: { contentBlockIndex, delta: { text: block.text } },
+              },
+            ]),
+        { eventType: 'contentBlockStop', payload: { contentBlockIndex } },
+      ]),
+      { eventType: 'messageStop', payload: { stopReason } },
+      { eventType: 'metadata', payload: { usage } },
+    ];
+
+    async function outcome(
+      stream: boolean,
+      stopReason: string,
+      content: Array<{ text?: string; tool?: boolean }>,
+      call: Record<string, unknown>,
+    ) {
+      server = await startRealSdkServer([
+        stream
+          ? { raw: await bedrockEventStreamRaw(events(stopReason, content)) }
+          : {
+              body: reply(
+                stopReason,
+                content.map((block) =>
+                  block.tool ? toolUseBlock : { text: block.text as string },
+                ),
+              ),
+            },
+      ]);
+      const llm = new VernLLM({
+        client: fromBedrock(clientFor(server)),
+        model: 'anthropic.claude-opus-5-6',
+        maxRetries: 0,
+        circuitBreaker: { threshold: 1 },
+      });
+
+      try {
+        const result: unknown = await llm.call({ userContent: 'hi', ...call, stream } as never);
+        const value = stream
+          ? await (result as { finalResult: Promise<unknown> }).finalResult
+          : result;
+        return { value, state: llm.getCircuitState() };
+      } catch (error) {
+        const { type, code } = error as LLMError;
+        return { error: { type, code }, state: llm.getCircuitState() };
+      } finally {
+        await server.close();
+        server = undefined;
+      }
+    }
+
+    const toolUseBlock = { toolUse: { toolUseId: 'tu_1', name: 'lookup', input: {} } };
+    const json = { jsonSchema: { name: 'Summary', schema: { type: 'object' } } };
+    const truncated = { error: { type: 'api', code: 'response_truncated' }, state: 'closed' };
+    const partial = { error: { type: 'parse', code: undefined }, state: 'closed' };
+    const calls = {
+      value: {
+        type: 'tool_calls',
+        toolCalls: [expect.objectContaining({ name: 'lookup', arguments: {} })],
+      },
+      state: 'closed',
+    };
+    const full = 'model_context_window_exceeded';
+
+    it.each([
+      ['complete JSON', full, [{ text: '{"a":1}' }], json, partial],
+      [
+        'complete JSON',
+        'max_tokens',
+        [{ text: '{"a":1}' }],
+        json,
+        { error: { type: 'parse', code: 'response_truncated' }, state: 'closed' },
+      ],
+      ['nothing', full, [], json, truncated],
+      ['nothing', full, [], {}, truncated],
+      ['blank text', full, [{ text: '  ' }], {}, truncated],
+      ['plain text', full, [{ text: 'Partial' }], {}, { value: 'Partial', state: 'closed' }],
+      ['a tool call', full, [{ tool: true }], { tools: [lookup] }, calls],
+      ['a tool call', full, [{ tool: true }], { tools: [lookup], ...json }, calls],
+      ['a tool call', 'max_tokens', [{ tool: true }], { tools: [lookup], ...json }, calls],
+    ])('treats %s at %s the same plain and streamed (%#)', async (...row) => {
+      const [, stopReason, content, call, expected] = row;
+
+      for (const stream of [false, true]) {
+        expect(await outcome(stream, stopReason, content, call)).toEqual(expected);
+      }
     });
   });
 });

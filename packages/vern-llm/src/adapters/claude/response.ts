@@ -97,7 +97,11 @@ function toThinkingBlocks(content: AnthropicResponse['content']): ThinkingBlock[
  * Maps a message onto the wire response. A forced json-schema tool's input
  * becomes the text content, as the structured output.
  */
-export function toWireResponse(response: AnthropicResponse, toolName: string | undefined) {
+export function toWireResponse(
+  response: AnthropicResponse,
+  toolName: string | undefined,
+  structured = false,
+) {
   let text: string;
   let wireToolCalls: WireToolCall[] | undefined;
   let incomplete = false;
@@ -143,6 +147,12 @@ export function toWireResponse(response: AnthropicResponse, toolName: string | u
         function: { name: block.name!, arguments: JSON.stringify(block.input ?? {}) },
       }));
     }
+
+    // Core can't see this cutoff: the finish reason is `other`.
+    incomplete =
+      response.stop_reason === 'model_context_window_exceeded' &&
+      !wireToolCalls &&
+      (structured || !text.trim());
   }
 
   return {

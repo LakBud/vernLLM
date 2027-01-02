@@ -41,9 +41,10 @@ export interface FinalizeResponseDeps {
  * Shapes a complete response and reports the outcome: breaker and usage success when clean, a usage
  * failure otherwise. Breaker failures are decided a layer up, once retries run out.
  * `detectSoftFailure` runs inside the same `try`, so a soft failure takes the normal failure path.
- * With `truncated` set, a parse failure becomes the retryable `response_truncated`. With
- * `schemaFailed` or `incomplete` set, nothing in the response is used. `thinking` is kept only on a
- * tool call result, the one place it must go back.
+ * With `truncated` set, a parse failure becomes the retryable `response_truncated`, and JSON output
+ * or an empty response fails whatever it holds, unless tool calls came. With `schemaFailed` or
+ * `incomplete` set, nothing in the response is used. A refusal with nothing else wins over either
+ * cutoff. `thinking` is kept only on a tool call result, the one place it must go back.
  */
 export function finalizeResponse<T>(
   rawContent: string | null | undefined,
@@ -65,7 +66,13 @@ export function finalizeResponse<T>(
 
   try {
     if (schemaFailed) throw schemaEnforcementError();
-    if (incomplete) throw incompleteError(rawContent);
+    const hasToolCalls = Boolean(wireToolCalls?.length);
+    const hasText = Boolean(rawContent?.trim());
+    // Cut off JSON can't be trusted, even where `parseJson` would accept it.
+    const cutOff = incomplete || (truncated && !hasToolCalls && (useJson || !hasText));
+
+    // `shapeResponse` reports the refusal.
+    if (cutOff && !(refusal && !hasText && !hasToolCalls)) throw incompleteError(rawContent);
 
     const result = withThinking(
       shapeResponse<T>({

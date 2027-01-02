@@ -109,7 +109,7 @@ export function fromAnthropic(
         async create(params, requestOptions) {
           const { body, toolName } = buildBody(params);
           const { data, headers } = await send<AnthropicResponse>(body, requestOptions);
-          const result = toWireResponse(data, toolName);
+          const result = toWireResponse(data, toolName, params.response_format !== undefined);
 
           if (headers) attachRateLimitHint(result, parseAnthropicRateLimitHeaders(headers));
 
@@ -132,6 +132,7 @@ export function fromAnthropic(
           yield* toWireStreamChunks(
             withStreamErrorStatus(stream, ANTHROPIC_ERROR_STATUSES),
             toolName,
+            params.response_format !== undefined,
           );
         },
       },

@@ -91,13 +91,24 @@ Register the middleware once per `VernLLM`: two entries in one `middleware` arra
 construction. One `loggerMiddleware()` object can serve several `VernLLM` instances, and they then
 share its stats.
 
-Call `dispose()` on shutdown. It stops the timer and writes any error groups still pending:
+Await `dispose()` on shutdown. It stops the timer, writes any error groups still pending, then waits
+for async sink writes and `onSummary` calls, for at most 5 seconds (`{ timeoutMs }` changes that).
+It never rejects. A `SIGTERM` handler replaces Node's default exit, so the process then ends once
+nothing keeps it running:
 
 ```ts title="logger-dispose.ts"
-process.on('SIGTERM', () => {
-  logger.dispose();
+process.once('SIGTERM', async () => {
+  await logger.dispose();
+  // Not process.exit(), which can drop lines console.log has not written yet.
+  process.exitCode = 0;
 });
 ```
+
+If you serve requests, close the server first and dispose in its callback, so calls still running are
+logged too. Close database and Redis connections as well, since an open one keeps the process alive.
+If you do call `process.exit`, a sink that buffers but whose `write` returns nothing, such as
+`console.log` to a pipe or a winston File transport, has to be flushed before it, see
+[Sinks](/docs/extensions/logger/features/sinks).
 
 ## What one call looks like
 

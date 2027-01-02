@@ -60,6 +60,7 @@ export interface StreamAccumulatorOptions<T> {
     finishReason: FinishReason | undefined,
     schemaFailed: boolean,
     incomplete: boolean,
+    refused: boolean,
   ) => T | CallWithToolsResult<T>;
 }
 
@@ -221,8 +222,16 @@ export function buildStreamResult<T>(
     }
 
     try {
-      const { text, wireToolCalls, usage, thinking, finishReason, schemaFailed, incomplete } =
-        accumulation.result();
+      const {
+        text,
+        wireToolCalls,
+        usage,
+        thinking,
+        finishReason,
+        schemaFailed,
+        incomplete,
+        refused,
+      } = accumulation.result();
       const finalized = options.finalize(
         text,
         wireToolCalls,
@@ -231,6 +240,7 @@ export function buildStreamResult<T>(
         finishReason,
         schemaFailed,
         incomplete,
+        refused,
       );
 
       resolveFinal(finalized);
