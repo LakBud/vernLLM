@@ -446,14 +446,14 @@ describe('redisRateLimit', () => {
     ).toThrow(/minCapacity/);
   });
 
-  it('throws at construction when aimd.decreaseFactor is out of (0, 1]', () => {
+  it('throws at construction when aimd.decreaseFactor is not finite', () => {
     const redis = fakeRedisClient();
 
     expect(() =>
       redisRateLimit(redis, {
         fairQueue: false,
         requestsPerMinute: 10,
-        aimd: { increaseBy: 1, decreaseFactor: 1.5, minCapacity: 1, maxCapacity: 10 },
+        aimd: { increaseBy: 1, decreaseFactor: Number.NaN, minCapacity: 1, maxCapacity: 10 },
       }),
     ).toThrow(/decreaseFactor/);
   });

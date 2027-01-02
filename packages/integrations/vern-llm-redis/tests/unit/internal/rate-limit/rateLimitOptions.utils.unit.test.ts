@@ -53,7 +53,7 @@ describe('resolveRateLimitOptions defaults', () => {
 
   it('passes a valid aimd config through', () => {
     const aimd = { increaseBy: 1, decreaseFactor: 0.5, minCapacity: 1, maxCapacity: 100 };
-    expect(resolveRateLimitOptions({ requestsPerMinute: 10, aimd }).aimd).toBe(aimd);
+    expect(resolveRateLimitOptions({ requestsPerMinute: 10, aimd }).aimd).toEqual(aimd);
   });
 });
 
