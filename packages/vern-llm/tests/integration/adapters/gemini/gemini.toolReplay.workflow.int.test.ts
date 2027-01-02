@@ -378,4 +378,34 @@ describe('Gemini tool call replay through VernLLM', () => {
       for (const id of ids) expect(id).toMatch(/^get_weather_now_[0-9a-f]{16}$/);
     },
   );
+
+  it.each([
+    { content: 'card declined', response: { error: 'card declined' } },
+    { content: '{"code":402}', response: { error: { code: 402 } } },
+    { content: '{"error":"declined","code":402}', response: { error: 'declined', code: 402 } },
+    { content: '{"error":null}', response: { error: { error: null } } },
+    { content: '', response: { error: '' } },
+  ])('sends a failed tool result $content under error', async ({ content, response }) => {
+    const generateContent = vi.fn<GeminiClient['models']['generateContent']>(async () => ({
+      candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+    }));
+    const llm = new VernLLM({
+      client: fromGemini({ models: { generateContent } }),
+      model: 'gemini-3.5-flash',
+    });
+
+    await llm.call({
+      userContent: 'go on',
+      jsonMode: false,
+      history: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', toolCalls: [{ id: '1', name: 'pay', arguments: {} }] },
+        { role: 'tool', toolResults: [{ toolCallId: '1', content, isError: true }] },
+      ],
+    });
+
+    expect(generateContent.mock.calls[0]![0].contents[2]!.parts).toEqual([
+      { functionResponse: { id: '1', name: 'pay', response } },
+    ]);
+  });
 });

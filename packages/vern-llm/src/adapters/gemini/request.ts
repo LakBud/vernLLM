@@ -26,6 +26,16 @@ function toGeminiParts(blocks: ContentBlock[]): GeminiPart[] {
   );
 }
 
+/**
+ * Whether `$ref` appears at any depth, which `responseSchema` and `parameters` can't express.
+ * A property merely named `$ref` holds a schema, not a string.
+ */
+function hasRef(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+
+  return typeof (node as { $ref?: unknown }).$ref === 'string' || Object.values(node).some(hasRef);
+}
+
 /** Maps VernLLM's OpenAI-shaped wire `tool_choice` onto Gemini's `functionCallingConfig`. */
 function toGeminiToolConfig(
   toolChoice: Parameters<LLMClient['chat']['completions']['create']>[0]['tool_choice'],
@@ -90,7 +100,7 @@ function toGeminiContent(
           functionResponse: {
             id: m.tool_call_id,
             name: toolCallNames.get(m.tool_call_id) ?? m.tool_call_id,
-            response: parseToolResult(m.content),
+            response: parseToolResult(m.content, m.is_error),
           },
         },
       ],
@@ -154,9 +164,10 @@ function parseToolArguments(text: string, toolName: string): Record<string, unkn
 
 /**
  * `functionResponse.response` must be an object, so any other result, parsed
- * or not, is wrapped under `output`, Gemini's convention for it.
+ * or not, is wrapped under `output`, Gemini's convention for it. A failed one goes under
+ * `error`, unless it already has that key.
  */
-function parseToolResult(text: string): Record<string, unknown> {
+function parseToolResult(text: string, isError?: boolean): Record<string, unknown> {
   let parsed: unknown;
 
   try {
@@ -166,10 +177,11 @@ function parseToolResult(text: string): Record<string, unknown> {
   }
 
   if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') {
-    return parsed as Record<string, unknown>;
+    const result = parsed as Record<string, unknown>;
+    return !isError || result.error ? result : { error: result };
   }
 
-  return { output: parsed };
+  return { [isError ? 'error' : 'output']: parsed };
 }
 
 type GeminiContent = { role: 'user' | 'model'; parts: GeminiPart[] };
@@ -219,7 +231,7 @@ function mergeConsecutiveFunctionResponses(contents: GeminiContent[]): GeminiCon
  * Gemini's `thinkingConfig` for a request, `undefined` when no reasoning was
  * asked for. Gemini 3 still accepts thinkingBudget, but Google warns it "may
  * result in unexpected performance", so thinkingLevel is sent there. 0 and
- * -1 have no level, and collapse to MINIMAL, the closest to off. Earlier
+ * -1 have no level, and collapse to MINIMAL, or LOW where a model has no MINIMAL. Earlier
  * models get thinkingBudget. An explicit budgetTokens passes through unchanged,
  * one converted from reasoningEffort is capped to the model's maximum.
  */
@@ -283,7 +295,7 @@ export function buildGeminiRequest(
   if (params.response_format?.type === 'json_schema') {
     const { schema, description } = params.response_format.json_schema;
 
-    config.responseSchema = {
+    config[hasRef(schema) ? 'responseJsonSchema' : 'responseSchema'] = {
       ...schema,
       ...(description ? { description } : {}),
     };
@@ -295,7 +307,8 @@ export function buildGeminiRequest(
         functionDeclarations: params.tools.map((t) => ({
           name: t.function.name,
           description: t.function.description,
-          parameters: t.function.parameters,
+          [hasRef(t.function.parameters) ? 'parametersJsonSchema' : 'parameters']:
+            t.function.parameters,
         })),
       },
     ];

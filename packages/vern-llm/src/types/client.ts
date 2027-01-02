@@ -32,7 +32,7 @@ export type WireMessage =
       role: 'tool';
       tool_call_id: string;
       content: string;
-      /** Honored by `fromAnthropic` (maps to `tool_result.is_error`) and `fromBedrock` (maps to `toolResult.status`); other adapters ignore it. */
+      /** A failed result. Each adapter marks it in its provider's own way, see `ToolResult.isError`. */
       is_error?: boolean;
     };
 
