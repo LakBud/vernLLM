@@ -14,7 +14,11 @@
  * existed also hold.
  *
  * Notes on the Lua, kept here since a comment inside the string ships in the bundle:
- * - `clearAux` drops the rolling window and breakdown fields.
+ * - Waits compare the size of the gap to `openedAt` and `grantAt`: one a full wait ahead of `TIME`
+ *   means Redis's clock went backwards. Neither is rewritten for it, so a corrected clock reads right.
+ * - `attribute` drops the breakdown left from before `failures` last reached 0.
+ * - `clearAux` drops the breakdown fields, and the rolling window unless told to keep it.
+ * - `failure`: an open circuit counts nothing, as in core.
  * - `windowRecord` keeps a 10 sub bucket rolling window, like core's, and returns calls and failures.
  * - `computeCooldown` is core's formula: jitter only spreads growth above the base.
  * - `settleTrial` closes or reopens once every trial has reported.
@@ -77,10 +81,11 @@ local function hasPrefix(field, prefix)
   return string.sub(field, 1, string.len(prefix)) == prefix
 end
 
-local function clearAux()
+local function clearAux(keepWindow)
   local fields = redis.call('HKEYS', key)
   for _, field in ipairs(fields) do
-    if hasPrefix(field, 'fr:') or hasPrefix(field, 'wt:') or hasPrefix(field, 'wf:') then
+    if hasPrefix(field, 'fr:') or
+      not keepWindow and (hasPrefix(field, 'wt:') or hasPrefix(field, 'wf:')) then
       redis.call('HDEL', key, field)
     end
   end
@@ -158,12 +163,13 @@ local function countsAsProbe()
 end
 
 local function attribute()
+  if failures == 1 then clearAux(true) end
   redis.call('HINCRBY', key, 'fr:' .. code, 1)
 end
 
 if outcome == 'check' then
   if grant then
-    if state == 'open' and (now - openedAt) >= cooldown then
+    if state == 'open' and math.abs(now - openedAt) >= cooldown then
       state = 'half-open'
       epoch = epoch + 1
       slots = probes
@@ -174,7 +180,7 @@ if outcome == 'check' then
 
     if state == 'half-open' then
       local outstanding = probes - slots - tsucc - tfail
-      if outstanding > 0 and grantAt > 0 and (now - grantAt) >= leaseMs then
+      if outstanding > 0 and grantAt > 0 and math.abs(now - grantAt) >= leaseMs then
         epoch = epoch + 1
         slots = probes
         tsucc = 0
@@ -207,19 +213,17 @@ elseif outcome == 'failure' and not late then
       attribute()
       settleTrial()
     end
-  else
+  elseif state == 'closed' then
     failures = failures + 1
     attribute()
-    if state == 'closed' then
-      local trip
-      if rollWindow > 0 then
-        local total, fails = windowRecord(true)
-        trip = total >= rollMin and (fails / total) >= rollRatio
-      else
-        trip = failures >= threshold
-      end
-      if trip then openCircuit() end
+    local trip
+    if rollWindow > 0 then
+      local total, fails = windowRecord(true)
+      trip = total >= rollMin and (fails / total) >= rollRatio
+    else
+      trip = failures >= threshold
     end
+    if trip then openCircuit() end
   end
 elseif outcome == 'release' then
   if state == 'half-open' and token ~= '' and token ~= '*' and token == tostring(epoch) then
@@ -259,7 +263,7 @@ if from ~= state then
 end
 
 local breakdown = ''
-if failures > 0 or state ~= 'closed' then
+if failures > 0 then
   local parts = {}
   local fields = redis.call('HGETALL', key)
   for i = 1, #fields, 2 do

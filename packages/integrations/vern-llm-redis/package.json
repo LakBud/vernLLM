@@ -198,7 +198,7 @@
     },
     {
       "path": "dist/circuitBreaker.cjs",
-      "limit": "7.25 KB",
+      "limit": "7.5 KB",
       "ignore": [
         "vern-llm"
       ]

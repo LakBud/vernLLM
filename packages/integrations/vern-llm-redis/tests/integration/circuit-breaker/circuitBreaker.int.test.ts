@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { redisCircuitBreaker } from '../../../src/circuitBreaker.js';
 import { fromIoredis, fromIoredisSubscriber } from '../../../src/clients/ioredis.js';
-import { callContext, claimTrials } from '../../breakerHelpers.js';
+import { callContext, claimTrial, claimTrials } from '../../breakerHelpers.js';
 import {
   connect,
   repliesApplied,
@@ -991,5 +991,324 @@ describe('redisCircuitBreaker, outcomes reported before their check answers', ()
     await tracked.replied();
 
     expect(await other.hget(keyPrefix, 'failures')).toBe('0');
+  });
+});
+
+describe('redisCircuitBreaker, an open circuit or a success and the failure history', () => {
+  let redis: Redis;
+  let tracked: ReturnType<typeof trackReplies>;
+
+  beforeEach(() => {
+    redis = connect();
+    tracked = trackReplies(fromIoredis(redis));
+  });
+
+  afterEach(async () => {
+    await dropKeys(redis);
+    await redis.quit();
+  });
+
+  const make = (keyPrefix: string, options: object = {}, client = tracked.client) =>
+    redisCircuitBreaker(client, {
+      threshold: 5,
+      pollIntervalMs: 0,
+      keyPrefix,
+      logger: 'silent',
+      ...options,
+    });
+
+  it.each([
+    ['consecutive', {}],
+    ['rolling', { tripping: { ...ROLLING, minCalls: 10 } }],
+  ])('starts the failure breakdown again after a success, %s', async (_name, options) => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(keyPrefix, options);
+    breaker.recordFailure('m', undefined, 'server_error');
+    breaker.recordSuccess('m');
+    await tracked.replied();
+    expect(breaker.getFailureBreakdown!('m')).toEqual({});
+
+    breaker.recordFailure('m', undefined, 'request_timeout');
+    await tracked.replied();
+    expect(breaker.getFailureBreakdown!('m')).toEqual({ request_timeout: 1 });
+    // Only the breakdown goes: a rolling window still counts the first failure.
+    const windowed = (await redis.hkeys(keyPrefix)).filter((field) => field.startsWith('wf:'));
+    const counts = await Promise.all(windowed.map((field) => redis.hget(keyPrefix, field)));
+    expect(counts.reduce((sum, count) => sum + Number(count), 0)).toBe(
+      'tripping' in options ? 2 : 0,
+    );
+  });
+
+  it('drops breakdown counts an earlier version left behind a success', async () => {
+    const keyPrefix = ownPrefix();
+    await redis.hset(keyPrefix, 'state', 'closed', 'failures', 0, 'fr:server_error', 3);
+    const breaker = make(keyPrefix);
+    breaker.recordSuccess('m');
+    breaker.recordFailure('m', undefined, 'request_timeout');
+    await tracked.replied();
+
+    expect(breaker.getFailureBreakdown!('m')).toEqual({ request_timeout: 1 });
+  });
+
+  it('shows no breakdown for a circuit opened by hand after a success', async () => {
+    const breaker = make(ownPrefix());
+    breaker.recordFailure('m', undefined, 'server_error');
+    breaker.recordSuccess('m');
+    breaker.open!('m');
+    await tracked.replied();
+
+    expect(breaker.getFailureBreakdown!('m')).toEqual({});
+  });
+
+  it('drops old counts in a process that only hears of the open that followed a success', async () => {
+    const keyPrefix = ownPrefix();
+    const subscriber = redis.duplicate();
+    const listening = make(keyPrefix, { subscriber: fromIoredisSubscriber(subscriber) });
+    await waitForSubscribers(redis, `${keyPrefix}:events`);
+    listening.recordFailure('m', undefined, 'server_error');
+    await tracked.replied();
+    expect(listening.getFailureBreakdown!('m')).toEqual({ server_error: 1 });
+
+    // Closed stays closed, so the success publishes nothing.
+    const other = make(keyPrefix);
+    other.recordSuccess('m');
+    other.open!('m');
+    await tracked.replied();
+    await waitUntil(() => listening.getState!('m') === 'open');
+
+    expect(listening.getFailureBreakdown!('m')).toEqual({});
+    await subscriber.quit();
+  });
+
+  it('counts nothing for a call without context that fails while open', async () => {
+    const breaker = make(ownPrefix(), { threshold: 1 });
+    breaker.recordFailure('m', undefined, 'server_error');
+    breaker.recordFailure('m', undefined, 'request_timeout');
+    await tracked.replied();
+
+    expect(breaker.getFailureBreakdown!('m')).toEqual({ server_error: 1 });
+
+    // A manual open and close still act on the circuit, and close forgets the history.
+    breaker.open!('m');
+    breaker.close!('m');
+    await tracked.replied();
+    expect(breaker.getState!('m')).toBe('closed');
+    expect(breaker.getFailureBreakdown!('m')).toEqual({});
+  });
+
+  it('counts nothing for a call that fails while open before its check answers', async () => {
+    const keyPrefix = ownPrefix();
+    const breaker = make(keyPrefix);
+    const held = spyOnScripts(redis);
+    let answer = () => {};
+    held.mockImplementation((command, ...args) => {
+      const reply = held.real(command, ...args);
+      return args[3] === 'check'
+        ? new Promise<void>((resolve) => (answer = resolve)).then(() => reply)
+        : reply;
+    });
+    const context = callContext();
+    breaker.assertClosed('m', context);
+    breaker.open!('m');
+    breaker.recordFailure('m', context, 'request_timeout');
+    await waitUntil(() => breaker.getState!('m') === 'open');
+    answer();
+    await tracked.replied();
+
+    expect(await redis.hget(keyPrefix, 'failures')).toBe('0');
+    expect(breaker.getFailureBreakdown!('m')).toEqual({});
+    held.restore();
+  });
+});
+
+describe('redisCircuitBreaker, a clock that moved backwards', () => {
+  const HOUR = 3_600_000;
+  let redis: Redis;
+  let tracked: ReturnType<typeof trackReplies>;
+
+  beforeEach(() => {
+    redis = connect();
+    tracked = trackReplies(fromIoredis(redis));
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await dropKeys(redis);
+    await redis.quit();
+  });
+
+  const make = (keyPrefix: string, options: object = {}) =>
+    redisCircuitBreaker(tracked.client, {
+      threshold: 1,
+      cooldownMs: 5_000,
+      pollIntervalMs: 0,
+      keyPrefix,
+      logger: 'silent',
+      ...options,
+    });
+
+  const read = async (key: string, field: string) => Number(await redis.hget(key, field));
+
+  /** Redis's clock stepping back looks, to the script, like a stamp in its future. */
+  const stampAhead = async (key: string, field: string, ms = HOUR) => {
+    const stamp = Date.now() + ms;
+    await redis.hset(key, field, stamp);
+    return stamp;
+  };
+
+  /** Lets `ms` of the wait pass, without sleeping through it. */
+  const age = async (key: string, field: string, ms: number) =>
+    redis.hset(key, field, (await read(key, field)) - ms);
+
+  it('waits out a step smaller than the cooldown, without rewriting the stamp', async () => {
+    const key = ownPrefix();
+    const opener = make(key);
+    opener.open!('m');
+    await tracked.replied();
+    const stamp = await stampAhead(key, 'openedAt', 3_000);
+
+    const other = make(key);
+    await other.prepare!('m');
+    expect(() => other.assertClosed('m')).toThrow();
+    await tracked.replied();
+
+    expect(await redis.hget(key, 'state')).toBe('open');
+    expect(await read(key, 'openedAt')).toBe(stamp);
+  });
+
+  it.each([
+    ['just over the cooldown', 6_000],
+    ['an hour', HOUR],
+  ])('allows one trial after a step of %s, without rewriting the stamp', async (_name, step) => {
+    const key = ownPrefix();
+    const opener = make(key);
+    opener.open!('m');
+    await tracked.replied();
+    const stamp = await stampAhead(key, 'openedAt', step);
+
+    const first = make(key);
+    const second = make(key);
+    await Promise.all([first.prepare!('m'), second.prepare!('m')]);
+    await tracked.replied();
+
+    let admitted = 0;
+    for (const breaker of [first, second]) {
+      try {
+        breaker.assertClosed('m', callContext());
+        admitted += 1;
+      } catch {
+        // The other process holds the trial.
+      }
+    }
+    await tracked.replied();
+    expect(admitted).toBe(1);
+    expect(await read(key, 'openedAt')).toBe(stamp);
+  });
+
+  it.each([
+    ['less than the lease keeps it with its holder', 30_000, false],
+    ['more than the lease passes it on', HOUR, true],
+  ])('a step of %s', async (_name, step, reclaimed) => {
+    const key = ownPrefix();
+    const options = { cooldownMs: 0, probeLeaseMs: 60_000 };
+    const holder = make(key, options);
+    holder.open!('m');
+    await tracked.replied();
+    const held = await claimTrial(holder);
+    await tracked.replied();
+    const stamp = await stampAhead(key, 'grantAt', step);
+
+    const other = make(key, options);
+    await other.prepare!('m');
+
+    if (!reclaimed) {
+      expect(() => other.assertClosed('m')).toThrow();
+      await tracked.replied();
+      expect(await read(key, 'grantAt')).toBe(stamp);
+      holder.recordSuccess('m', held);
+      await tracked.replied();
+      expect(await redis.hget(key, 'state')).toBe('closed');
+      return;
+    }
+
+    const next = await claimTrial(other);
+    holder.recordSuccess('m', held);
+    await tracked.replied();
+    expect(await redis.hget(key, 'state')).toBe('half-open');
+    other.recordSuccess('m', next);
+    await tracked.replied();
+    expect(await redis.hget(key, 'state')).toBe('closed');
+  });
+
+  it('still ignores the outcome of a call admitted before the circuit opened', async () => {
+    const key = ownPrefix();
+    const slow = make(key, { cooldownMs: 0 });
+    const other = make(key, { cooldownMs: 0 });
+    const [failing, succeeding] = [callContext(), callContext()];
+    slow.assertClosed('m', failing);
+    slow.assertClosed('m', succeeding);
+    await tracked.replied();
+    other.open!('m');
+    await tracked.replied();
+    await stampAhead(key, 'openedAt');
+
+    const trial = await claimTrial(other);
+    other.recordSuccess('m', trial);
+    await tracked.replied();
+    expect(await redis.hget(key, 'state')).toBe('closed');
+
+    slow.recordFailure('m', failing);
+    await tracked.replied();
+    expect(await redis.hget(key, 'state')).toBe('closed');
+    expect(await redis.hget(key, 'failures')).toBe('0');
+  });
+
+  it('asks Redis again when this process clock steps back, after an open', async () => {
+    const key = ownPrefix();
+    const breaker = make(key, { cooldownMs: 60_000 });
+    breaker.open!('m');
+    await tracked.replied();
+    expect(breaker.getState!('m')).toBe('open');
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() - HOUR);
+
+    // Due, so a router still sends the call that brings the clock offset up to date.
+    expect(breaker.getState!('m')).toBe('half-open');
+    await breaker.prepare!('m');
+    expect(breaker.getState!('m')).toBe('open');
+  });
+
+  it('stays open, without asking Redis, when this process clock steps back a little', async () => {
+    const breaker = make(ownPrefix(), { cooldownMs: 60_000 });
+    breaker.open!('m');
+    await tracked.replied();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() - 50);
+    const sent = vi.spyOn(redis, 'eval');
+
+    expect(breaker.getState!('m')).toBe('open');
+    await breaker.prepare!('m');
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('asks Redis again when this process clock steps back, during a trial', async () => {
+    const key = ownPrefix();
+    const options = { cooldownMs: 0 };
+    const holder = make(key, options);
+    holder.open!('m');
+    await tracked.replied();
+    await claimTrial(holder);
+    const other = make(key, options);
+    await other.prepare!('m');
+    await tracked.replied();
+    const sent = vi.spyOn(redis, 'eval');
+
+    await other.prepare!('m');
+    expect(sent).not.toHaveBeenCalled();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() - HOUR);
+    await other.prepare!('m');
+    expect(sent).toHaveBeenCalledOnce();
   });
 });
