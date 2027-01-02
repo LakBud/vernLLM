@@ -1,5 +1,35 @@
 # vern-llm-guard
 
+## 0.3.0
+
+### Minor Changes
+
+- 7301640: Checks now see more of a call, so some calls that passed before are blocked.
+
+  - JSON text is read with its escapes decoded, so a secret or email after `\n` or `\t` in tool arguments, tool results, history or streamed answers is found. Only the value found is rewritten and the JSON stays valid. A redaction that runs across JSON syntax blocks the call.
+  - Property names in answers are checked and restored. Names that would become the same are numbered. The guard runs after a `schema`, and the result is not validated again, so a masked property name may no longer fit it.
+  - Class instances, `Map`s and `Set`s returned by a `schema` are checked and restored in a copy. The copy has no private fields.
+  - An output check that fails closed refuses an answer holding something it can't read: bytes, a `RegExp`, a boxed primitive, a `Promise`, a `WeakMap` or `WeakSet`, a `Date` with properties, a getter of the object's own, text under a symbol, or an object with no property of its own whose class has methods or getters. A `URL`, an `Error` and an answer that refers back to itself are checked, and refused only when they would have to be rewritten. A `Map` or `Set` that changes while it is checked is refused too.
+  - A card number with other digits before or after it, such as an order number or an expiry date, is found when it is written as one run or in the usual card groups (4 4 4 4 with 3 more at times, 4 6 5 or 4 6 4). More text that is not a card matches too: rows of four digit numbers look like cards and are matched noticeably more often than before.
+
+### Patch Changes
+
+- 145ee4d: Middleware that records content, such as `vern-llm-otel`, now gets the guard's tokens for the values it redacted, even after the answer has had them put back. The answer you get is unchanged. Upgrade both to get this in traces. No code changes are needed.
+- 9eead43: With `redactFor` returning `false`, `cachedCall` could store an answer holding one caller's real values and serve it to another. Such an answer is no longer cached, so each of those calls is paid for unless it joins a running request, which callers share only when they sent the same values. The same goes when the guard, or an enforced input `redact` or `block` check that is not `parallel`, fails open. Upgrade `vern-llm` too.
+
+  A check's `when` is now asked once per call. It was asked again for each attempt, so one that changed its mind could send and cache a value the guard had already found.
+
+  Raw answers already stored stay until they expire, so clear that cache after upgrading. With an input `redact` or `block` check whose detector has `callView: true`, callers share a running request only when all the guard reads in theirs is equal. Without that or `redactFor`, and with the guard and its checks failing closed, cache keys, hits, sharing and stored answers are as before.
+
+- a3e3825: `patterns()` finds more values, so a call that passed before may now be labeled, redacted or blocked.
+
+  - Email addresses with Latin, Greek or Cyrillic letters, such as `josé@example.com` or `user@müller.de`. Such a letter written right against an address is now read as part of it. In `+47 22 33 53 52.josé@x.com` the address takes `52.` from the number, and the rest of the number is no longer found.
+  - IBANs written all in lowercase, at the exact length of their country. Mixed case is still not found.
+  - A phone number beside a date, such as `2026-12-22 415-555-2671`. This also adds matches that are not phone numbers: in `2026-12-22 404 1532 8080` the digits after the date are now read as one.
+  - More phone numbers right after another find, such as an IBAN, are now found, but not all of them.
+
+- Updated dependencies: vern-llm@3.3.0
+
 ## 0.2.0
 
 ### Minor Changes
